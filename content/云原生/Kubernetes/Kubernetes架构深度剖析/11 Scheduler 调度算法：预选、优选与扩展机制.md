@@ -19,7 +19,7 @@ aliases: [K8s 调度器, Scheduler 算法, 预选优选, 节点亲和性, 反亲
 
 ### 1.1 调度的本质问题
 
-调度的本质问题是——**把一组任务分配到一组机器上，满足约束条件，优化某个目标**。这个问题在分布式系统诞生之初就存在，只是不同系统用不同方式解决。Borg 用集中式调度——一个 Borgmaster 集中调度所有任务；Mesos 用两级调度——框架向 Mesos Master 申请资源再自行分配；Omega 用乐观并发调度——多个调度器并发竞争资源。K8s 的调度器延续了 Borg 的集中式思路——一个 kube-scheduler 调度所有 Pod，但用插件化架构（Scheduler Framework）保留了扩展性。
+调度的本质问题是——把一组任务分配到一组机器上，满足约束条件，优化某个目标。这个问题在分布式系统诞生之初就存在，只是不同系统用不同方式解决。Borg 用集中式调度——一个 Borgmaster 集中调度所有任务；Mesos 用两级调度——框架向 Mesos Master 申请资源再自行分配；Omega 用乐观并发调度——多个调度器并发竞争资源。K8s 的调度器延续了 Borg 的集中式思路——一个 kube-scheduler 调度所有 Pod，但用插件化架构（Scheduler Framework）保留了扩展性。
 
 集中式调度的优势是全局视角——调度器看到所有节点与所有 Pod，能做出全局最优的调度决策。劣势是单点瓶颈——一个调度器处理所有调度请求，大规模集群中可能成为性能瓶颈。K8s 用几个手段缓解这个瓶颈——节点信息缓存避免每次 List、并行 Score 加速打分、批量调度减少锁竞争。对于超大规模集群（5000+ 节点），K8s 还支持多调度器——不同 Pod 用不同调度器，分散调度压力。
 
@@ -90,12 +90,12 @@ Filter 阶段排除不满足 Pod 约束条件的节点。每个 Filter 插件返
 
 | 内置 Filter 插件 | 作用 |
 |-----------------|------|
-| **PodFitsResources** | 节点是否有足够 CPU/内存 |
-| **PodFitsHostPorts** | Pod 需要的 hostPort 是否被占用 |
-| **NoVolumeZoneConflict** | PV 的 zone 与节点 zone 是否匹配 |
-| **MatchNodeSelector** | 节点 Label 是否匹配 nodeSelector |
-| **PodToleratesNodeTaints** | Pod 是否容忍节点的 Taint |
-| **VolumeBinding** | PVC 是否能绑定到节点的 PV |
+| PodFitsResources | 节点是否有足够 CPU/内存 |
+| PodFitsHostPorts | Pod 需要的 hostPort 是否被占用 |
+| NoVolumeZoneConflict | PV 的 zone 与节点 zone 是否匹配 |
+| MatchNodeSelector | 节点 Label 是否匹配 nodeSelector |
+| PodToleratesNodeTaints | Pod 是否容忍节点的 Taint |
+| VolumeBinding | PVC 是否能绑定到节点的 PV |
 
 这些 Filter 插件覆盖了最常见的硬约束——资源是否够（PodFitsResources）、端口是否冲突（PodFitsHostPorts）、存储是否兼容（NoVolumeZoneConflict、VolumeBinding）、节点选择是否匹配（MatchNodeSelector）、Taint 是否容忍（PodToleratesNodeTaints）。任何一个 Filter 插件返回 false，节点就被排除——这是"硬约束"的语义，不可商量。
 
@@ -109,11 +109,11 @@ Score 阶段对 Filter 通过的节点打分（0-100），选最高分的节点�
 
 | 内置 Score 插件 | 评分策略 |
 |----------------|---------|
-| **NodeResourcesFit** | 资源均衡（LeastRequested）或装箱（MostRequested） |
-| **InterPodAffinity** | Pod 亲和性打分 |
+| NodeResourcesFit | 资源均衡（LeastRequested）或装箱（MostRequested） |
+| InterPodAffinity | Pod 亲和性打分 |
 | **NodeAffinity** | 节点亲和性打分 |
-| **ImageLocality** | 节点是否已有镜像（避免拉取） |
-| **PodTopologySpread** | 拓扑分布（跨 zone/region 分散） |
+| ImageLocality | 节点是否已有镜像（避免拉取） |
+| PodTopologySpread | 拓扑分布（跨 zone/region 分散） |
 
 Score 插件的评分策略体现了不同的调度偏好。NodeResourcesFit 的 LeastRequested 策略偏好资源最空闲的节点——把 Pod 调度到负载最低的节点，实现负载均衡；MostRequested 策略偏好资源最满的节点——把 Pod 调度到负载最高的节点，实现装箱（bin-packing），减少节点数量节省成本。ImageLocality 偏好已有镜像的节点——避免拉取镜像的时间与带宽开销。PodTopologySpread 偏好拓扑分散的节点——把 Pod 分散到不同 zone/region，提高可用性。
 
@@ -130,7 +130,7 @@ NodeResourcesFit 的两种策略值得深入对比。LeastRequested 偏好资源
 
 ### 2.4 调度周期与绑定周期的分离
 
-上面三段流程听起来是一条直线，但调度器内部把它拆成了两个周期，这个拆分才是吞吐量的真正来源。**调度周期（scheduling cycle）**在单一 goroutine 里串行执行：取队首 Pod、取节点快照、Filter、Score、Reserve、Assume，之所以串行，是为了保证一次决策全程基于同一份缓存视图——如果 Filter 与 Score 之间节点状态被另一个 goroutine 改写，前面算出的可行解就可能当场失效。**绑定周期（binding cycle）**则被挪到独立 goroutine 中并行执行，并发度由 `--parallelism` 控制，理由很朴素：bind 本质上是一次 apiserver 写，它慢，但它不影响下一次决策，把它留在串行路径上只是白白阻塞队列。
+上面三段流程听起来是一条直线，但调度器内部把它拆成了两个周期，这个拆分才是吞吐量的真正来源。调度周期（scheduling cycle）在单一 goroutine 里串行执行：取队首 Pod、取节点快照、Filter、Score、Reserve、Assume，之所以串行，是为了保证一次决策全程基于同一份缓存视图——如果 Filter 与 Score 之间节点状态被另一个 goroutine 改写，前面算出的可行解就可能当场失效。绑定周期（binding cycle）则被挪到独立 goroutine 中并行执行，并发度由 `--parallelism` 控制，理由很朴素：bind 本质上是一次 apiserver 写，它慢，但它不影响下一次决策，把它留在串行路径上只是白白阻塞队列。
 
 决策一完成，调度器立刻调用 `AssumePod` 把 Pod 写进调度器缓存，让后续调度看到"这个节点的这些资源已被占用"；不这么做，并发调度就会把同一份资源判给两个 Pod，两者都以为自己拿到了节点。bind 失败时走 `ForgetPod` 回滚缓存，Pod 重新入队——这也解释了为什么 bind 失败不会在缓存里留下幽灵占位，下一轮 Filter 看到的资源账本是干净的。
 
@@ -165,8 +165,8 @@ spec:
 
 | 类型 | 说明 | Filter/Score |
 |------|------|-------------|
-| **requiredDuringScheduling** | 硬约束，必须满足 | Filter |
-| **preferredDuringScheduling** | 软约束，尽量满足 | Score |
+| requiredDuringScheduling | 硬约束，必须满足 | Filter |
+| preferredDuringScheduling | 软约束，尽量满足 | Score |
 
 NodeAffinity 是 nodeSelector 的增强版——nodeSelector 只能要求节点有特定 Label，NodeAffinity 支持更丰富的匹配操作符（In、NotIn、Exists、DoesNotExist、Gt、Lt），且区分硬约束（required）与软约束（preferred）。`requiredDuringSchedulingIgnoredDuringExecution` 是硬约束——不满足的节点在 Filter 阶段被排除；`preferredDuringSchedulingIgnoredDuringExecution` 是软约束——满足的节点在 Score 阶段得高分（权重 weight 控制影响程度）。
 
@@ -253,7 +253,7 @@ kubectl taint nodes node-1 dedicated=gpu:NoSchedule
 |-----------|------|
 | **NoSchedule** | 不调度新 Pod（已运行的 Pod 不受影响） |
 | **NoExecute** | 驱逐不容忍的已运行 Pod |
-| **PreferNoSchedule** | 尽量不调度（软约束） |
+| PreferNoSchedule | 尽量不调度（软约束） |
 
 Taint 的三个效果对应不同的排斥强度。NoSchedule 是"不调度新的"——已经运行的 Pod 不受影响，但新 Pod 不会调度到这个节点。NoExecute 是"驱逐已有的"——不仅不调度新 Pod，还驱逐已运行的不容忍 Pod，这是最强的排斥。PreferNoSchedule 是"尽量不调度"——软约束，调度器尽量避开但不是必须。
 
@@ -318,7 +318,7 @@ tolerations:
 
 ### 5.1 为什么需要 PodTopologySpread
 
-PodAntiAffinity 的 `requiredDuringScheduling` 能确保 Pod 分散到不同拓扑域，但它有一个局限——**只保证"不在一起"，不保证"均匀分布"**。譬如 3 个 zone，5 个 Pod，PodAntiAffinity（zone 级硬约束）会失败——3 个 zone 最多放 3 个 Pod（每个 zone 1 个），多余 2 个 Pod 永远 Pending。但实际需求可能是"尽量均匀分布，zone 间最多差 1 个"——5 个 Pod 分布为 2/2/1，而非每个 zone 1 个。
+PodAntiAffinity 的 `requiredDuringScheduling` 能确保 Pod 分散到不同拓扑域，但它有一个局限——只保证"不在一起"，不保证"均匀分布"。譬如 3 个 zone，5 个 Pod，PodAntiAffinity（zone 级硬约束）会失败——3 个 zone 最多放 3 个 Pod（每个 zone 1 个），多余 2 个 Pod 永远 Pending。但实际需求可能是"尽量均匀分布，zone 间最多差 1 个"——5 个 Pod 分布为 2/2/1，而非每个 zone 1 个。
 
 PodTopologySpread 解决这个问题——它用 `maxSkew` 参数控制拓扑域间的不均匀程度。`maxSkew: 1` 表示任意两个拓扑域的 Pod 数差不超过 1——5 个 Pod 在 3 个 zone 分布为 2/2/1，满足 maxSkew=1。
 
@@ -489,8 +489,8 @@ K8s 有两个内置的 PriorityClass：
 
 | PriorityClass | 值 | 说明 |
 |---------------|-----|------|
-| **system-cluster-critical** | 2000000000 | 集群关键组件（如 Calico、CoreDNS） |
-| **system-node-critical** | 2000001000 | 节点关键组件（如 kube-proxy、CNI） |
+| system-cluster-critical | 2000000000 | 集群关键组件（如 Calico、CoreDNS） |
+| system-node-critical | 2000001000 | 节点关键组件（如 kube-proxy、CNI） |
 
 > [!info] 核心概念：system-node-critical 比 system-cluster-critical 优先级更高
 > 节点关键组件（如 kube-proxy）比集群关键组件（如 CoreDNS）优先级更高——因为节点组件不运行，节点上的所有 Pod 都受影响。这个优先级层次确保了在资源紧张时，最基础的组件优先调度。自定义 PriorityClass 的值不要超过这两个内置值——1000000000 以下是用户可用的范围。
@@ -615,9 +615,9 @@ kubectl describe pod <pod-name>
 | 常见原因 | 解决方案 |
 |---------|---------|
 | **资源不足** | 扩容节点或减少 Pod 资源请求 |
-| **nodeSelector 不匹配** | 检查节点 Label |
+| nodeSelector 不匹配 | 检查节点 Label |
 | **Taint 不容忍** | 添加 Toleration 或移除 Taint |
-| **PodAntiAffinity 太严** | 放宽反亲和性或增加节点 |
+| PodAntiAffinity 太严 | 放宽反亲和性或增加节点 |
 | **PVC 无法绑定** | 检查 StorageClass 和 PV |
 
 `kubectl describe pod` 的 Events 部分是排查 Pending 的第一步——它会显示调度失败的具体原因，譬如"0/5 nodes are available: 5 Insufficient cpu"说明 5 个节点都因为 CPU 不足被排除。根据原因定位问题——资源不足扩容节点，亲和性不匹配调整配置，Taint 不容忍添加 Toleration。
@@ -662,7 +662,7 @@ Pod 通过 `spec.schedulerName` 指定调度器——默认是 `default-schedule
 
 多调度器的典型场景是——特殊工作负载需要专用调度器。譬如 GPU 任务用 GPU 拓扑感知调度器（感知 GPU 间的 NVLink 拓扑，把需要通信的 Pod 调度到 NVLink 相连的 GPU 上），普通任务用默认调度器。两个调度器并行运行，各自处理各自的 Pod。
 
-多调度器有一个重要约束——**多个调度器不能调度同一批节点上的同一批 Pod**。如果两个调度器都尝试调度一个 Pod，会产生冲突。K8s 用 `schedulerName` 隔离——每个 Pod 只被它指定的调度器调度，其他调度器忽略它。但节点资源是共享的——多个调度器可能同时把 Pod 调度到同一节点，导致资源超卖。避免这个问题需要调度器间协调，或者用节点分片（不同调度器管不同节点）。
+多调度器有一个重要约束——多个调度器不能调度同一批节点上的同一批 Pod。如果两个调度器都尝试调度一个 Pod，会产生冲突。K8s 用 `schedulerName` 隔离——每个 Pod 只被它指定的调度器调度，其他调度器忽略它。但节点资源是共享的——多个调度器可能同时把 Pod 调度到同一节点，导致资源超卖。避免这个问题需要调度器间协调，或者用节点分片（不同调度器管不同节点）。
 
 节点分片是多调度器的常见部署模式——把节点分成几组，每个调度器只管一组节点。譬如默认调度器管普通节点，GPU 调度器管 GPU 节点。这种分片避免了资源超卖——每个调度器在自己的节点组内有独占的资源视图，不需要与其他调度器协调。代价是资源利用率可能降低——某个调度器的节点组满了，即使其他调度器的节点组有空闲，也无法借用。
 
@@ -694,7 +694,7 @@ Descheduler 的工作模式是定期扫描集群，根据策略（譬如节点�
 调度器只做决策不做执行——更新 Pod.spec.nodeName，kubelet 通过 Watch 自己发现被分配的 Pod，决策与执行解耦。调度两阶段：Filter 排除不满足条件的节点（硬约束），Score 对候选节点打分（软约束），Bind 更新 nodeName。NodeAffinity 区分 required 与 preferred，PodAntiAffinity 确保高可用，Taint/Toleration 是节点级排斥机制，PodTopologySpread 比 PodAntiAffinity 更灵活。Scheduler Framework 是插件化架构，Reserve 解决并发调度资源超卖，优先级与抢占让高优先级 Pod 可驱逐低优先级 Pod。调度是权衡而非最优——资源利用率、可用性、性能、灵活性多目标权衡，没有最优策略，只有适合场景的策略。调度器有边界——最终一致、不做运行时调度、不保证公平、不感知实际负载、不处理跨集群调度，这些边界需要 Descheduler、VPA、ResourceQuota、Karmada 等组件补充。多调度器用节点分片或乐观并发协调——节点分片避免资源超卖但利用率低，乐观并发利用率高但冲突需重试，根据实际场景合理选择。
 
 > [!info] 专栏导航
-> 本文是 [[00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 11 篇，深入调度器算法。下一篇 [[12 CRD 与 Operator 模式：自定义控制器与扩展 K8s]] 将详细讨论 CRD 的定义、Controller-Runtime 框架、Operator 的设计模式和生产级最佳实践。
+> 本文是 [[云原生/Kubernetes/Kubernetes架构深度剖析/00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 11 篇，深入调度器算法。下一篇 [[12 CRD 与 Operator 模式：自定义控制器与扩展 K8s]] 将详细讨论 CRD 的定义、Controller-Runtime 框架、Operator 的设计模式和生产级最佳实践。
 
 ---
 

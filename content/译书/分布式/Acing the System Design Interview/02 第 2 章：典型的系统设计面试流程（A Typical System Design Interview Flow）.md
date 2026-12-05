@@ -202,6 +202,7 @@ Metrics 服务会依赖 Orders 服务来获取订单数据。一个指标请求�
 5. Bob 再次点击 Edit 按钮，这时他就可以开始编辑了。如果 Bob 是在 `edit_start` 之后至少 12 分钟再点击 Edit，他同样也能开始编辑。如果 Alice 在倒计时结束前没有保存修改，UI 会显示通知，告知她已无法继续保存这些更改。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 sequenceDiagram
     participant AliceHost as Alice 的后端主机
     participant BobHost as Bob 的后端主机
@@ -325,7 +326,7 @@ Scholl 等人（Boris Scholl, Trent Swanson & Peter Jausovec, *Cloud Native: Usi
 
 常见 FOSS 监控工具包括：
 
-- **Prometheus + Grafana**——Prometheus 负责监控，Grafana 负责可视化和仪表盘。
+- Prometheus + Grafana——Prometheus 负责监控，Grafana 负责可视化和仪表盘。
 - **Sensu**——一个使用 Redis 存储数据的监控系统。我们可以把 Sensu 配置为向第三方告警服务发送告警。
 - **Nagios**——一个监控与告警系统。
 - **Zabbix**——一个自带监控仪表盘工具的监控系统。

@@ -561,6 +561,12 @@ Hudi 解决的问题可以压缩成一句话：让"某一次写"成为湖上的�
 
 ---
 
+> [!info] 关联阅读
+> - [[大数据/数据湖/Hudi/00 专栏导览|同专栏导览]]
+> - [[中间件/深入浅出存储引擎/00 专栏导览|深入浅出存储引擎]]
+> - [[大数据/Hadoop/HDFS/00 专栏导览|HDFS 专栏]]
+> - [[分布式架构/数据密集型系统架构实战/00 专栏导览|数据密集型系统架构]]
+
 ## 参考资料
 
 1. Uber Engineering. [Hudi: Uber Engineering's Incremental Processing Framework on Apache Hadoop](https://www.uber.com/en-US/blog/hoodie/). 2017：CDC 增量入湖的原始问题陈述与 fileId、commit、record key 的基本布局。

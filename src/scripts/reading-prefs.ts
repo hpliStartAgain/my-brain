@@ -69,6 +69,8 @@ export function initReadingPrefs(signal: AbortSignal) {
 
   updateSelected("fontSize", root.getAttribute("data-font-size") || "md")
   updateSelected("width", root.getAttribute("data-width") || "normal")
+  updateSelected("fontFamily", root.getAttribute("data-font-family") || "sans")
+  updateSelected("lineHeight", root.getAttribute("data-line-height") || "standard")
 
   document.querySelectorAll<HTMLButtonElement>("[data-pref-group]").forEach((btn) => {
     btn.addEventListener(
@@ -83,6 +85,12 @@ export function initReadingPrefs(signal: AbortSignal) {
         } else if (group === "width") {
           root.setAttribute("data-width", value)
           localStorage.setItem("ting-width", value)
+        } else if (group === "fontFamily") {
+          root.setAttribute("data-font-family", value)
+          localStorage.setItem("ting-font-family", value)
+        } else if (group === "lineHeight") {
+          root.setAttribute("data-line-height", value)
+          localStorage.setItem("ting-line-height", value)
         }
         updateSelected(group, value)
       },
@@ -90,12 +98,31 @@ export function initReadingPrefs(signal: AbortSignal) {
     )
   })
 
-  // Mobile column sidebar drawer
+  // Mobile column sidebar drawer with backdrop, scroll lock and ESC close
   const mobileMenuBtn = document.getElementById("mobile-menu-btn")
+  const drawerBackdrop = document.getElementById("mobile-drawer-backdrop")
+  const syncDrawer = () => {
+    const open = document.body.classList.contains("mobile-drawer-open")
+    if (drawerBackdrop) drawerBackdrop.hidden = !open
+    document.body.style.overflow = open ? "hidden" : ""
+  }
+  const closeDrawer = () => {
+    document.body.classList.remove("mobile-drawer-open")
+    syncDrawer()
+  }
   mobileMenuBtn?.addEventListener(
     "click",
     () => {
       document.body.classList.toggle("mobile-drawer-open")
+      syncDrawer()
+    },
+    { signal },
+  )
+  drawerBackdrop?.addEventListener("click", closeDrawer, { signal })
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key === "Escape" && document.body.classList.contains("mobile-drawer-open")) closeDrawer()
     },
     { signal },
   )
@@ -105,9 +132,12 @@ export function initReadingPrefs(signal: AbortSignal) {
       if (!document.body.classList.contains("mobile-drawer-open")) return
       const target = e.target as HTMLElement
       if (!target.closest(".column-sidebar") && !target.closest("#mobile-menu-btn")) {
-        document.body.classList.remove("mobile-drawer-open")
+        closeDrawer()
       }
     },
     { signal },
   )
+  signal.addEventListener("abort", () => {
+    if (document.body.classList.contains("mobile-drawer-open")) document.body.style.overflow = ""
+  })
 }

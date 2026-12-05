@@ -590,6 +590,12 @@ REST Catalog 是 Iceberg 社区定义的一组 HTTP 接口，覆盖命名空间�
 
 ---
 
+> [!info] 关联阅读
+> - [[大数据/数据湖/Iceberg/00 专栏导览|同专栏导览]]
+> - [[中间件/深入浅出存储引擎/00 专栏导览|深入浅出存储引擎]]
+> - [[大数据/Hadoop/HDFS/00 专栏导览|HDFS 专栏]]
+> - [[分布式架构/数据密集型系统架构实战/00 专栏导览|数据密集型系统架构]]
+
 ## 参考资料
 
 1. [Iceberg Table Spec](https://github.com/apache/iceberg/blob/main/format/spec.md)：格式版本、表元数据字段、快照与 manifest 结构、各版本变更的权威定义。

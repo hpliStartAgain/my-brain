@@ -145,7 +145,7 @@ flowchart LR
 
 而 `ALTER TABLE ... ADD PARTITION` 每加一个分区，大约新增：`PARTITIONS` 一行、`PARTITION_KEY_VALS` 两行、`PARTITION_PARAMS` 五到八行、`SDS` 一行，合计九到十二行。按每天八个大区计算，一天的写入就是近百行元数据；按三年天分区计算，八万多个分区的表在元数据库里的行数在百万量级——注意这里说的还只是八万分区，不是百万分区。
 
-这个算术马上就能推出一个结论：元数据体量**由分区数主导，而非表数**。一个有一万张表、每表百来个分区的集群，元数据库里百分之九十以上的行来自分区相关的四张表；把监控和容量规划的重点放在"表数量"上，基本属于看错了地方。
+这个算术马上就能推出一个结论：元数据体量由分区数主导，而非表数。一个有一万张表、每表百来个分区的集群，元数据库里百分之九十以上的行来自分区相关的四张表；把监控和容量规划的重点放在"表数量"上，基本属于看错了地方。
 
 ---
 
@@ -217,7 +217,7 @@ HMS 的部署形态由一个配置项决定：`hive.metastore.uris`。当它为�
 
 内嵌模式在开发环境里几乎是完美的：不用装数据库、不用起服务、一条命令就能建表查询。它的单人单机体验甚至比 MySQL 方案更顺手，因为整个元数据就是一个可以随手删掉的目录。
 
-但它有一个硬约束：Derby 的进程内锁**只允许一个 JVM 打开同一个库**。这个约束不是 Hive 加上去的，是 Derby 自己的进程内锁与 `db.lck` 文件机制。第二个进程去打开同一个 `metastore_db` 时，拿不到锁，于是报出那个让无数初学者困惑的错误——`ERROR XSDB6: Another instance of Derby may have already booted the database`，或者一句语焉不详的"Unable to obtain lock"。更隐蔽的情形是同一个进程里起了两个 Hive 实例，锁在进程内也能撞上。
+但它有一个硬约束：Derby 的进程内锁只允许一个 JVM 打开同一个库。这个约束不是 Hive 加上去的，是 Derby 自己的进程内锁与 `db.lck` 文件机制。第二个进程去打开同一个 `metastore_db` 时，拿不到锁，于是报出那个让无数初学者困惑的错误——`ERROR XSDB6: Another instance of Derby may have already booted the database`，或者一句语焉不详的"Unable to obtain lock"。更隐蔽的情形是同一个进程里起了两个 Hive 实例，锁在进程内也能撞上。
 
 于是内嵌模式的边界非常清晰：适合一个人在本地验证，不适合任何两人以上同时使用的场景，更不适合长期运行的服务。理由不止是锁——Derby 没有网络服务端、没有独立的备份与审计体系，元数据与查询还共用同一份 JVM 内存和同一个磁盘目录，一次大查询的 GC 抖动会连累元数据访问。
 
@@ -235,7 +235,7 @@ HMS 的部署形态由一个配置项决定：`hive.metastore.uris`。当它为�
 
 Hive 3 起这件事做得更彻底：元数据服务被拆成独立的 `standalone-metastore` 模块，`metastore-server` 可以脱离 Hive 发行版单独构建与部署，启动方式还是 `hive --service metastore`，对外只暴露一个 Thrift 端口。配套的变化在配置上：新配置项以前缀 `metastore.*` 出现（譬如 `metastore.rawstore.impl`、`metastore.warehouse.dir`），老配置里的 `hive.metastore.*` 仍被兼容读取。
 
-独立部署还有一个必须承认的代价：**schema 版本与二进制版本绑定**。元数据库里有一张记录 schema 版本的表，服务启动时做兼容性校验，版本不匹配直接拒绝服务。这意味着单独升级 metastore-server 可行，但必须连同 `schematool` 的升级步骤一起规划，回滚也必须有对应的库备份。
+独立部署还有一个必须承认的代价：schema 版本与二进制版本绑定。元数据库里有一张记录 schema 版本的表，服务启动时做兼容性校验，版本不匹配直接拒绝服务。这意味着单独升级 metastore-server 可行，但必须连同 `schematool` 的升级步骤一起规划，回滚也必须有对应的库备份。
 
 ### 4.4 两条接口边界：Thrift 与请求对象
 

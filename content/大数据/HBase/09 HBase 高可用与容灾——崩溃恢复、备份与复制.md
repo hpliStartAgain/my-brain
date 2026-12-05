@@ -101,7 +101,7 @@ stateDiagram-v2
 
 一个 RegionServer 上的所有普通 Region 共享同一组 WAL 文件，这是顺序 I/O 的代价换来的设计。每条 WAL 记录由 `WALKey` 与 `WALEdit` 组成，`WALKey` 里带着 `encodedRegionName` 与 `logSeqNum`，也就是说"这条写入属于谁"这个信息是逐条携带的，而文件本身是按时间顺序摊开的混合体。故障之后，这些 Region 会被分给不同的机器，可能落在同一台上，也可能落在十台上；每台机器打开自己接手的 Region 时，只应该看到属于自己的那些日志。
 
-于是分裂要做的事情就确定了：顺序读一遍故障机的 WAL 文件，**按 `encodedRegionName` 分桶**，把每个桶里的记录按 `logSeqNum` 顺序写到该 Region 目录下的 `recovered.edits` 子目录里，文件名用序号命名。写成文件而不是直接把条目发给某个 RS，有两个原因：一是接管者尚未确定，分裂的时候还不知道哪个 Region 会被分到哪台机器；二是重放必须在打开 Region 的路径上做，因为只有那里才知道这个 Region 的 HFile 已经覆盖到哪个序号，才能决定哪些条目是多余的。
+于是分裂要做的事情就确定了：顺序读一遍故障机的 WAL 文件，按 `encodedRegionName` 分桶，把每个桶里的记录按 `logSeqNum` 顺序写到该 Region 目录下的 `recovered.edits` 子目录里，文件名用序号命名。写成文件而不是直接把条目发给某个 RS，有两个原因：一是接管者尚未确定，分裂的时候还不知道哪个 Region 会被分到哪台机器；二是重放必须在打开 Region 的路径上做，因为只有那里才知道这个 Region 的 HFile 已经覆盖到哪个序号，才能决定哪些条目是多余的。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -204,7 +204,7 @@ HDFS 的三副本解决的是"某个数据块所在的磁盘或机器坏了"这�
 
 HFile 一旦写成就不再修改，Compaction 的做法是"读旧文件、写新文件、丢掉旧文件"，而不是原地更新。这个不可变性让"拍摄某一时刻的表状态"可以退化成一件很轻的事：只要记下这一刻每个 Region 的每个 Store 目录下有哪些 HFile，就足以在将来把表还原成那一刻的样子，数据块一个字节都不用搬。
 
-实现上分为两个角色。Master 侧由 `SnapshotManager` 与 `TakeSnapshotHandler` 驱动，前者负责把快照请求落到 HDFS、后者负责按表分派；RegionServer 侧对每个 Region 执行"准备快照描述、必要时 flush、把该 Region 的 StoreFile 清单写进一份 manifest"。所有 Region 的 manifest 汇总成快照的 `data.manifest`，与表描述符一起放在根目录下的 `.hbase-snapshot/<snapshotName>/` 里。整个过程中真正被写入 HDFS 的只有**这些 KB 级的元数据文件**。两个超时参数值得记住：`hbase.snapshot.region.timeout` 与 `hbase.snapshot.master.timeout.millis` 默认都是 300000 毫秒，前者限定单个 Region 拍快照的等待时间，后者限定 Master 侧的整体等待；Region 多、MemStore 大时容易撞上它们。
+实现上分为两个角色。Master 侧由 `SnapshotManager` 与 `TakeSnapshotHandler` 驱动，前者负责把快照请求落到 HDFS、后者负责按表分派；RegionServer 侧对每个 Region 执行"准备快照描述、必要时 flush、把该 Region 的 StoreFile 清单写进一份 manifest"。所有 Region 的 manifest 汇总成快照的 `data.manifest`，与表描述符一起放在根目录下的 `.hbase-snapshot/<snapshotName>/` 里。整个过程中真正被写入 HDFS 的只有这些 KB 级的元数据文件。两个超时参数值得记住：`hbase.snapshot.region.timeout` 与 `hbase.snapshot.master.timeout.millis` 默认都是 300000 毫秒，前者限定单个 Region 拍快照的等待时间，后者限定 Master 侧的整体等待；Region 多、MemStore 大时容易撞上它们。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%

@@ -66,19 +66,19 @@ graph TD
 
 | 阶段 | 职责 | 失败行为 |
 |------|------|---------|
-| **Panic Recovery** | 捕获 handler 中的 panic，返回 500 而非崩溃 | 返回 500 |
-| **Request Tracing** | 为请求分配 trace ID，记录各阶段耗时 | 不影响请求 |
-| **Request Audit** | 记录请求的审计日志（谁、何时、做了什么） | 不影响请求（日志异步） |
-| **Authentication** | 验证请求者身份（TLS/Token/OIDC/SA） | 401 Unauthorized |
-| **Authorization** | 检查请求者是否有权限执行操作 | 403 Forbidden |
-| **Mutating Admission** | 修改请求对象（注入 sidecar、设默认值） | 拒绝请求 |
+| Panic Recovery | 捕获 handler 中的 panic，返回 500 而非崩溃 | 返回 500 |
+| Request Tracing | 为请求分配 trace ID，记录各阶段耗时 | 不影响请求 |
+| Request Audit | 记录请求的审计日志（谁、何时、做了什么） | 不影响请求（日志异步） |
+| Authentication | 验证请求者身份（TLS/Token/OIDC/SA） | 401 Unauthorized |
+| Authorization | 检查请求者是否有权限执行操作 | 403 Forbidden |
+| Mutating Admission | 修改请求对象（注入 sidecar、设默认值） | 拒绝请求 |
 | **Decode** | 将请求 body 反序列化为 Go 对象 | 400 Bad Request |
 | **Validation** | Schema 校验（字段类型、必填、枚举值） | 422 Unprocessable Entity |
-| **Validating Admission** | 业务规则验证（如 PodSecurity） | 422 |
-| **RESTStorage Route** | 路由到对应资源的处理逻辑 | 404 Not Found |
+| Validating Admission | 业务规则验证（如 PodSecurity） | 422 |
+| RESTStorage Route | 路由到对应资源的处理逻辑 | 404 Not Found |
 | **etcd Persist** | 序列化并写入 etcd | 500 |
 | **Watch Notify** | 通知订阅该资源的 Watcher | 不影响响应 |
-| **Response Encode** | 将结果序列化为 JSON/protobuf 返回 | - |
+| Response Encode | 将结果序列化为 JSON/protobuf 返回 | - |
 
 > [!info] 核心概念：Handler Chain 是洋葱模型
 > API Server 的 Handler Chain 是"洋葱模型"——外层 handler 包裹内层 handler，请求从外到内依次通过每层，响应从内到外依次返回。每层 handler 可以在请求通过前做预处理（如认证）、在响应返回后做后处理（如审计日志记录）。这种分层设计使得每个关注点（安全、审计、限流）可以独立添加或移除，不影响其他层。洋葱模型是 Web 框架中的常见模式——Go 的 chi、gin，Python 的 Django、Flask 都有类似的中间件链设计。API Server 的 Handler Chain 本质上就是一组中间件的有序组合，每个中间件处理一个关注点。
@@ -93,7 +93,7 @@ Handler Chain 的设计也影响了 API Server 的扩展方式。每一层 handl
 
 ### 1.4 优先级与公平性：请求排队的第二道闸门
 
-Handler Chain 之后还有一道不画在链路图上的闸门——**API Priority and Fairness（APF）**。它在 1.20 达到 GA，取代了 MaxInFlightLimit 那种"所有请求共享一个计数器"的粗粒度限流。APF 的模型分两级：**FlowSchema** 按请求的 user、group、namespace、resource 等属性把请求匹配到一个 **PriorityLevelConfiguration**，后者再按 `spec.limited.assuredConcurrencyShares` 拿到该优先级层应得的并发份额。份额最终折算成**席位（seats）**——总席位数由 `--max-requests-inflight` 与 `--max-mutating-requests-inflight` 之和决定，再按各层的 shares 比例分配，所以这两个参数在 APF 时代并未消失，只是从"直接上限"退化为"席位总量基数"。`limitResponse.type` 决定超额后的行为：取 `Queue` 时请求进入该 flow 专属的队列排队等待，取 `Reject` 时立即返回 429。
+Handler Chain 之后还有一道不画在链路图上的闸门——API Priority and Fairness（APF）。它在 1.20 达到 GA，取代了 MaxInFlightLimit 那种"所有请求共享一个计数器"的粗粒度限流。APF 的模型分两级：**FlowSchema** 按请求的 user、group、namespace、resource 等属性把请求匹配到一个 PriorityLevelConfiguration，后者再按 `spec.limited.assuredConcurrencyShares` 拿到该优先级层应得的并发份额。份额最终折算成**席位（seats）**——总席位数由 `--max-requests-inflight` 与 `--max-mutating-requests-inflight` 之和决定，再按各层的 shares 比例分配，所以这两个参数在 APF 时代并未消失，只是从"直接上限"退化为"席位总量基数"。`limitResponse.type` 决定超额后的行为：取 `Queue` 时请求进入该 flow 专属的队列排队等待，取 `Reject` 时立即返回 429。
 
 排队本身用 shuffle sharding 加公平排队实现，把一个大 flow 打散到多个队列，避免单个大客户端把队列占满而饿死小客户端。默认配置把请求划成 system、node-high、workload-high、workload-leader-election、global-default、catch-all 六层，catch-all 是 `Reject` 兜底，任何没有被前五个 FlowSchema 匹配上的请求都在这里被拒。watch、exec、proxy 这类长时请求由 LongRunningFunc 识别后绕过 APF——否则一个挂上几分钟的 watch 会长期占住席位，把短请求挤死。需要记住的是 APF 与 MaxInFlightLimit 是二选一：启用 APF 后后者不再生效，但两个 inflight 参数仍作为席位总量基数存在。
 
@@ -109,10 +109,10 @@ API Server 支持多种认证方式，将它们组织为一条**认证链**—�
 
 | 认证方式 | 机制 | 适用场景 |
 |---------|------|---------|
-| **Client Certificate** | TLS 客户端证书验证 | 组件间通信（kubelet→API Server） |
+| Client Certificate | TLS 客户端证书验证 | 组件间通信（kubelet→API Server） |
 | **Token** | Bearer Token（如 Bootstrap Token） | 外部系统接入 |
 | **OIDC** | OpenID Connect（如 Google/Azure AD） | 用户认证 |
-| **ServiceAccount Token** | SA 的 JWT Token | Pod 内访问 API Server |
+| ServiceAccount Token | SA 的 JWT Token | Pod 内访问 API Server |
 | **Basic Auth** | 用户名密码（已废弃） | 不推荐 |
 
 这五种认证方式覆盖了 K8s 的所有使用场景——组件间通信用 Client Certificate（双向 TLS，最高安全），用户用 OIDC（对接企业身份系统），Pod 用 ServiceAccount Token（自动注入），外部系统用 Bearer Token（简单接入）。Basic Auth 已废弃，不应在生产环境使用。
@@ -197,8 +197,8 @@ graph LR
 
 | 阶段 | 能力 | 示例 |
 |------|------|------|
-| **Mutating Admission** | 修改请求对象 | 注入 sidecar（Istio）、设默认 StorageClass、注入 ServiceAccount |
-| **Validating Admission** | 接受或拒绝（不能修改） | PodSecurity 校验、资源配额检查、镜像签名验证 |
+| Mutating Admission | 修改请求对象 | 注入 sidecar（Istio）、设默认 StorageClass、注入 ServiceAccount |
+| Validating Admission | 接受或拒绝（不能修改） | PodSecurity 校验、资源配额检查、镜像签名验证 |
 
 这两个阶段的分工体现了"修改与验证分离"的设计原则——Mutating Admission 负责修改（可以改变对象内容），Validating Admission 负责验证（只能接受或拒绝，不能修改）。这种分离使得验证逻辑可以基于"最终对象"做判断，而非基于"修改前或修改后的某个中间状态"。
 
@@ -336,7 +336,7 @@ graph LR
 
 ### 4.4 版本转换的无损性边界
 
-K8s 的类型系统是 hub-and-spoke 结构：存储版本是 hub，其余所有对外版本都是 spoke，任意两个 spoke 之间的转换必须经过 hub 中转，而不是两两直连。`conversion-gen` 只能为字段同构的版本生成机械转换，字段名不同、类型不同或语义不同的版本必须手写 `ConvertTo/ConvertFrom`。真正的约束来自 API 约定中的 **round-trip 无损**——`v1beta1 → v1 → v1beta1` 得到的对象必须与原始对象等价（status 等子资源除外），否则该字段在写入存储版本的那一刻就已经丢失，读回时无论如何都无法还原。这就是"新增字段必须是可选、且不能改变既有字段语义"这条规则的深层原因：它不是风格偏好，而是 round-trip 契约的硬性约束。
+K8s 的类型系统是 hub-and-spoke 结构：存储版本是 hub，其余所有对外版本都是 spoke，任意两个 spoke 之间的转换必须经过 hub 中转，而不是两两直连。`conversion-gen` 只能为字段同构的版本生成机械转换，字段名不同、类型不同或语义不同的版本必须手写 `ConvertTo/ConvertFrom`。真正的约束来自 API 约定中的 round-trip 无损——`v1beta1 → v1 → v1beta1` 得到的对象必须与原始对象等价（status 等子资源除外），否则该字段在写入存储版本的那一刻就已经丢失，读回时无论如何都无法还原。这就是"新增字段必须是可选、且不能改变既有字段语义"这条规则的深层原因：它不是风格偏好，而是 round-trip 契约的硬性约束。
 
 有损转换的典型形态有三种——字段重命名、单位变化、默认值从"未设置"变成"显式零值"，最后一种最隐蔽，因为对象看起来"有值"了，但客户端从未设置过它。另一条边界在裁剪：`spec.preserveUnknownFields: false` 时未知字段会在写入前被 pruning 掉，客户端塞进去的自定义字段根本进不了 etcd，也就谈不上读回。CRD 的 conversion webhook 还有独立的失败面——webhook 不可用时该 CRD 的读写会全部失败，不存在"降级为不做转换"的路径，这正是 conversion webhook 必须与 CRD 同生命周期部署的原因。
 
@@ -456,7 +456,7 @@ type watchCache struct {
 | 组件 | 作用 |
 |------|------|
 | **环形缓冲区** | 存储最近的 N 个事件（默认 100） |
-| **resourceVersion** | 缓存对应的 etcd 版本 |
+| resourceVersion | 缓存对应的 etcd 版本 |
 | **本地 store** | 所有资源的完整缓存（用于 List 请求） |
 
 这三个组件构成了 Watch Cache 的"三层结构"——环形缓冲区服务 Watch 请求（增量事件），本地 store 服务 List 请求（全量数据），resourceVersion 标识缓存的版本。这种分层设计使得 Watch Cache 既能高效处理 Watch（从环形缓冲区读取），又能高效处理 List（从本地 store 读取），无需分别查询 etcd。
@@ -521,7 +521,7 @@ K8s 1.20 引入了 API Priority and Fairness（APF）机制，替代了传统的
 | 问题 | 症状 | 排查方法 |
 |------|------|---------|
 | **请求排队** | API 响应慢，max-requests-inflight 达上限 | 调高 max-requests-inflight |
-| **Watch Cache 不够** | Watch 延迟高 | 调高 watch-cache-size |
+| Watch Cache 不够 | Watch 延迟高 | 调高 watch-cache-size |
 | **etcd 瓶颈** | 写入慢，etcd 延迟高 | 检查 etcd 磁盘 IOPS |
 | **准入 Webhook 慢** | 创建/更新请求慢 | 检查 Webhook 响应时间 |
 | **客户端 List 全量** | 大 List 拖慢 API Server | 改用 Watch 或分页 List |
@@ -549,7 +549,7 @@ API Aggregation Layer 是 K8s 扩展 API 的机制之一——它允许第三方
 
 ### 8.1 扩展 API 端点
 
-K8s 支持通过 **API Aggregation Layer** 扩展 API 端点——注册一个新的 API Group，由独立的 API Server（APIServices）处理，主 API Server 代理请求。Aggregation Layer 与 CRD 的根本差异在于存储位置——CRD 复用主 API Server 的 etcd，Aggregation Layer 用独立存储，这决定了它们的适用场景。
+K8s 支持通过 API Aggregation Layer 扩展 API 端点——注册一个新的 API Group，由独立的 API Server（APIServices）处理，主 API Server 代理请求。Aggregation Layer 与 CRD 的根本差异在于存储位置——CRD 复用主 API Server 的 etcd，Aggregation Layer 用独立存储，这决定了它们的适用场景。
 
 Aggregation Layer 与 CRD 是 K8s 扩展 API 的两种方式。CRD 是 K8s 1.7 引入的，它简化了扩展 API 的流程——定义一个 YAML 就能注册新资源。Aggregation Layer 是 K8s 1.8 引入的，它提供了更灵活的扩展方式——可以用任何语言实现独立 API Server。两种方式各有适用场景，理解它们的差异是选择扩展方式的基础。
 
@@ -570,7 +570,7 @@ graph LR
 | 扩展方式 | 机制 | 适用场景 |
 |---------|------|---------|
 | **CRD** | 在主 API Server 注册新资源类型 | 大多数扩展场景 |
-| **Aggregation Layer** | 独立 API Server 处理新 Group | 需要独立存储/逻辑的场景 |
+| Aggregation Layer | 独立 API Server 处理新 Group | 需要独立存储/逻辑的场景 |
 
 这两种扩展方式的根本差异在于"存储位置"——CRD 把新资源存储在主 API Server 的 etcd 中，Aggregation Layer 把新资源存储在独立 API Server 的存储中（可以是内存、数据库、或其他存储）。这个差异决定了它们的适用场景：需要持久化且访问频率不高的资源用 CRD（复用 etcd），需要高性能或特殊存储的资源用 Aggregation Layer（独立存储）。
 
@@ -598,7 +598,7 @@ API Server 的设计哲学可以概括为"分层加协商"——每个关注点�
 从 1.0 到 1.28+，API Server 经历了多次渐进式优化——Watch Cache（1.0+）、protobuf 默认序列化（1.6+）、Bookmark 事件（1.16）、Server-Side Apply（1.18+）、API Priority and Fairness（1.20+）——每次都针对特定瓶颈，而非推倒重来。理解这条链路，是定位 API Server 性能问题和故障的前提。
 
 > [!info] 专栏导航
-> 本文是 [[00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 04 篇，深入 API Server 的请求处理链路。上一篇 [[03 架构全景：控制平面、数据平面与一个 Pod 的完整生命周期]] 建立了架构全景认知，本文深入了 API Server 的内部实现。下一篇 [[05 认证、授权与准入控制：K8s 的安全三级防线]] 将详细讨论 K8s 的安全机制——TLS 双向认证、OIDC 集成、RBAC 权限模型、Pod Security Standards、Admission Webhook 的配置和使用。
+> 本文是 [[云原生/Kubernetes/Kubernetes架构深度剖析/00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 04 篇，深入 API Server 的请求处理链路。上一篇 [[03 架构全景：控制平面、数据平面与一个 Pod 的完整生命周期]] 建立了架构全景认知，本文深入了 API Server 的内部实现。下一篇 [[05 认证、授权与准入控制：K8s 的安全三级防线]] 将详细讨论 K8s 的安全机制——TLS 双向认证、OIDC 集成、RBAC 权限模型、Pod Security Standards、Admission Webhook 的配置和使用。
 
 ---
 

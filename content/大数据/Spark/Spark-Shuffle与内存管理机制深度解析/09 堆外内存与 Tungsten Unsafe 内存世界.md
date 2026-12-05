@@ -93,7 +93,7 @@ flowchart LR
 
 把缓存块本身放到堆外，只有 `StorageLevel.OFF_HEAP` 这一个级别。前提是堆外池已经打开，块以序列化字节的形态存放在堆外存储池里；块目录（block id、大小、副本状态）这类元数据仍在堆内，由 BlockManager 记账。一块 200MiB 的缓存在 `OFF_HEAP` 下，堆内占用的只是几十字节的条目，堆外占用的是序列化之后的 200MiB 上下。
 
-这一块与执行侧的关系要划清：它**只解决存得下，不解决算得快**。缓存块换了地方，不会让任何一次 join 或聚合多拿到一个字节的执行内存，因为存储与执行分属两只池子；堆外那两只池子同样按 `spark.memory.storageFraction` 划保护线，两套池子之间的隔离规则与堆内完全一致，见 [[大数据/Spark/读书笔记-spark内核/04_存储与容错机制/2. Spark内存管理模型深度解析|统一内存池的两个视图]] 第 8 章。判据在 Executor 页的堆外存储行与 Storage 页的存储级别列：堆外存储用量能不能涨起来、目标数据集的 `Fraction Cached` 是否到 100%、以及块大小与对象形态的比值是否落在预期区间。
+这一块与执行侧的关系要划清：它只解决存得下，不解决算得快。缓存块换了地方，不会让任何一次 join 或聚合多拿到一个字节的执行内存，因为存储与执行分属两只池子；堆外那两只池子同样按 `spark.memory.storageFraction` 划保护线，两套池子之间的隔离规则与堆内完全一致，见 [[大数据/Spark/读书笔记-spark内核/04_存储与容错机制/2. Spark内存管理模型深度解析|统一内存池的两个视图]] 第 8 章。判据在 Executor 页的堆外存储行与 Storage 页的存储级别列：堆外存储用量能不能涨起来、目标数据集的 `Fraction Cached` 是否到 100%、以及块大小与对象形态的比值是否落在预期区间。
 
 还有一处代价常被算漏：`OFF_HEAP` 的块是序列化形态，每次读回都要反序列化。只读一次的数据集换成 `OFF_HEAP`，付了序列化的钱，省下的只是堆上那一时的对象，账并不划算。缓存块在池子里的存取与驱逐路径，见 [[大数据/Spark/Spark-Shuffle与内存管理机制深度解析/07 Execution 与 Storage 的动态边界|Execution 与 Storage 的动态边界]] 第 2 章与第 6 章。
 
@@ -101,7 +101,7 @@ flowchart LR
 
 Shuffle 拉取、块传输、RPC 都走 Netty，而 Netty 默认优先用直接缓冲：`spark.shuffle.io.preferDirectBufs`（1.2.0 起）与 `spark.network.io.preferDirectBufs`（3.0 起，作用于共享分配器）默认都是 true。官方文档对后者的解释很直白，堆外缓冲用于减少 shuffle 与缓存块传输过程中的 GC，如果环境里堆外内存本来就紧，可以关掉，强制所有分配走堆内。
 
-**这笔内存的额度不归 Spark 管**。它的上限是 JVM 的直接内存上限，未显式设置 `-XX:MaxDirectMemorySize` 时 HotSpot 按堆的上限同等对待；而容器额度是按堆加 overhead 申请的，于是直接内存天然带着一个和堆同量级的缺口。用量的形状由并发决定：每个 reduce task 同时拉取的量受 `spark.reducer.maxSizeInFlight`（默认 48m）约束，在途块总量大致是并发数乘这个常数；单个远程块超过 `spark.network.maxRemoteBlockSizeFetchToMem`（默认 200m，3.0 之前的键名没有 `network.` 前缀，那是现在仍被兼容的旧名）时改走落盘，避免一个巨大请求把直接内存顶穿。文件侧还有一处容易漏的：4.0 起的 `spark.shuffle.file.merge.buffer` 默认 32k，官方文档写明它用堆外缓冲，按同时打开的文件数乘起来并不小。
+这笔内存的额度不归 Spark 管。它的上限是 JVM 的直接内存上限，未显式设置 `-XX:MaxDirectMemorySize` 时 HotSpot 按堆的上限同等对待；而容器额度是按堆加 overhead 申请的，于是直接内存天然带着一个和堆同量级的缺口。用量的形状由并发决定：每个 reduce task 同时拉取的量受 `spark.reducer.maxSizeInFlight`（默认 48m）约束，在途块总量大致是并发数乘这个常数；单个远程块超过 `spark.network.maxRemoteBlockSizeFetchToMem`（默认 200m，3.0 之前的键名没有 `network.` 前缀，那是现在仍被兼容的旧名）时改走落盘，避免一个巨大请求把直接内存顶穿。文件侧还有一处容易漏的：4.0 起的 `spark.shuffle.file.merge.buffer` 默认 32k，官方文档写明它用堆外缓冲，按同时打开的文件数乘起来并不小。
 
 越界的形态很有辨识度：`OutOfMemoryError: Direct buffer memory`，异常文本里带 `Direct buffer` 字样，与 `Java heap space` 完全不是一回事；它往往出现在拉取最密集的那几分钟，而堆的水位反而很低。看到这条异常就去查 `offHeap.size`，方向从一开始就错了，该查的是并发拉取数与 `preferDirectBufs`。
 
@@ -113,7 +113,7 @@ Shuffle 拉取、块传输、RPC 都走 Netty，而 Netty 默认优先用直接�
 
 还有一笔 4.1 起才有的账：`spark.memory.unmanagedMemoryPollingInterval` 默认 0，关闭时这些「自己管内存」的组件按零计；打开后内存管理器会定期向它们查询用量，并在计算统一池上限时先减掉。这笔账的性质要单独记一句：它不是「Spark 之外」的内存，而是「不在 M 账上」的内存，展开见 [[大数据/Spark/Spark-Shuffle与内存管理机制深度解析/06 Spark 统一内存管理模型|统一内存模型]] 第 4 章。
 
-四块地摊在容器额度里，只有前两块在 Spark 的池子里；后两块**不在任何池子的账上，只在容器的账上**，这句话是后面所有排查的出发点。
+四块地摊在容器额度里，只有前两块在 Spark 的池子里；后两块不在任何池子的账上，只在容器的账上，这句话是后面所有排查的出发点。
 
 ---
 
@@ -162,7 +162,7 @@ flowchart TD
 
 这里的比喻很贴切：开关换的是仓库的门锁，货还留在旧仓库里。堆外那份额度一旦开出来，只有从 `TaskMemoryManager` 申请页的路径才会走过去用它；已经在堆上的对象、已经建好的缓存块、用户代码里 `new` 出来的集合，都不会自己搬过去。
 
-**行壳在堆上，字节区才可能在堆外**，这是判据一的核心。三个证据足以定性：堆转储里 `[B` 是否仍占大头、目标数据集的存储级别是否显示为 Off Heap、Executor 页堆外那组行里的 storage 与 execution 是否都贴着零。三条同时成立，说明这批数据压根没进堆外池，调 `size` 只是给一块空仓库加面积。
+行壳在堆上，字节区才可能在堆外，这是判据一的核心。三个证据足以定性：堆转储里 `[B` 是否仍占大头、目标数据集的存储级别是否显示为 Off Heap、Executor 页堆外那组行里的 storage 与 execution 是否都贴着零。三条同时成立，说明这批数据压根没进堆外池，调 `size` 只是给一块空仓库加面积。
 
 处置方向按目标分三支：要让缓存搬家，换 `StorageLevel.OFF_HEAP`；要让 SQL 执行搬上二进制路径，用 DataFrame 算子（内部本来就是 `UnsafeRow`）并确认内存模式已切；两者都不适用时，接受「堆内就是它该在的地方」，转去查 GC 与对象形态。
 
@@ -180,7 +180,7 @@ flowchart TD
 
 第三种落差是死法不对。堆外不参与 GC，但仍计入容器的常驻内存，于是失败形态不是 `Java heap space`，而是进程被 SIGKILL：退出码 137、没有 `hs_err_pid`、没有堆转储、日志戛然而止。SIGKILL 不给 JVM 任何写现场的机会，所以「没有堆转储」这件事本身就是一条证据，而不是现场丢了。
 
-**GC 看不见它，cgroup 看得见**。三个地方能确认这条路径：`kubectl describe pod` 里的 `Last State: Terminated`、`Reason: OOMKilled`、`Exit Code: 137`；cgroup v2 的 `memory.events` 里 `oom_kill` 计数上涨（v1 是 `memory.oom_control`）；YARN 侧则是 “Container killed by YARN for exceeding memory limits” 与 physical memory 的用量对比。三条里任意两条成立，就可以把「堆内不够」这条线排除掉。
+GC 看不见它，cgroup 看得见。三个地方能确认这条路径：`kubectl describe pod` 里的 `Last State: Terminated`、`Reason: OOMKilled`、`Exit Code: 137`；cgroup v2 的 `memory.events` 里 `oom_kill` 计数上涨（v1 是 `memory.oom_control`）；YARN 侧则是 “Container killed by YARN for exceeding memory limits” 与 physical memory 的用量对比。三条里任意两条成立，就可以把「堆内不够」这条线排除掉。
 
 处置不在这一章动，路径见第 6 章。这里先记住一个反直觉的推论：容器被杀得越干净，越说明问题在堆外；如果真的是堆内不够，现场反而会留下堆转储和 OOM 的堆栈。
 
@@ -306,7 +306,7 @@ flowchart TD
 
 一台 24GiB 堆、容器额度 26.4GiB 的 executor 被杀，第一反应是把堆加到 28GiB，理由是「内存不够就多给点」。改完启动更快死：堆的上限抬到了容器额度之上，JVM 还没热身完，RSS 就撞上了 cgroup 的线。这里错了两处，一是把容器额度当成堆额度，二是改堆会让页大小按新的执行池重算，溢出行为跟着变，副作用比预期多。
 
-**上游加额度，不如先降驻留**。这条现场的处置顺序应该是：先确认 limits 与算式一致，再把 RocksDB 的 block cache 与直接内存的余量收一收，最后才讨论堆要不要动。改堆之前先看 limits，是一分钟能做完的动作，能省掉一整轮试错。
+上游加额度，不如先降驻留。这条现场的处置顺序应该是：先确认 limits 与算式一致，再把 RocksDB 的 block cache 与直接内存的余量收一收，最后才讨论堆要不要动。改堆之前先看 limits，是一分钟能做完的动作，能省掉一整轮试错。
 
 ### 7.2 把 OFF_HEAP 当省内存的万能药
 
@@ -357,7 +357,7 @@ overhead 给多少，判据不在比例本身，而在非堆里有几类东西�
 
 四条判据的顺序也有讲究。先看堆转储，因为它是唯一能直接回答「行在哪里」的证据；再看池子用量，确认执行侧有没有被搬走；然后看死法，把容器层的账排除掉；最后才谈成本，因为在这一步之前，任何性能讨论都建立在错误的前提上。
 
-堆外不是免费扩容，它把风险从「GC 停顿与对象膨胀」换成了「容器按 RSS 判死与逐次分配成本」。这笔兑换在排序、聚合这类二进制路径上通常划算，在窄行高并发的场景里往往倒亏。**先量差值，再动参数**，这是本文唯一想留下的操作习惯。
+堆外不是免费扩容，它把风险从「GC 停顿与对象膨胀」换成了「容器按 RSS 判死与逐次分配成本」。这笔兑换在排序、聚合这类二进制路径上通常划算，在窄行高并发的场景里往往倒亏。先量差值，再动参数，这是本文唯一想留下的操作习惯。
 
 ---
 

@@ -34,6 +34,7 @@ aliases: ["Design a Rate-Limiting Service", "设计限流服务"]
 限流可以实现为一个库，也可以实现为由前端、API 网关或 service mesh 调用的独立服务。在本题中，我们将它实现为一个服务，以获得第 6 章讨论过的功能分离优势。图 8.1 展示了本章讨论的限流器设计。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Users["Users"]
     API["API"]
@@ -163,6 +164,7 @@ flowchart LR
 图 8.2 中的前端和 Redis（分布式缓存）服务是为了横向扩展，这就是第 3.5.3 节讨论的分布式缓存方案。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Users["Users"]
     Frontend["Frontend"]
@@ -182,6 +184,7 @@ flowchart LR
 回顾第 3.3.2 节和第 3.3.3 节讨论的 leader-follower 复制概念，如图 8.3 所示，Rules service users 可以把所有 SQL 查询（读和写）都发往 leader 节点。Backend 应该把 SQL 查询（仅读/SELECT）发往 follower 节点。这样，Rules service users 可以获得更高的一致性和性能。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     subgraph RulesSvc["Rules Service"]
         Leader["Leader"]
@@ -203,6 +206,7 @@ flowchart LR
 如果我们使用 AWS（Amazon Web Services），可以考虑用 DynamoDB 代替 Redis 和 SQL。DynamoDB 每秒可以处理数百万请求（`https://aws.amazon.com/dynamodb/`），它既可以最终一致，也可以强一致（`https://docs.aws.amazon.com/whitepapers/latest/comparing-dynamodb-and-hbase-for-nosql/consistency-model.html`），但这会让我们面临供应商锁定。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Users["Users"]
     Frontend["Frontend"]
@@ -231,6 +235,7 @@ Backend 满足我们所有的非功能需求。它可扩展、性能高、复杂
 图 8.5 展示了一个更接近我们非功能需求的有状态后端方案。当请求到达时，负载均衡器把它路由到对应的主机。每台主机把其客户端的计数存放在内存中。主机判断用户是否超过限流值，并返回 true 或 false。如果用户发起请求时其主机宕机，我们的服务会返回 `500`，且该请求不会被限流。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Frontend["From Frontend"]
     LB["Level 7 Load balancer"]
@@ -260,6 +265,7 @@ flowchart LR
 图 8.6 展示了带有重平衡作业的后端架构。这个重平衡可以防止大量重度用户被分配到某台主机，从而把它压垮。由于我们的方案没有把失败主机的用户流量分散到其他主机的故障切换机制，因此不存在死亡螺旋的风险：某台主机因流量过大而失败，然后它的流量被重新分配到剩余主机上，进而增加这些主机的流量，最终又导致它们失败。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Frontend["From Frontend"]
     LB["Level 7 Load balancer"]
@@ -310,6 +316,7 @@ flowchart LR
 - 异步地把自己的时间戳同步给其他主机。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Frontend["From Frontend"]
     LB["Level 4 Load balancer"]
@@ -364,6 +371,7 @@ flowchart LR
 all-to-all 指的是一个节点组里的每个节点都向其他每个节点发送消息。它比广播更一般，广播是指向多个接收者同时传递消息。回顾图 3.3（在图 8.8 中重复），all-to-all 要求全互联拓扑，即网络中的每个节点都与其他每个节点相连。all-to-all 的规模随节点数呈平方增长，因此不可扩展。如果我们用 128 台主机做 all-to-all 通信，那么每次 all-to-all 通信都需要 `128 * 128 * 64 MB`，这会大于 1TB，根本不可行。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 graph LR
     A["Node 1"] --- B["Node 2"]
     A --- C["Node 3"]
@@ -377,6 +385,7 @@ graph LR
 在 gossip 协议中，回顾图 3.6（在图 8.9 中重复），节点会周期性地随机选择其他节点并向其发送消息。Yahoo 的分布式限流器就使用 gossip 协议同步主机（`https://yahooeng.tumblr.com/post/111288877956/cloud-bouncer-distributed-rate-limiting-at-yahoo`）。这种方案在一致性和准确性上做出一些牺牲，以换取更高性能和更低资源消耗，但它也更复杂。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 graph LR
     A["Node"] --> B["Node"]
     A --> C["Node"]
@@ -396,6 +405,7 @@ graph LR
 主机可以通过一个 leader 主机彼此通信。这个 leader 由集群的配置服务（例如 ZooKeeper）选出。每台主机只需要知道 leader 主机的 IP 地址，而 leader 主机则需要周期性更新自己的主机列表。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     subgraph External["External storage / Coordination Service"]
         ZK["Coordinator"]
@@ -410,6 +420,7 @@ flowchart LR
 我们也可以使用一个简单的算法来选举 leader，以牺牲更高的资源消耗换取更低的复杂度。回顾图 3.7（在图 8.11 中重复），这可能导致选出多个 leader。只要每个 leader 都与所有其他主机通信，每台主机就能拿到所有请求时间戳。不过这会产生不必要的消息开销。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     L1["Leader"]
     L2["Leader"]
@@ -447,6 +458,7 @@ flowchart LR
 - 令牌补充速率
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TB
     T1["Token"]
     T2["Token"]
@@ -480,6 +492,7 @@ Cloud Bouncer（`https://yahooeng.tumblr.com/post/111288877956/cloud-bouncer-dis
 回顾图 8.13，漏桶的一种常见实现是使用固定大小的 FIFO 队列。队列会按周期出队。当请求到达时，如果队列还有容量，就把一个令牌入队。由于队列大小固定，这种实现比令牌桶的内存效率更差。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Q["FIFO queue of fixed size"]
     R["Request enqueues a token"]
@@ -520,6 +533,7 @@ flowchart LR
 固定窗口计数器的一个缺点是，它允许请求速率最高达到设定限流值的两倍。例如，回顾图 8.13，如果限流值是每分钟 5 次请求，那么客户端可以在 `[8:00:00 AM, 8:01:00 AM)` 内发出最多 5 次请求，又可以在 `[8:01:00 AM, 8:01:30 AM)` 内再发出 5 次请求。客户端实际上在 1 分钟内发出了 10 次请求，是每分钟 5 次这一设定值的两倍（见图 8.14）。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     A["8:00 – 8:01 AM"]
     B["8:01 – 8:02 AM"]
@@ -541,6 +555,7 @@ flowchart LR
    - 如果计数大于 10，则返回 true；否则返回 false。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 sequenceDiagram
     participant U as User service
     participant H as Host
@@ -568,6 +583,7 @@ Redis 键可以设置过期时间（`https://redis.io/commands/expire/`），因
 图 8.16 是滑动窗口日志的一个简单示意。当新请求到来时，我们先追加它的时间戳，并检查第一个时间戳是否过期。如果过期，就执行二分查找找到最后一个过期时间戳，然后删除它之前的所有时间戳。这里使用列表而不是队列，是因为队列不支持二分查找。如果列表中的时间戳超过 10 个，就返回 true，否则返回 false。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     A["1"] --> B["2"] --> C["4"] --> D["5"] --> E["62"]
 ```

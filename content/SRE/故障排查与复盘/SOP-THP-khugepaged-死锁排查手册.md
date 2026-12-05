@@ -8,7 +8,7 @@ aliases: ["THP 死锁 SOP", "D 状态雪崩排查手册"]
 
 # SOP：THP khugepaged 死锁 / 系统级 D 状态雪崩排查手册
 
-> **适用场景**：节点出现大量进程 D 状态、load 异常升高、`ps`/`top` 挂死，但 SSH 仍可登录，且怀疑与 THP / khugepaged / cgroup 内存 / 内核锁相关。
+> 适用场景：节点出现大量进程 D 状态、load 异常升高、`ps`/`top` 挂死，但 SSH 仍可登录，且怀疑与 THP / khugepaged / cgroup 内存 / 内核锁相关。
 >
 > 本 SOP 基于 dn-018 2026-05-06 故障提炼，详见关联 RCA：[[dn-018-THP-khugepaged-死锁-根因分析-20260506]]
 
@@ -16,7 +16,7 @@ aliases: ["THP 死锁 SOP", "D 状态雪崩排查手册"]
 
 ## 适用场景特征
 
-以下现象**同时出现**时启动本 SOP：
+以下现象同时出现时启动本 SOP：
 
 1. Zabbix Agent 不可达，但 SSH 仍可登录
 2. `ps`/`top`/`w` 等命令执行后卡住无响应
@@ -63,7 +63,7 @@ SSH 能登录而 Zabbix 不可达，说明是进程级 D 状态死锁，而非�
 
 ### Step 2：不用 ps 命令，直接从 /proc 统计 D 状态进程
 
-> ⚠️ 在死锁场景下，`ps` 命令本身可能因遍历 `/proc/[dead-pid]/` 而卡住，**必须用 timeout 保护或避开 ps**。
+> ⚠️ 在死锁场景下，`ps` 命令本身可能因遍历 `/proc/[dead-pid]/` 而卡住，必须用 timeout 保护或避开 ps。
 
 ```bash
 # 方法 A：timeout 保护
@@ -76,7 +76,7 @@ for f in /proc/[0-9]*/status; do
 done | wc -l
 ```
 
-**判断标准**：D 状态进程 > 10 且包含内核线程 → 高概率内核锁死锁。
+判断标准：D 状态进程 > 10 且包含内核线程 → 高概率内核锁死锁。
 
 ### Step 3：快速看 CPU iowait 和 load
 
@@ -92,11 +92,11 @@ awk '/^cpu[0-9]+/{
 cat /proc/loadavg
 ```
 
-**判断标准**：单个 CPU iowait ≈ 100% 且 load ≈ D 状态进程数 → 典型锁持有者阻塞于 IO。
+判断标准：单个 CPU iowait ≈ 100% 且 load ≈ D 状态进程数 → 典型锁持有者阻塞于 IO。
 
 ### Step 4：判断是否需要立即重启
 
-**满足以下任一条件，跳过后续排查步骤，直接进入第三阶段（重启）**：
+满足以下任一条件，跳过后续排查步骤，直接进入第三阶段（重启）：
 
 | 条件 | 原因 |
 | ---- | ---- |
@@ -109,7 +109,7 @@ cat /proc/loadavg
 
 ## 第二阶段：根因定位（采集现场证据）
 
-> 若需要立即重启，本阶段可与重启准备**并行执行**，目的是采集事后分析所需的证据。
+> 若需要立即重启，本阶段可与重启准备并行执行，目的是采集事后分析所需的证据。
 
 ### Step 5：识别 wchan 类型，确认死锁模式
 
@@ -118,13 +118,13 @@ timeout 15 ps -eo pid,stat,wchan,comm | grep ' D ' > /tmp/d_state.txt 2>/dev/nul
 cat /tmp/d_state.txt
 ```
 
-**wchan 模式识别表**：
+wchan 模式识别表：
 
 | wchan 值                    | 含义                                       | 角色              |
 | --------------------------- | ------------------------------------------ | ----------------- |
-| `collap`（collapse\_huge\_page） | khugepaged 等待 mmap\_sem **写锁**        | 写锁等待者（放大器） |
-| `do_use`（do\_user\_addr\_fault） | 进程等待 mmap\_sem **读锁**（缺页处理）   | 读锁等待者         |
-| `io_schedule` / `wait_on`   | 进程阻塞于磁盘 IO，**可能正持有读锁**      | 锁持有者（根因）   |
+| `collap`（collapse\_huge\_page） | khugepaged 等待 mmap\_sem 写锁        | 写锁等待者（放大器） |
+| `do_use`（do\_user\_addr\_fault） | 进程等待 mmap\_sem 读锁（缺页处理）   | 读锁等待者         |
+| `io_schedule` / `wait_on`   | 进程阻塞于磁盘 IO，可能正持有读锁      | 锁持有者（根因）   |
 | `access` / `__access`       | access\_remote\_vm，读 /proc/cmdline 被阻塞 | 受害者             |
 | `try_to`（try\_to\_unmap）  | swapoff 操作，争抢 mmap\_sem               | 加剧者             |
 | `rwsem_down_read_slowpath`  | 等待 mmap\_sem 读锁（writer 已排队）       | 受害者             |
@@ -157,7 +157,7 @@ for pid in $(awk '$2~/D/{print $1}' /tmp/d_state.txt 2>/dev/null); do
 done | tee /tmp/page_fault_blocked.txt
 ```
 
-**THP + cgroup 死锁的典型 stack 特征**：
+THP + cgroup 死锁的典型 stack 特征：
 
 ```
 # 锁持有者（lock holder）特征 — 这是根因
@@ -200,7 +200,7 @@ if [ -n "$STUCK_PID" ]; then
 fi
 ```
 
-**判断标准**：cgroup used ≈ cgroup limit → **cgroup 内存耗尽是锁持有者阻塞的根因**（即使系统 swap 未满）。
+判断标准：cgroup used ≈ cgroup limit → cgroup 内存耗尽是锁持有者阻塞的根因（即使系统 swap 未满）。
 
 ### Step 8：查看 hung_task 日志（黄金线索）
 
@@ -250,7 +250,7 @@ cat /sys/kernel/mm/transparent_hugepage/enabled
 # 期望：always madvise [never]
 ```
 
-> ⚠️ 此操作**不能解除已存在的死锁**（已在 `rwsem_down_write_slowpath` 等待的 khugepaged 无法中断），只能阻止新的 collapse 任务启动，防止情况继续恶化。
+> ⚠️ 此操作不能解除已存在的死锁（已在 `rwsem_down_write_slowpath` 等待的 khugepaged 无法中断），只能阻止新的 collapse 任务启动，防止情况继续恶化。
 
 ### Step 11：【禁忌操作警告】不要执行 swapoff
 
@@ -258,7 +258,7 @@ cat /sys/kernel/mm/transparent_hugepage/enabled
 ❌ 严禁执行：swapoff /dev/XXX
 ```
 
-原因：`swapoff` 需要对每个 swap 页执行 `try_to_unmap`，此操作需竞争 mmap\_sem，会**增加等待队列中的竞争者数量**，加重死锁（本次故障中 PID 1728089 的 D 状态即为此操作的直接后果）。
+原因：`swapoff` 需要对每个 swap 页执行 `try_to_unmap`，此操作需竞争 mmap\_sem，会增加等待队列中的竞争者数量，加重死锁（本次故障中 PID 1728089 的 D 状态即为此操作的直接后果）。
 
 ### Step 12：尝试停止上游服务，间接减轻 cgroup 内存压力
 
@@ -282,9 +282,9 @@ watch -n 30 "for f in /proc/[0-9]*/status; do
 done | wc -l"
 ```
 
-**判断标准**：
-- D 状态进程数**减少** → 系统正在自愈，继续等待
-- D 状态进程数**不变或增加** → 无法自愈，执行强制重启
+判断标准：
+- D 状态进程数减少 → 系统正在自愈，继续等待
+- D 状态进程数不变或增加 → 无法自愈，执行强制重启
 
 ---
 
@@ -374,9 +374,9 @@ systemctl start hiveserver2
 
 ### mmap\_sem 与 rwsem 写优先
 
-`mmap_sem`（Linux 5.8+ 重命名为 `mmap_lock`）是保护进程地址空间（VMA）的读写信号量。RHEL8 内核 rwsem 实现采用**写优先**策略：
+`mmap_sem`（Linux 5.8+ 重命名为 `mmap_lock`）是保护进程地址空间（VMA）的读写信号量。RHEL8 内核 rwsem 实现采用写优先策略：
 
-- 写者排队后，**新的读者也被阻塞**（进入等待队列），防止写者饥饿
+- 写者排队后，新的读者也被阻塞（进入等待队列），防止写者饥饿
 - 后果：一个正在等待写锁的 khugepaged 会导致所有需要该 mm 读锁的操作（缺页处理、/proc 读取）全部阻塞
 
 ### cgroup 内存换入死锁路径
@@ -391,18 +391,18 @@ do_swap_page
       → shrink_lruvec → wait_on_page_bit → io_schedule
 ```
 
-这个过程发生在**已持有 mmap\_sem 读锁**的状态下，形成 lock holder blocking，是本死锁的核心。
+这个过程发生在已持有 mmap\_sem 读锁的状态下，形成 lock holder blocking，是本死锁的核心。
 
-**关键点**：系统 swap 未耗尽 ≠ 没问题。cgroup 内存满同样会触发此路径。
+关键点：系统 swap 未耗尽 ≠ 没问题。cgroup 内存满同样会触发此路径。
 
 ### THP 与 Go 进程
 
-Go runtime 在分配堆内存时调用 `madvise(MADV_HUGEPAGE)`，将整个 Go heap 标记为 THP eligible，使其成为 khugepaged 的扫描目标。**在 cgroup 内存受限的 Go 进程所在的节点上，THP 是内核级死锁的放大器。**
+Go runtime 在分配堆内存时调用 `madvise(MADV_HUGEPAGE)`，将整个 Go heap 标记为 THP eligible，使其成为 khugepaged 的扫描目标。在 cgroup 内存受限的 Go 进程所在的节点上，THP 是内核级死锁的放大器。
 
 ### D 状态进程与 load average
 
 - D 状态（TASK\_UNINTERRUPTIBLE）进程计入 load average
-- `kill -9` 对 D 状态进程**无效**，信号在进程被调度时才处理，D 状态进程不可调度
+- `kill -9` 对 D 状态进程无效，信号在进程被调度时才处理，D 状态进程不可调度
 - load 停止增长：等于死锁扩散路径上的最大 D 状态进程数（"饱和"）
 
 ---

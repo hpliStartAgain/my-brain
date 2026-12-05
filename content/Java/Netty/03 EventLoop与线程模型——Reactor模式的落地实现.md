@@ -301,7 +301,7 @@ Netty 的所有 I/O 操作都是异步的——`channel.write(msg)` 调用之后
 
 Java 标准库的 `Future<V>` 接口是一种方案，但它只支持阻塞等待——`future.get()` 会阻塞当前线程直到操作完成。这在 `EventLoop` 线程中是致命的：在 `EventLoop` 线程中调用 `future.get()` 会造成死锁，因为 `EventLoop` 线程等待操作完成，而操作本身需要 `EventLoop` 线程来执行，两者互相等待，永远无法完成。
 
-Netty 引入了自己的 `Future`/`Promise` 体系，核心是**非阻塞的监听器（Listener）回调机制**。调用者注册一个监听器到 `ChannelFuture` 上，当操作完成时（无论成功还是失败），监听器被异步回调，调用者不需要阻塞等待。
+Netty 引入了自己的 `Future`/`Promise` 体系，核心是非阻塞的监听器（Listener）回调机制。调用者注册一个监听器到 `ChannelFuture` 上，当操作完成时（无论成功还是失败），监听器被异步回调，调用者不需要阻塞等待。
 
 ```java
 // Netty 异步操作的标准模式
@@ -549,9 +549,9 @@ Netty `EventLoop` 单线程模型在带来简洁性和性能的同时，也有�
 
 **限制一**：单个 EventLoop 的处理能力上限是有限的。 如果一台服务器有十万个连接，均匀分配到 16 个 `EventLoop`，每个 `EventLoop` 管理约 6250 个连接。如果某个 `EventLoop` 管理的连接都非常活跃（如 WebSocket 推送），单个线程的 CPU 可能成为瓶颈——即使没有阻塞操作，纯粹的事件处理也可能跟不上 I/O 事件的到达速度。解决方案是适当增加 `WorkerGroup` 的线程数（超过 CPU 核数乘 2），或将计算密集型工作卸载到业务线程池。
 
-**限制二：Channel 一旦绑定 EventLoop，不会迁移。** Netty 不支持将 Channel 从一个 `EventLoop` 迁移到另一个。这意味着负载均衡只能在连接建立时（分配阶段）进行，一旦建立就不能重新平衡。如果某些 Channel 比其他 Channel 活跃得多，可能导致 `EventLoop` 间负载不均——轮询分配策略无法感知 Channel 的实际活跃度。这个限制是线程封闭设计的直接代价——迁移 Channel 意味着切换线程，而 Handler 中的状态数据可能依赖当前线程的上下文（如 `FastThreadLocal`），迁移会破坏这些隐含的线程亲和性。
+限制二：Channel 一旦绑定 EventLoop，不会迁移。 Netty 不支持将 Channel 从一个 `EventLoop` 迁移到另一个。这意味着负载均衡只能在连接建立时（分配阶段）进行，一旦建立就不能重新平衡。如果某些 Channel 比其他 Channel 活跃得多，可能导致 `EventLoop` 间负载不均——轮询分配策略无法感知 Channel 的实际活跃度。这个限制是线程封闭设计的直接代价——迁移 Channel 意味着切换线程，而 Handler 中的状态数据可能依赖当前线程的上下文（如 `FastThreadLocal`），迁移会破坏这些隐含的线程亲和性。
 
-**限制三：对 GC 的敏感性。** Stop-The-World GC 暂停会同时影响所有 `EventLoop` 线程，导致所有连接在 GC 期间无响应。对延迟敏感的应用需要使用 G1、ZGC 或 Shenandoah 等低停顿 GC，并合理调整堆大小。这个问题不是 Netty 特有的——任何多线程 Java 应用都受 GC 暂停影响——但 Netty 的影响面更大，因为一个 `EventLoop` 管理数千个连接，一次 GC 暂停影响的是数千个连接的响应延迟。
+限制三：对 GC 的敏感性。 Stop-The-World GC 暂停会同时影响所有 `EventLoop` 线程，导致所有连接在 GC 期间无响应。对延迟敏感的应用需要使用 G1、ZGC 或 Shenandoah 等低停顿 GC，并合理调整堆大小。这个问题不是 Netty 特有的——任何多线程 Java 应用都受 GC 暂停影响——但 Netty 的影响面更大，因为一个 `EventLoop` 管理数千个连接，一次 GC 暂停影响的是数千个连接的响应延迟。
 
 **限制四**：串行化带来的队头阻塞。 `EventLoop` 的所有操作是串行的——如果某个 Channel 的事件处理耗时较长，排在后面的 Channel 的事件必须等待。这就是"队头阻塞"（Head-of-Line Blocking）问题。在 HTTP/1.1 的 pipelining 场景中，如果第一个请求的处理耗时，后续请求即使已经到达也必须等待——因为 `EventLoop` 在处理第一个请求时无法处理后续请求的 I/O 事件。HTTP/2 通过多路复用（stream）在协议层面缓解了这个问题，但在 `EventLoop` 层面，队头阻塞依然是单线程串行处理的固有代价。
 
@@ -594,7 +594,7 @@ Netty 的 EventLoop 模型和 Erlang/Akka 的 Actor 模型在理念上有相似�
 
 ## 总结
 
-`EventLoop` 是 Netty 高性能的根本来源，其设计核心是**线程封闭（Thread Confinement）**。一个 Channel 绑定一个 `EventLoop`，Channel 的所有操作都在这个线程中串行执行，天然无竞争、无锁。`inEventLoop()` 是线程安全的守卫——任何对 Channel 的操作都先检查是否在正确的线程，不在则提交到任务队列。三类任务按优先级处理：I/O 事件优先于普通任务，定时任务到期后移入普通任务队列，`ioRatio` 控制 I/O 与任务的时间分配。`ChannelFuture`/`Promise` 实现异步操作的非阻塞结果通知，监听器在 `EventLoop` 线程中回调，避免了阻塞等待——但禁止在 `EventLoop` 线程中调用 `sync()`/`await()`，否则死锁。
+`EventLoop` 是 Netty 高性能的根本来源，其设计核心是线程封闭（Thread Confinement）。一个 Channel 绑定一个 `EventLoop`，Channel 的所有操作都在这个线程中串行执行，天然无竞争、无锁。`inEventLoop()` 是线程安全的守卫——任何对 Channel 的操作都先检查是否在正确的线程，不在则提交到任务队列。三类任务按优先级处理：I/O 事件优先于普通任务，定时任务到期后移入普通任务队列，`ioRatio` 控制 I/O 与任务的时间分配。`ChannelFuture`/`Promise` 实现异步操作的非阻塞结果通知，监听器在 `EventLoop` 线程中回调，避免了阻塞等待——但禁止在 `EventLoop` 线程中调用 `sync()`/`await()`，否则死锁。
 
 Handler 中禁止阻塞操作是最重要的实践原则：数据库查询、HTTP 调用等阻塞 I/O 必须提交到独立的业务线程池，通过 `pipeline.addLast(executor, handler)` 或手动提交。MpscQueue 无锁队列、懒启动线程、`Selector.wakeup()` 唤醒机制是支撑 `EventLoop` 高效运转的底层细节。
 

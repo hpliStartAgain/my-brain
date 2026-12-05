@@ -46,6 +46,7 @@ VFS 的抽象建立在四个核心对象之上，理解这四个对象是理解�
 | 文件 | `struct file` | 一个已打开文件的会话 | open 到 close | 进程的 fd 表 |
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 graph TD
     USER["用户态进程"] -->|"open/read/write"| SYSCALL["系统调用层"]
     SYSCALL --> VFS["VFS 抽象层"]
@@ -76,7 +77,7 @@ graph TD
     class BLOCK hw
 ```
 
-**超级块（super_block）**：代表一个已挂载的文件系统实例。它记录文件系统的类型、块大小、总块数、空闲块数等全局信息。每个文件系统在磁盘上也有一个超级块（通常在第一个扇区），挂载时被读入内存。
+超级块（super_block）：代表一个已挂载的文件系统实例。它记录文件系统的类型、块大小、总块数、空闲块数等全局信息。每个文件系统在磁盘上也有一个超级块（通常在第一个扇区），挂载时被读入内存。
 
 **索引节点（inode）**：代表一个文件或目录的元数据。inode 存储文件大小、权限、时间戳、数据块位置映射——但不存储文件名。文件名存在目录项中。这是 Unix 文件系统的一个核心设计决策：文件名与文件内容解耦，一个 inode 可以有多个文件名（硬链接）。
 
@@ -109,9 +110,9 @@ VFS 的抽象并非没有代价。最大的代价是**抽象泄漏**——当底
 
 典型例子：
 
-- **`fallocate` 的语义差异**：ext4 的 `fallocate` 会真正分配物理块并清零，XFS 的 `fallocate` 只分配空间不清零（返回未初始化数据），NFS 的 `fallocate` 可能根本不支持。同一个系统调用，不同文件系统行为不同
-- **`mmap` 的一致性语义**：对同一个文件，一个进程用 `mmap` 写，另一个进程用 `read` 读，不同文件系统对"何时能看到对方的修改"的保证不同
-- **`fsync` 的保证范围**：ext4 的 `fsync` 只保证文件数据落盘，不保证目录项落盘（创建新文件后 fsync 文件但不 fsync 目录，断电可能丢失文件）。XFS 的 `fsync` 默认保证文件和目录都落盘
+- `fallocate` 的语义差异：ext4 的 `fallocate` 会真正分配物理块并清零，XFS 的 `fallocate` 只分配空间不清零（返回未初始化数据），NFS 的 `fallocate` 可能根本不支持。同一个系统调用，不同文件系统行为不同
+- `mmap` 的一致性语义：对同一个文件，一个进程用 `mmap` 写，另一个进程用 `read` 读，不同文件系统对"何时能看到对方的修改"的保证不同
+- `fsync` 的保证范围：ext4 的 `fsync` 只保证文件数据落盘，不保证目录项落盘（创建新文件后 fsync 文件但不 fsync 目录，断电可能丢失文件）。XFS 的 `fsync` 默认保证文件和目录都落盘
 
 这些差异意味着：跨文件系统的可移植性是"接口级"的，不是"语义级"的。对数据一致性要求高的应用（数据库、消息队列），必须针对具体文件系统做适配。
 
@@ -123,12 +124,13 @@ VFS 的抽象并非没有代价。最大的代价是**抽象泄漏**——当底
 
 Page Cache 是 Linux 内核在内存中为文件数据维护的缓存。它的核心思想极其简单：磁盘慢（μs-ms 级），内存快（ns 级），把最近访问过的文件数据页（4KB）缓存在内存里，下次再读同一页时直接从内存返回，不碰磁盘。
 
-Page Cache 的工作机制可以浓缩为一句话：**`read` 先查缓存，`write` 先写缓存**。
+Page Cache 的工作机制可以浓缩为一句话：`read` 先查缓存，`write` 先写缓存。
 
 - **读路径**：用户态调用 `read(fd, buf, size)` → VFS 检查目标文件的 Page Cache → 命中则直接拷贝到用户态 buffer，不触达磁盘 → 未命中则触发磁盘 I/O，读入后同时填入 Page Cache
 - **写路径**：用户态调用 `write(fd, buf, size)` → VFS 把数据写入 Page Cache 中对应的页，标记为脏页（dirty） → 立即返回 → 内核的 `pdflush`/`flush` 线程异步把脏页写回磁盘
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 graph TD
     READ["read 系统调用"] --> RCHECK{"Page Cache<br/>命中?"}
     RCHECK -->|"命中 ~1μs"| RCOPY["拷贝到用户态 buffer"]
@@ -158,8 +160,8 @@ graph TD
 
 假设没有 Page Cache，每次 `read` 和 `write` 都直接操作磁盘：
 
-- **每次 read 都是磁盘 I/O**：一个 Web 服务读取一个 10KB 的 HTML 模板，每次请求都触发一次磁盘读（~1-10ms）。QPS 1000 的服务，磁盘 IOPS 需求 1000，普通 SATA SSD 的随机读 IOPS 上限约 10 万——勉强够用，但延迟尾部分布会很难看
-- **每次 write 都阻塞等待磁盘**：`write()` 变成同步操作，应用必须等磁盘写完才能继续。一次 4KB 写的磁盘延迟 ~0.1-1ms，应用吞吐量被磁盘延迟直接限制
+- 每次 read 都是磁盘 I/O：一个 Web 服务读取一个 10KB 的 HTML 模板，每次请求都触发一次磁盘读（~1-10ms）。QPS 1000 的服务，磁盘 IOPS 需求 1000，普通 SATA SSD 的随机读 IOPS 上限约 10 万——勉强够用，但延迟尾部分布会很难看
+- 每次 write 都阻塞等待磁盘：`write()` 变成同步操作，应用必须等磁盘写完才能继续。一次 4KB 写的磁盘延迟 ~0.1-1ms，应用吞吐量被磁盘延迟直接限制
 - **重复读同一文件的代价翻倍**：没有缓存意味着每次读都要重新从磁盘加载，即使数据完全没变
 
 Page Cache 的存在让上述三个问题全部消失：重复读命中缓存（~1μs），写操作异步化（write 立即返回），缓存自动管理（内核 LRU 回收）。这是为什么 Linux 的默认 I/O 模型（buffered I/O）能在绝大多数场景下提供"够用"的性能。
@@ -183,7 +185,7 @@ Page Cache 的性能价值可以用一个简单的公式量化：
 | 50% | 2.5ms | 慢，一半读走磁盘 |
 | 0% | 5.0ms | 灾难，等于裸磁盘 |
 
-这个表格揭示了一个残酷的事实：**命中率从 99% 降到 95%，平均延迟劣化 5 倍**。Page Cache 的性能不是线性衰减的，而是在命中率跌破某个阈值后急剧恶化。这就是为什么缓存命中率是存储 I/O 性能分析的第一指标。
+这个表格揭示了一个残酷的事实：命中率从 99% 降到 95%，平均延迟劣化 5 倍。Page Cache 的性能不是线性衰减的，而是在命中率跌破某个阈值后急剧恶化。这就是为什么缓存命中率是存储 I/O 性能分析的第一指标。
 
 > [!info] 核心概念：尾部延迟的命中率敏感性
 > 更关键的是 P99（99 分位）延迟。假设命中率 99%，P99 延迟约等于磁盘延迟（5ms），因为最慢的 1% 请求恰好是 cache miss。如果命中率降到 95%，P99 延迟仍然是 5ms（最慢的 5% 里有 cache miss），但 P95 延迟也变成了 5ms。对延迟敏感的服务（如在线交易），P99 延迟往往比平均延迟更重要——用户感知到的是"偶尔很慢"，而不是"平均还行"。
@@ -192,7 +194,7 @@ Page Cache 的性能价值可以用一个简单的公式量化：
 
 观测 Page Cache 命中率是存储性能分析的核心技能。以下是几种常用方法：
 
-**方法一：`cachestat`（bcc 工具）**
+方法一：`cachestat`（bcc 工具）
 
 `cachestat` 是 Brendan Gregg 开发的 bcc 工具，直接追踪内核的 `add_to_page_cache_lru`（cache miss）和 `mark_page_accessed`（cache hit）事件，给出实时命中率：
 
@@ -211,7 +213,7 @@ cachestat 5
 
 `HITRATIO` 列就是 Page Cache 命中率。`MISSES` 列是 cache miss 次数（触发了磁盘读）。`DIRTIES` 列是脏页产生数（触发了写缓存）。
 
-**方法二：`sar -B`（系统活动报告）**
+方法二：`sar -B`（系统活动报告）
 
 `sar -B` 报告分页统计，其中 `pgmajfault`（major page fault）是 Page Cache miss 的间接指标——major fault 意味着需要从磁盘读入数据页：
 
@@ -228,7 +230,7 @@ sar -B 1
 
 `majflt/s` 为 0 说明没有 major fault，Page Cache 命中率高。非零值需要进一步排查。
 
-**方法三：`/proc/meminfo`（累计统计）**
+方法三：`/proc/meminfo`（累计统计）
 
 ```bash
 grep -E "Cached|Dirty|Writeback" /proc/meminfo
@@ -251,19 +253,19 @@ Writeback:             0 kB
 
 Page Cache 不是万能的。以下场景中，buffered I/O（走 Page Cache）反而是性能负担：
 
-**场景一：数据库（MySQL InnoDB、PostgreSQL）**
+场景一：数据库（MySQL InnoDB、PostgreSQL）
 
 数据库自己管理缓存（InnoDB 的 buffer pool、PostgreSQL 的 shared buffers），对数据页的访问模式有深度理解。如果再走 OS 的 Page Cache，等于数据在内存中存了两份——一份在数据库的 buffer pool，一份在 OS 的 Page Cache。不仅浪费内存，还多一次内存拷贝。
 
 因此数据库通常用 `O_DIRECT` 标志打开数据文件，绕过 Page Cache，直接 I/O（Direct I/O）。数据库自己管缓存，OS 不掺和。
 
-**场景二：大文件顺序写（日志采集、视频录制）**
+场景二：大文件顺序写（日志采集、视频录制）
 
 写一个大文件时，Page Cache 会缓存这些数据页。但如果是顺序写且不会重复读（如日志文件），缓存这些页毫无意义——它们永远不会被命中，反而占用内存，挤压其他文件的缓存空间。
 
 这种场景下，`O_DIRECT` 或 `posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED)` 可以告诉内核"这些页不用缓存"。
 
-**场景三：自建缓存层的应用（Redis、Memcached）**
+场景三：自建缓存层的应用（Redis、Memcached）
 
 Redis 自己就是缓存，数据全在内存。如果 Redis 的 RDB/AOF 持久化走 Page Cache，写大文件时会导致 Page Cache 膨胀，挤压其他进程的内存。Redis 4.0+ 支持 `O_DIRECT` 写 AOF，避免污染 Page Cache。
 
@@ -303,6 +305,7 @@ I/O 调度器（I/O Scheduler）是 Linux 块设备层中位于文件系统和�
 为什么需要重排和合并？因为磁盘的访问延迟严重依赖于请求的物理位置。对于机械硬盘（HDD），磁头需要物理移动到目标扇区（寻道），寻道时间约 3-10ms。如果两个 I/O 请求的扇区相邻，合并成一个请求只需一次寻道；如果两个请求的扇区相距很远，按提交顺序执行需要两次寻道，但如果重排成"先近后远"的顺序，可以减少总寻道距离。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 graph LR
     APP1["进程 A<br/>写扇区 100"] --> SCH["I/O 调度器"]
     APP2["进程 B<br/>写扇区 800"] --> SCH
@@ -335,9 +338,9 @@ Linux 的 I/O 调度器经历了几代演进，每一代都是对前一代缺陷
 
 **CFQ 的核心逻辑**：给每个进程分配一个 I/O 时间片，轮转执行。进程 A 的请求执行一段时间后切到进程 B，再切到进程 C。这保证了多进程环境下没有进程会被饿死。但 CFQ 的公平性逻辑对 SSD 来说是负担——SSD 没有寻道开销，请求顺序对延迟影响很小，CFQ 的排序和轮转反而增加了 CPU 开销。
 
-**Deadline 的核心逻辑**：维护两个队列——排序队列（按扇区号排序，用于合并相邻请求）和读写队列（按提交时间排序，用于防饥饿）。每个请求有一个截止时间（读 500ms，写 5s），超时后强制执行。这保证了即使排序队列中有更优的请求，也不会让某个请求等太久。
+Deadline 的核心逻辑：维护两个队列——排序队列（按扇区号排序，用于合并相邻请求）和读写队列（按提交时间排序，用于防饥饿）。每个请求有一个截止时间（读 500ms，写 5s），超时后强制执行。这保证了即使排序队列中有更优的请求，也不会让某个请求等太久。
 
-**mq-deadline 的出现**：随着 NVMe 的普及，单队列（single-queue）的 I/O 路径成为瓶颈。Linux 5.0 引入了多队列（multi-queue，blk-mq）架构，每个 CPU 核心有自己的软件队列，直接映射到硬件队列。mq-deadline 是 Deadline 调度器的多队列适配版本。
+mq-deadline 的出现：随着 NVMe 的普及，单队列（single-queue）的 I/O 路径成为瓶颈。Linux 5.0 引入了多队列（multi-queue，blk-mq）架构，每个 CPU 核心有自己的软件队列，直接映射到硬件队列。mq-deadline 是 Deadline 调度器的多队列适配版本。
 
 > [!info] 核心概念：blk-mq 多队列架构
 > 传统单队列架构中，所有 I/O 请求进入一个全局队列，需要全局锁保护。在 NVMe 这种百万级 IOPS 的设备上，全局锁竞争成为瓶颈。blk-mq（block multi-queue）引入了两级队列：软件队列（每个 CPU 一个，无锁竞争）和硬件队列（映射到设备的硬件队列）。请求从软件队列直接下发到硬件队列，绕过全局锁。这是 NVMe 能发挥百万 IOPS 的软件基础。
@@ -397,9 +400,9 @@ I/O 延迟 = 寻道时间 + 旋转延迟 + 传输时间
 
 HDD 的读写依赖物理磁头在旋转的磁盘上寻址。一次 I/O 的三个阶段：
 
-1. **寻道时间（Seek Time）**：磁头从当前磁道移动到目标磁道的物理时间。典型值 3-10ms，取决于磁头移动距离
-2. **旋转延迟（Rotational Latency）**：磁头到位后，等待目标扇区旋转到磁头下方的时间。7200 RPM 的硬盘平均旋转延迟 = 60s / 7200 / 2 = 4.17ms
-3. **传输时间（Transfer Time）**：数据从磁盘读取或写入的时间。取决于转速和密度，典型顺序带宽 100-200 MB/s
+1. 寻道时间（Seek Time）：磁头从当前磁道移动到目标磁道的物理时间。典型值 3-10ms，取决于磁头移动距离
+2. 旋转延迟（Rotational Latency）：磁头到位后，等待目标扇区旋转到磁头下方的时间。7200 RPM 的硬盘平均旋转延迟 = 60s / 7200 / 2 = 4.17ms
+3. 传输时间（Transfer Time）：数据从磁盘读取或写入的时间。取决于转速和密度，典型顺序带宽 100-200 MB/s
 
 对于 HDD，一次 4KB 随机读的延迟：
 
@@ -466,7 +469,7 @@ NAND 闪存的最小写入单位是"页"（4KB-16KB），但最小擦除单位�
 
 即使介质本身随机和顺序性能相同，文件系统层面的预读（readahead）仍然只对顺序读有效。当内核检测到顺序读模式时，会预读后续页面到 Page Cache，使得后续读命中缓存。随机读模式下，预读不仅无用，还会污染缓存。
 
-**原因三：I/O 合并的效率**
+原因三：I/O 合并的效率
 
 I/O 调度器的合并功能对顺序 I/O 更有效。顺序 I/O 的请求扇区相邻，可以合并成大请求。随机 I/O 的请求扇区分散，合并机会少。即使 SSD 不需要排序，合并仍然能减少 I/O 请求数量，降低 CPU 开销。
 
@@ -484,6 +487,7 @@ I/O 调度器的合并功能对顺序 I/O 更有效。顺序 I/O 的请求扇区
 为什么需要 `fsync`？因为 Linux 默认的 I/O 模型是异步写——`write()` 只把数据写入 Page Cache，不保证落盘。如果系统崩溃或断电，Page Cache 中的脏页会丢失。`fsync` 就是让应用主动触发同步写回，确保数据在磁盘上。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 sequenceDiagram
     participant APP as "应用程序"
     participant VFS as "VFS 层"
@@ -517,7 +521,7 @@ sequenceDiagram
 1. **脏页查找**：在 Page Cache 的基数树（radix tree）中查找该文件的所有脏页，~微秒级
 2. **日志提交**：ext4/XFS 等日志文件系统需要先写日志（journal commit），一次日志提交 = 一次磁盘写 + 一次磁盘写（commit block），~1-10ms
 3. **数据页写回**：把所有脏页下发到磁盘，等待写完成，~1-10ms（取决于脏页数量和磁盘带宽）
-4. **FUA（Force Unit Access）**：如果磁盘的 write cache 不可靠，需要 FUA 命令确保数据真正写入介质而非磁盘的 write cache，额外 ~1-5ms
+4. FUA（Force Unit Access）：如果磁盘的 write cache 不可靠，需要 FUA 命令确保数据真正写入介质而非磁盘的 write cache，额外 ~1-5ms
 
 对于一次只修改了少量数据的 `fsync`（如数据库提交一个事务），延迟主要来自日志提交和 FUA，典型值 1-5ms。对于修改了大量数据的 `fsync`（如刷写 1GB 日志文件），延迟主要来自数据页写回，可能达到数百毫秒。
 
@@ -545,15 +549,15 @@ sequenceDiagram
 
 既然 fsync 这么慢，应用层如何优化？核心思路是**减少 fsync 的频率**，用批量提交代替逐条提交。
 
-**策略一：批量提交（Group Commit）**
+策略一：批量提交（Group Commit）
 
 数据库的 WAL（Write-Ahead Log）天然支持批量提交。多个事务的日志可以合并到一次 fsync 中。MySQL InnoDB 的 `innodb_flush_log_at_trx_commit=1` 要求每次事务提交都 fsync，但 `=2` 时每秒 fsync 一次（用 OS 的 write cache 缓冲），`=0` 时完全依赖 OS 的异步写。从 `=1` 降到 `=2` 可以提升 5-10 倍吞吐量，但代价是断电可能丢失 1 秒的数据。
 
-**策略二：异步 fsync（延迟提交）**
+策略二：异步 fsync（延迟提交）
 
 Kafka 的设计是典型例子。Kafka 的 producer 可以配置 `acks=1`（leader 写入即返回）或 `acks=all`（所有 replica 写入才返回），但 leader 的写入本身不 fsync——Kafka 依赖 OS 的异步刷盘（`log.flush.interval.messages` 控制刷盘频率）。这种设计用"断电可能丢少量消息"换来了高吞吐量。
 
-**策略三：绕过 Page Cache（O_DIRECT + 自己管缓存）**
+策略三：绕过 Page Cache（O_DIRECT + 自己管缓存）
 
 数据库用 `O_DIRECT` 绕过 Page Cache，自己管理缓存和刷盘。InnoDB 的 buffer pool 就是自己的缓存层，double write buffer 保证页的崩溃一致性。这种模式下，fsync 的语义变成"确保 O_DIRECT 写的数据到达磁盘"，而不是"把 Page Cache 的脏页刷回"。
 
@@ -564,15 +568,15 @@ Kafka 的设计是典型例子。Kafka 的 producer 可以配置 `acks=1`（lead
 
 `fsync` 的语义在不同文件系统和内核版本上有微妙差异，以下是几个常见陷阱：
 
-**陷阱一：`fsync` 不保证时间戳落盘**
+陷阱一：`fsync` 不保证时间戳落盘
 
 某些文件系统实现中，`fsync` 不保证 inode 的 `mtime`/`ctime` 时间戳写入磁盘。如果你的应用依赖时间戳做一致性检查，可能需要额外处理。
 
-**陷阱二：`fsync` 对 `O_APPEND` 的语义**
+陷阱二：`fsync` 对 `O_APPEND` 的语义
 
 `O_APPEND` 模式下，每次 `write` 都更新文件大小（inode 的 `i_size`）。`fsync` 必须保证 `i_size` 也落盘，否则断电后文件可能被截断。大多数文件系统正确处理了这一点，但早期版本的 ext4 曾有 bug。
 
-**陷阱三：`fsync` 对 `rename` 的语义**
+陷阱三：`fsync` 对 `rename` 的语义
 
 `rename(old, new)` 是原子操作，但 `rename` 本身不 fsync。如果你 `write` 新文件 → `fsync` 新文件 → `rename` 新文件到旧文件名 → 不 `fsync` 目录，断电后可能 `rename` 丢失（目录项未落盘），旧文件还在但新文件"消失"了。正确做法：`rename` 后 `fsync` 父目录。
 
@@ -587,6 +591,7 @@ SSD（Solid State Drive）用 NAND 闪存替代了 HDD 的机械磁盘。核心�
 但 SSD 不是"没有机械运动的 HDD"，它的内部架构完全不同：
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 graph TD
     HOST["主机 CPU"] -->|"SATA/NVMe 接口"| CTRL["SSD 控制器"]
     CTRL --> FTL["FTL 闪存转换层<br/>LBA → 物理页映射"]
@@ -609,9 +614,9 @@ graph TD
 
 SSD 的核心组件：
 
-- **FTL（Flash Translation Layer）**：闪存转换层，把逻辑块地址（LBA）映射到物理闪存页。FTL 是 SSD 的"文件系统"——它管理闪存的分配、回收和磨损均衡
+- FTL（Flash Translation Layer）：闪存转换层，把逻辑块地址（LBA）映射到物理闪存页。FTL 是 SSD 的"文件系统"——它管理闪存的分配、回收和磨损均衡
 - **垃圾回收（GC）**：NAND 闪存不能直接覆盖写——要修改一个页，必须先擦除整个块。GC 负责回收包含无效页的块：把有效页搬移到新块，擦除旧块
-- **磨损均衡（Wear Leveling）**：NAND 闪存每个块的擦除次数有限（TLC ~1000-3000 次，QLC ~100-1000 次）。磨损均衡算法把写入均匀分布到所有块，避免某些块过早磨损
+- 磨损均衡（Wear Leveling）：NAND 闪存每个块的擦除次数有限（TLC ~1000-3000 次，QLC ~100-1000 次）。磨损均衡算法把写入均匀分布到所有块，避免某些块过早磨损
 - **内部 DRAM**：SSD 自带的 DRAM，缓存 FTL 映射表和用户数据。映射表大小通常是容量的 0.1%（1TB SSD 的映射表约 1GB）
 
 ### 6.2 NAND 闪存的类型：SLC/MLC/TLC/QLC
@@ -652,6 +657,7 @@ AHCI 设计于 HDD 时代，核心假设是"存储设备很慢，单队列足够
 NVMe 协议原生支持多队列——最多 65535 个提交队列（SQ）和 65535 个完成队列（CQ），每个队列深度可达 65535。典型配置是每个 CPU 核心一个 SQ/CQ 对，无锁竞争。这使得 NVMe 的 IOPS 可以线性扩展到百万级。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 graph TD
     subgraph "AHCI 架构（SATA SSD）"
         CPU1_A["CPU 0"] --> SQ_A["单一提交队列<br/>深度 32"]
@@ -712,15 +718,15 @@ SSD 和 NVMe 并非没有弱点：
 
 NAND 闪存的每个块有擦除次数上限。TLC 约 1000-3000 次，QLC 约 100-1000 次。对于写入密集型工作负载（如数据库 WAL），SSD 的寿命可能只有 1-3 年。企业级 SSD 通过预留空间（Over-Provisioning）和更强的磨损均衡算法来延长寿命，但成本更高。
 
-**弱点二：读干扰（Read Disturb）**
+弱点二：读干扰（Read Disturb）
 
 频繁读取同一个块会导致相邻页的电荷扰动，可能引发位翻转。SSD 控制器需要周期性地把"热点读"块的数据搬移到新块。对于读密集型工作负载（如 CDN 缓存），读干扰是寿命的隐性杀手。
 
-**弱点三：QLC 的性能悬崖**
+弱点三：QLC 的性能悬崖
 
 QLC SSD 的容量成本接近 HDD，但性能特性更差——写延迟 ~3ms（接近 HDD 的随机写），SLC Cache 用满后性能断崖式下降。QLC SSD 不适合写入密集型工作负载，只适合"写一次读多次"的冷数据存储。
 
-**弱点四：NVMe 的热管理**
+弱点四：NVMe 的热管理
 
 NVMe SSD 的高速读写产生大量热量。PCIe 插槽的散热能力有限，高温下 SSD 会触发热降频（Thermal Throttling），IOPS 和带宽急剧下降。数据中心级 NVMe SSD 通常需要散热片或主动散热，消费级 NVMe 在持续高负载下可能降频 50%。
 
@@ -905,15 +911,15 @@ ext4 和 XFS 是 Linux 上最主流的两个文件系统，选择依据：
 
 存储 I/O 性能分析的核心是建立"三层模型"的认知：
 
-**第一层：文件系统层（VFS + Page Cache）**
+第一层：文件系统层（VFS + Page Cache）
 
 这一层的核心指标是 Page Cache 命中率。如果命中率低于 95%，应用的平均 I/O 延迟会急剧恶化。优化方向：增加内存（扩大缓存）、调整 `vm.dirty_ratio`（控制脏页比例）、使用 `posix_fadvise`（提示内核访问模式）。
 
-**第二层：块设备层（I/O 调度器 + 块队列）**
+第二层：块设备层（I/O 调度器 + 块队列）
 
 这一层的核心指标是 IOPS、延迟、队列深度。如果 IOPS 接近设备上限，或延迟随负载急剧增长，说明设备接近饱和。优化方向：选择合适的 I/O 调度器、调整队列深度、使用多队列（blk-mq）。
 
-**第三层：硬件层（介质特性）**
+第三层：硬件层（介质特性）
 
 这一层的核心是理解介质的物理特性：HDD 的寻道、SSD 的写放大、NVMe 的多队列。优化方向：选择合适的介质（HDD/SSD/NVMe）、监控 SSD 寿命、避免 QLC 的性能悬崖。
 
@@ -941,18 +947,13 @@ ext4 和 XFS 是 Linux 上最主流的两个文件系统，选择依据：
 
 ---
 
-## 参考
+## 参考资料
 
-- Brendan Gregg, *Systems Performance*, 2nd Edition, Addison-Wesley, 2020. 第 8 章 "Disks" 与第 9 章 "File Systems"
-- Linux Kernel Documentation, *Block I/O Layer*, https://www.kernel.org/doc/html/latest/block/
-- Jens Axboe, *io_uring*, Linux 5.1 release, 2019
-- NVMe Specification, NVM Express Inc., https://nvmexpress.org/
-- Matthew Wilcox, *Page Cache Replacements*, Linux Plumbers Conference, 2018
-- [[06 内存：从 NUMA 与页表到 JVM 堆模型]]
-- Page Cache
-- VFS
-- io_uring
-- NVMe
+1. Brendan Gregg, *Systems Performance*, 2nd Edition, Addison-Wesley, 2020，Disks 与 File Systems 章节
+2. Linux Kernel Documentation: Block Layer, https://www.kernel.org/doc/html/latest/block/
+3. Linux Kernel Documentation: io_uring, https://www.kernel.org/doc/html/latest/io_uring.html
+4. NVM Express Specification, https://nvmexpress.org/specifications/
+5. Brendan Gregg, *Linux Performance Analysis and Tools*, https://www.brendangregg.com/linuxperf.html
 
 ---
 

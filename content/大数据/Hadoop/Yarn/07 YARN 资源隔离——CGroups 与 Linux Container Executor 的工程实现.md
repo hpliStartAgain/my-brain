@@ -135,7 +135,7 @@ NodeManager 内部有一个 `ContainersMonitorImpl`，它按 `yarn.nodemanager.c
 
 vmem 的上限默认按 `yarn.nodemanager.vmem-pmem-ratio`（2.1）从内存上限折算：一个 8 GB 的容器，虚拟内存上限是 16.8 GB。这条规则在 C/C++ 程序上大致合理，在 JVM 上却非常危险——JVM 启动时会为堆预留整块地址空间，加上元空间、代码缓存、直接内存、每个线程的栈，虚拟地址空间的占用经常是堆大小的两倍以上，而实际常驻内存远小于此。
 
-于是就有了那类"什么都没干就被杀"的容器：日志里写着 `Current usage: 4.1 GB of 4 GB physical memory used; 12.3 GB of 8.4 GB virtual memory used. Killing container.`。注意后半句的 8.4 GB 就是 4 GB × 2.1。这类误杀在 Spark、Flink 这类 JVM 负载上极其普遍，很多集群索性把 `yarn.nodemanager.vmem-check-enabled` 设为 false，只保留 pmem 检查。关掉它不是"放弃隔离"，而是承认**这个估算口径对 JVM 不成立**，把判定权交给 cgroups 的物理内存墙。
+于是就有了那类"什么都没干就被杀"的容器：日志里写着 `Current usage: 4.1 GB of 4 GB physical memory used; 12.3 GB of 8.4 GB virtual memory used. Killing container.`。注意后半句的 8.4 GB 就是 4 GB × 2.1。这类误杀在 Spark、Flink 这类 JVM 负载上极其普遍，很多集群索性把 `yarn.nodemanager.vmem-check-enabled` 设为 false，只保留 pmem 检查。关掉它不是"放弃隔离"，而是承认这个估算口径对 JVM 不成立，把判定权交给 cgroups 的物理内存墙。
 
 ### 3.5 JVM 的坑：堆是堆，容器是容器
 
@@ -163,7 +163,7 @@ Spark 的 `--executor-memory 8g` 只决定 JVM 堆（`-Xmx8g`），容器向 YAR
 
 启用 cgroups 的 CPU 控制器后，YARN 会为每个容器写一个 `cpu.shares`。折算口径大致是每个 vCore 对应 1024 shares，也就是 cgroup v1 的默认权重值：申请 4 个 vCore 的容器拿到 4096 shares，申请 1 个的拿到 1024。
 
-这里的关键是 shares 的语义。它不是一个上限，而是一个比例：当同一层级下多个 cgroup 竞争 CPU 时，内核按各自的 shares 占比分配时间片。如果只有一个 cgroup 有任务在跑，它拿到的就是 100% 的 CPU，与 shares 是 1024 还是 4096 无关。**shares 是权重，不是上限**，这是 CPU 隔离里最容易记错的一句。
+这里的关键是 shares 的语义。它不是一个上限，而是一个比例：当同一层级下多个 cgroup 竞争 CPU 时，内核按各自的 shares 占比分配时间片。如果只有一个 cgroup 有任务在跑，它拿到的就是 100% 的 CPU，与 shares 是 1024 还是 4096 无关。shares 是权重，不是上限，这是 CPU 隔离里最容易记错的一句。
 
 用一个具体的例子说明。节点 32 核，容器 A 申请 4 vCore（4096 shares），容器 B 申请 2 vCore（2048 shares）。如果两者都在满负荷跑，内核按 2:1 分，A 大约拿到 21 核、B 拿到 11 核——注意 A 只申请了 4 个 vCore，实际却拿到了 21 核。这就是"权重不是上限"的最直白体现。
 
@@ -323,7 +323,7 @@ sequenceDiagram
 
 ### 6.6 运维代价：三笔看不见的账
 
-第一笔是 `limits.conf`。容器进程由 NM 用户 fork 出来，它继承的是 NM 用户的资源限制，而不是提交作业用户的限制。如果 `/etc/security/limits.conf` 里给 yarn 用户的 `nofile` 只有 1024、`nproc` 只有 4096，那么所有容器里的进程都受这个限制——这就是"**容器里 ulimit 特别小**"的根源。表现是作业打开大量文件时 `Too many open files`，或者创建线程时 `unable to create native thread`，而作业在裸机上跑同样的代码毫无问题。
+第一笔是 `limits.conf`。容器进程由 NM 用户 fork 出来，它继承的是 NM 用户的资源限制，而不是提交作业用户的限制。如果 `/etc/security/limits.conf` 里给 yarn 用户的 `nofile` 只有 1024、`nproc` 只有 4096，那么所有容器里的进程都受这个限制——这就是"容器里 ulimit 特别小"的根源。表现是作业打开大量文件时 `Too many open files`，或者创建线程时 `unable to create native thread`，而作业在裸机上跑同样的代码毫无问题。
 
 处置办法是给 NM 用户单独提高这两个限制，并且注意 systemd 管理的服务不读 `limits.conf`，需要在 unit 里用 `LimitNOFILE` 显式设置，否则改完不生效。
 
@@ -355,7 +355,7 @@ YARN 在 v1 上的工作就是把容器 ID 作为目录名，在每一棵需要�
 
 cgroup v2 改成单一层级：`/sys/fs/cgroup` 是唯一的挂载点（文件系统类型是 `cgroup2`），控制器不再各自挂载，而是在同一棵树里按需启用。启用方式是往父节点的 `cgroup.subtree_control` 里写控制器名，譬如 `+cpu +io +memory`，子节点里才会出现对应的控制文件。
 
-v2 还有一条硬规则：**非叶子 cgroup 里不能放进程**。这条规则的本意是让资源分配关系变得干净——中间节点只做分配，叶子节点才承载进程。对 YARN 的影响是，层级结构必须是"YARN 根节点下面直接挂容器目录"，容器的进程放在容器目录里，而 YARN 根节点本身不能有进程。如果 NM 的进程不小心留在那个节点下，内核会拒绝启用子树的控制器。
+v2 还有一条硬规则：非叶子 cgroup 里不能放进程。这条规则的本意是让资源分配关系变得干净——中间节点只做分配，叶子节点才承载进程。对 YARN 的影响是，层级结构必须是"YARN 根节点下面直接挂容器目录"，容器的进程放在容器目录里，而 YARN 根节点本身不能有进程。如果 NM 的进程不小心留在那个节点下，内核会拒绝启用子树的控制器。
 
 还有一步容易漏：v2 下控制器不是默认就挂上的，需要先在 `cgroup.subtree_control` 里逐个开启。按 YARN-11669 的验收说明，还要显式打开对应的资源控制器开关（该说明里写作 `yarn.nodemanager.resource.cpu.enabled`）。漏掉前者，容器目录里根本没有 `memory.max` 可写；漏掉后者，目录建出来了但控制器没挂上，看起来一切正常，实际什么都没限制。
 

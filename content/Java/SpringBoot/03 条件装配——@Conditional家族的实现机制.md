@@ -149,7 +149,7 @@ public interface ConfigurationCondition extends Condition {
 
 `ConditionEvaluator.shouldSkip` 的判定逻辑很直白：把元素上的 `Condition` 全部实例化、按 `AnnotationAwareOrderComparator` 排序，逐个检查；如果条件实现了 `ConfigurationCondition` 且声明的相位与当前相位不同，就跳过它；否则调用 `matches`，一旦返回 false 立即返回"跳过"。普通 `Condition` 没有相位声明，因此**每次被问到都会真的执行**——这是理解"同一条件跑多遍"的关键，也是把副作用写进条件会造成麻烦的原因。
 
-反编译 3.5 的条件包可以看到一个很容易被想当然的事实：**只有 `OnBeanCondition` 声明了相位**，它的 `getConfigurationPhase()` 直接返回 `ConfigurationPhase.REGISTER_BEAN`，`@ConditionalOnBean`、`@ConditionalOnMissingBean`、`@ConditionalOnSingleCandidate` 三个注解都落在它身上。其余成员，包括 `OnClassCondition`、`OnPropertyCondition`、`OnResourceCondition`、`OnExpressionCondition`、`OnWebApplicationCondition`、`OnJavaCondition`，全都只是普通 `Condition`，没有相位声明。
+反编译 3.5 的条件包可以看到一个很容易被想当然的事实：只有 `OnBeanCondition` 声明了相位，它的 `getConfigurationPhase()` 直接返回 `ConfigurationPhase.REGISTER_BEAN`，`@ConditionalOnBean`、`@ConditionalOnMissingBean`、`@ConditionalOnSingleCandidate` 三个注解都落在它身上。其余成员，包括 `OnClassCondition`、`OnPropertyCondition`、`OnResourceCondition`、`OnExpressionCondition`、`OnWebApplicationCondition`、`OnJavaCondition`，全都只是普通 `Condition`，没有相位声明。
 
 这个分布不是遗漏，而是语义决定的。Bean 存在性判断的是"已经注册的定义"，只能在注册阶段才有意义，若允许它在解析阶段跑，答案必然是"没有"，自动配置会成片消失。类路径、属性、资源这类判断与容器状态无关，放在哪个相位都答得出来，框架于是在解析与注册两个阶段各问一次：解析阶段的那一次决定"配置类还要不要继续解析、`@ComponentScan` 还要不要执行"，注册阶段的那一次决定"这个类要不要注册为 Bean"。两次结论理应一致，但如果条件读了会变化的外部状态，两次就可能不一致——这是普通条件被反复求值带来的额外风险，而不只是性能问题。
 
@@ -302,7 +302,7 @@ public class OrderStoreAutoConfiguration {
 | 能判断 | 类路径、Web 类型、Bean 注解里类型的类存在性 | 全部条件语义 |
 | 误判代价 | 整个自动配置类被永久排除 | 单个类或方法不注册 |
 
-`OnBeanCondition` 在过滤阶段的行为最能说明这套设计的克制。它读取候选类上的 `@ConditionalOnBean` 与 `@ConditionalOnSingleCandidate` 注解，只检查注解里列出的类型**是否存在于类路径**，存在就不发表意见（返回 null 表示保留），不存在才排除。这个阶段完全不判断"容器里有没有这个 Bean"，因为它知道那一刻不会有任何用户定义可看。**早期过滤只做能力判断，不做状态判断**，这条分界线是 Boot 避免误杀的关键。
+`OnBeanCondition` 在过滤阶段的行为最能说明这套设计的克制。它读取候选类上的 `@ConditionalOnBean` 与 `@ConditionalOnSingleCandidate` 注解，只检查注解里列出的类型**是否存在于类路径**，存在就不发表意见（返回 null 表示保留），不存在才排除。这个阶段完全不判断"容器里有没有这个 Bean"，因为它知道那一刻不会有任何用户定义可看。早期过滤只做能力判断，不做状态判断，这条分界线是 Boot 避免误杀的关键。
 
 候选清单如何被加载、如何按 `@AutoConfigureOrder` 排序，属于自动装配入口的话题，细节见 [[02 自动装配原理——@EnableAutoConfiguration与spring.factories]]；本文关注的是清单交出之后，每个配置类被逐个求值的过程。
 
@@ -323,11 +323,11 @@ public class OrderStoreAutoConfiguration {
 | `parameterizedContainer` | 匹配容器泛型，如 `List<OrderStore>` | 只匹配声明出的泛型，通配与推断类型不参与 |
 | `ignored` / `ignoredType`（仅 MissingBean） | 排除指定类型后再判断"是否缺失" | 只影响类型比较，不影响按名称的判断 |
 
-放在 `@Bean` 方法上时，若没有显式写出类型，`@ConditionalOnBean` 与 `@ConditionalOnMissingBean` 会把方法的返回类型当作目标类型。官方文档对此给了一条很实用的建议：尽量在返回类型上写具体类，而不是接口或 `Object`，因为条件只能依靠方法签名里能拿到的类型信息。**类型声明越模糊，判断越容易出错**。
+放在 `@Bean` 方法上时，若没有显式写出类型，`@ConditionalOnBean` 与 `@ConditionalOnMissingBean` 会把方法的返回类型当作目标类型。官方文档对此给了一条很实用的建议：尽量在返回类型上写具体类，而不是接口或 `Object`，因为条件只能依靠方法签名里能拿到的类型信息。类型声明越模糊，判断越容易出错。
 
 ### 5.2 类型信息从哪来
 
-`OnBeanCondition` 的核心查询是 `ListableBeanFactory.getBeanNamesForType(ResolvableType, true, false)`：第一个布尔值表示包含非单例，第二个布尔值是 `allowEagerInit`，传入 false 意味着**不会为了确定类型而提前实例化 FactoryBean**。这个选择保证了条件求值不触发 Bean 创建，代价是类型信息只能来自声明本身。
+`OnBeanCondition` 的核心查询是 `ListableBeanFactory.getBeanNamesForType(ResolvableType, true, false)`：第一个布尔值表示包含非单例，第二个布尔值是 `allowEagerInit`，传入 false 意味着不会为了确定类型而提前实例化 FactoryBean。这个选择保证了条件求值不触发 Bean 创建，代价是类型信息只能来自声明本身。
 
 由此产生三类盲区。第一类是 `FactoryBean`：它的产物类型可能要调用 `getObjectType()` 才能确定，而某些实现只有在 `getObject()` 之后才有准确类型，`allowEagerInit=false` 时这类 Bean 可能对条件不可见，于是自动配置误以为"没有"，注册了自己的默认实现，最终容器里出现两个。第二类是声明类型过宽：工厂方法返回 `Object`、接口、或者父类型，条件按子类型查询时匹配不到。第三类是动态注册：通过 `BeanDefinitionRegistry` 手工塞进去的定义如果只给了类名或 supplier，没有可解析类型，同样可能在类型查询里缺席。
 
@@ -379,7 +379,7 @@ sequenceDiagram
 
 第一行最常见，也最难查。它不是"条件写错了"，而是"条件问的时候对象还没到"。判断方法很直接：在报告里确认该条件的求值来源是自动配置类的方法，再看用户的 Bean 名有没有出现在同一份报告的"已注册"世界里；如果报告里根本没有用户 Bean 的定义记录，就说明它是在配置类处理完之后才进场的。
 
-第四行则提醒一件事：`@ConditionalOnMissingBean` 是一种**自动配置与用户之间的协商协议**，协议的一方必须固定为"自动配置"。把它用在用户自己的配置类上，相当于让两个对等方互相协商谁先说话，结果取决于扫描顺序，不具备可移植性。
+第四行则提醒一件事：`@ConditionalOnMissingBean` 是一种自动配置与用户之间的协商协议，协议的一方必须固定为"自动配置"。把它用在用户自己的配置类上，相当于让两个对等方互相协商谁先说话，结果取决于扫描顺序，不具备可移植性。
 
 ### 5.6 同一个配置类里的先后
 
@@ -476,7 +476,7 @@ public @interface ConditionalOnProperty {
 
 `@ConditionalOnExpression` 把判断交给 SpEL。`OnExpressionCondition` 的实现是先把 `value` 包成 `#{...}` 形式（若尚未包裹），再用 `Environment.resolvePlaceholders` 解析占位符，最后取 `beanFactory.getBeanExpressionResolver()` 求值，求值上下文是 `BeanExpressionContext`。这条链路决定了它的能力与风险。
 
-能力方面，它可以用 `${...}` 取属性、用逻辑运算符组合多个开关、用 `T(...)` 调用静态方法。风险方面，SpEL 的 `@beanName` 语法由 `BeanFactoryResolver` 实现，而它的 `resolve` 方法就是 `beanFactory.getBean(beanName)`——**在条件里引用 Bean 等于提前实例化**。官方文档对此有一句明确的警告：表达式引用 Bean 会导致该 Bean 在 refresh 早期被初始化，无法参与后置处理，状态可能不完整。
+能力方面，它可以用 `${...}` 取属性、用逻辑运算符组合多个开关、用 `T(...)` 调用静态方法。风险方面，SpEL 的 `@beanName` 语法由 `BeanFactoryResolver` 实现，而它的 `resolve` 方法就是 `beanFactory.getBean(beanName)`——在条件里引用 Bean 等于提前实例化。官方文档对此有一句明确的警告：表达式引用 Bean 会导致该 Bean 在 refresh 早期被初始化，无法参与后置处理，状态可能不完整。
 
 第二层风险是性能。表达式的解析结果被缓存在 `StandardBeanExpressionResolver` 的表达式缓存里，重复求值不重复解析，但每次求值仍要建立求值上下文，`T()` 调用还要走类型定位器。把它用在自动配置的类级条件上，影响尚可接受；用在成百上千个 Bean 方法上，就会成为启动时间的可观开销。需要组合开关时，优先用多个 `@ConditionalOnProperty` 叠加（AND 语义原生支持），而不是写一段 SpEL。
 
@@ -563,7 +563,7 @@ public abstract class SpringBootCondition implements Condition {
 }
 ```
 
-自定义条件继承它，最大的收益不是少写几行，而是**条件不满足时能给出可读的理由**，这份理由会出现在 `--debug` 报告与 `/actuator/conditions` 端点里。
+自定义条件继承它，最大的收益不是少写几行，而是条件不满足时能给出可读的理由，这份理由会出现在 `--debug` 报告与 `/actuator/conditions` 端点里。
 
 ### 7.2 一个可用的实现
 

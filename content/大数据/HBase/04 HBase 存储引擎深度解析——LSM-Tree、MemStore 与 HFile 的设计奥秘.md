@@ -112,7 +112,7 @@ MemStore 的骨架是一个有序映射，在 HBase 1.x 的实现里叫 `CellSet
 
 HBase 的做法是拍**快照**。HBase 1.x 的实现里，MemStore 持有 `active` 与 `snapshot` 两个 `CellSet`，flush 触发时在极短的时间内完成一次指针交换：原来的 `active` 变成 `snapshot` 被冻住，同时挂上一个新的空 `active` 继续接收写入。锁只覆盖交换动作，耗时的序列化与写盘在没有锁的情况下进行，写入方几乎感知不到这次交接。
 
-HBase 2.x 把这个思路做成了段（Segment）模型。活跃段（MutableSegment）承接写入，刷盘前被转成不可变段（ImmutableSegment），`getScanners()` 返回的就不止一个数据来源，而是"若干不可变段 + 一个活跃段"。多出来的这层结构换来一个能力：**内存内 compaction**。`hbase.hregion.compacting.memstore.type` 可以设为 `none`、`basic` 或 `eager`，`basic` 把快照段里基于跳表的索引重排成紧凑的偏移数组，`eager` 还会在内存里合并重复版本；默认并不开启，是否开启要按版本文档与实测决定。重排之后，同样数量的 Cell 在堆上占用的指针与对象头大幅减少，代价是每次段转换都要多花一次 CPU。
+HBase 2.x 把这个思路做成了段（Segment）模型。活跃段（MutableSegment）承接写入，刷盘前被转成不可变段（ImmutableSegment），`getScanners()` 返回的就不止一个数据来源，而是"若干不可变段 + 一个活跃段"。多出来的这层结构换来一个能力：内存内 compaction。`hbase.hregion.compacting.memstore.type` 可以设为 `none`、`basic` 或 `eager`，`basic` 把快照段里基于跳表的索引重排成紧凑的偏移数组，`eager` 还会在内存里合并重复版本；默认并不开启，是否开启要按版本文档与实测决定。重排之后，同样数量的 Cell 在堆上占用的指针与对象头大幅减少，代价是每次段转换都要多花一次 CPU。
 
 快照的生命周期有一个容易被忽略的细节：快照被冻结后，在 flush 完成之前不能释放，于是同一个 Store 会同时持有"快照"与"活跃"两份内存，MemStore 的峰值可能接近两倍的 flush 阈值。**全局水位**默认落在堆的 0.4 而不是更高，与这个瞬时双份占用有直接关系——水位要按峰值算，不能按稳态算。
 

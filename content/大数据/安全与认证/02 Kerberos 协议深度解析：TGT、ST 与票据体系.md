@@ -310,7 +310,7 @@ Kerberos 只解决「alice 如何向 HiveServer2 证明自己是 alice」，不�
 
 Hadoop 给了一条配置层的路。`core-site.xml` 里写 `hadoop.proxyuser.<superuser>.hosts` 与 `hadoop.proxyuser.<superuser>.groups`，声明某个超级用户可以从哪些主机、代表哪些组发起代理；代码侧用 `UserGroupInformation.createProxyUser(target, superUGI)` 构造一个代理身份，在其上 `doAs` 执行业务。
 
-这条路径的关键在于它**不是 Kerberos 的能力**。KDC 完全不知道代理的存在，它只看到 `hive` 主体做了一次正常的认证；代理发生在 Hadoop 的 UGI 与 RPC 层，由 NameNode / ResourceManager 在收到请求时检查配置、决定是否接受这个代理声明。因此它本质上是纯配置授权：只要配置允许，`hive` 就能以任意用户的名义行动；配置一旦写成 `hosts=*`、`groups=*`，这个能力就没有边界。
+这条路径的关键在于它不是 Kerberos 的能力。KDC 完全不知道代理的存在，它只看到 `hive` 主体做了一次正常的认证；代理发生在 Hadoop 的 UGI 与 RPC 层，由 NameNode / ResourceManager 在收到请求时检查配置、决定是否接受这个代理声明。因此它本质上是纯配置授权：只要配置允许，`hive` 就能以任意用户的名义行动；配置一旦写成 `hosts=*`、`groups=*`，这个能力就没有边界。
 
 这里有一个容易被忽略的技术细节：代理不传递票据。RPC 连接仍然以 `hive` 的 SASL 身份建立，代理用户的身份通过 RPC 头里的「真实用户」字段传给服务端，服务端用它做权限检查与审计。所以代理能解决「授权按谁算」与「审计记谁」，不能解决「下游第三方系统也要认 alice」——下游如果不在 Hadoop 的代理体系内，凭据仍然只有 `hive` 那一份。
 

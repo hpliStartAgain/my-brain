@@ -22,11 +22,11 @@ aliases: ["Harnessing Exotic Hardware: The Future of JVM Performance Engineering
 
 - **TornadoVM**：作为 OpenJDK GraalVM 的一个扩展，TornadoVM 提供了在运行时为不同硬件目标动态重新编译和优化 Java 字节码的独特能力。这使得 Java 程序能够自动适应可用的硬件资源（如 GPU 和 FPGA），而无需修改代码。TornadoVM 的动态特性确保了应用程序可以根据特定硬件和应用程序的性质实现最佳的性能可移植性。
 
-- **Project Panama**：OpenJDK 社区中一个正在进行的项目，旨在改善 JVM 与原生代码之间互操作性的连接。它聚焦于两个主要领域：
+- Project Panama：OpenJDK 社区中一个正在进行的项目，旨在改善 JVM 与原生代码之间互操作性的连接。它聚焦于两个主要领域：
 
   - **Vector API**：专为向量计算设计，该 API 确保在支持的 CPU 架构上，运行时编译为最高效的向量硬件指令。
 
-  - **外部函数与内存（FFM）API**：该工具允许程序调用用不同语言编写的例程或使用其服务。在 Project Panama 的范围内，FFM 使 Java 代码能够与本地库无缝交互，从而增强 Java 与其他编程语言和系统的互操作性。
+  - 外部函数与内存（FFM）API：该工具允许程序调用用不同语言编写的例程或使用其服务。在 Project Panama 的范围内，FFM 使 Java 代码能够与本地库无缝交互，从而增强 Java 与其他编程语言和系统的互操作性。
 
 [^4]: Michail Papadimitriou, Juan Fumero, Athanasios Stratikopoulosa, Foivos S. Zakkakb, and Christos Kotselidis. "Transparent Compiler and Runtime Specializations for Accelerating Managed Languages on FPGAs." *Art, Science, and Engineering of Programming* 5, no. 2 (2020). https://arxiv.org/ftp/arxiv/papers/2010/2010.16304.pdf.
 
@@ -108,17 +108,17 @@ Arm 的技术谱系还包括 NEON 和 SVE。NEON 为 Arm v7 和 Arm v8 提供 SI
 
 将我们对异构硬件和 JVM 的讨论建立在真实世界的例子上非常重要，而最好的方式莫过于通过一系列案例研究。这些项目中的每一个——LWJGL、Aparapi、Project Sumatra、CUDA4J（IBM 与 NVIDIA 的联合项目）、TornadoVM 和 Project Panama——都为我们理解硬件加速器带来的挑战和机遇提供了独特的视角。
 
-- **LWJGL（轻量级 Java 游戏库）**[^12] 作为一个基础性案例，展示了如何使用 Java 原生接口（JNI）使 Java 应用程序能够与一系列任务（包括图形和计算操作）的原生 API 进行交互。它提供了一个实践示例，说明如何利用现有的 JVM 机制来利用专用硬件。
+- LWJGL（轻量级 Java 游戏库）[^12] 作为一个基础性案例，展示了如何使用 Java 原生接口（JNI）使 Java 应用程序能够与一系列任务（包括图形和计算操作）的原生 API 进行交互。它提供了一个实践示例，说明如何利用现有的 JVM 机制来利用专用硬件。
 
 - **Aparapi** 展示了如何设计语言抽象来表达并行性并利用异构硬件的独特特性。它在运行时将 Java 字节码翻译为 OpenCL，从而在 GPU 上执行并行操作。
 
-- **Project Sumatra**，虽然已不再活跃，但曾是一项重大努力，旨在通过利用 Java 8 的 Stream API 来表达并行性，从而增强 JVM 将计算卸载到 GPU 的能力。Project Sumatra 的经验和教训继续为当前和未来的项目提供信息。
+- Project Sumatra，虽然已不再活跃，但曾是一项重大努力，旨在通过利用 Java 8 的 Stream API 来表达并行性，从而增强 JVM 将计算卸载到 GPU 的能力。Project Sumatra 的经验和教训继续为当前和未来的项目提供信息。
 
 - **CUDA4J** 与 Project Sumatra 并行推进，是 IBM 和 NVIDIA 的联合成果[^13]。该项目利用 Java 8 Stream API，使 Java 开发者能够编写 GPU 计算代码，由 CUDA4J 框架将其翻译为 CUDA 内核。它展示了社区协作在增强 JVM 与异构硬件（尤其是 GPU）兼容性方面的力量。
 
 - **TornadoVM** 展示了如何开发运行时系统来管理和调度不同类型硬件上的计算。它为硬件异构性和 API 兼容性的挑战提供了一个实用的解决方案。
 
-- **Project Panama** 让我们一窥 JVM 的未来。它通过引入新的 FFM API 和 Vector API，专注于改善 JVM 与外部 API（包括库和硬件加速器）的连接。这些发展代表了 JVM 设计的一次重大演进，实现了与异构硬件更高效、更流畅的交互。
+- Project Panama 让我们一窥 JVM 的未来。它通过引入新的 FFM API 和 Vector API，专注于改善 JVM 与外部 API（包括库和硬件加速器）的连接。这些发展代表了 JVM 设计的一次重大演进，实现了与异构硬件更高效、更流畅的交互。
 
 [^12]: www.lwjgl.org
 [^13]: 尽管其小众性质，CUDA4J 仍在 IBM Power 平台上与 NVIDIA 硬件一起继续得到应用：www.ibm.com/docs/en/sdk-java-technology/8?topic=only-cuda4j-application-programming-interface-linux-windows。
@@ -167,6 +167,7 @@ LWJGL 主要通过 JNI 与 JVM 交互，JNI 是从 Java 调用原生代码的标
 图 9.1 展示了 Java 代码、LWJGL 和原生库之间的控制流和数据流。顶部是运行在 JVM 之上的应用程序。该应用程序使用 LWJGL 提供的 Java API 与原生 API 交互。LWJGL 在 JVM 和原生 API 之间提供了一个桥梁，使应用程序能够利用原生硬件的能力。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TB
     subgraph "Java Application"
         A["Java 游戏应用程序"]
@@ -211,7 +212,7 @@ flowchart TB
 
 > ▲ 上图根据原文 Figure 9.1 标题和上下文推测绘制，原文为英文截图
 
-**图 9.1 LWJGL 与 JVM**
+图 9.1 LWJGL 与 JVM
 
 LWJGL 使用 JNI 调用原生库——由图 9.1 中的 JNI 包装器表示。JNI 包装器本质上是"胶水代码"，它在 Java 和 C 之间转换变量，并调用原生库。原生库进而与控制硬件的驱动程序交互。在 LWJGL 的情况下，这种交互涵盖了从渲染视觉、处理音频到支持各种并行计算任务的一切。
 
@@ -223,7 +224,7 @@ LWJGL 使用 JNI 调用原生库——由图 9.1 中的 JNI 包装器表示。JN
 
 此外，LWJGL 依赖 JNI 与原生库对接也伴随着自身的一系列挑战。这些挑战通过 Oracle 架构师 Gary Frost 的见解得到了突出展示，他在将 Java 与异构硬件桥接方面有着丰富的历史：
 
-- **内存管理不匹配**：JVM 在管理内存方面高度自主。它控制着内存分配和释放的生命周期，提供自动垃圾回收来管理对象的生命周期。然而，这种控制可能与需要手动控制内存的原生库和硬件 API 的行为发生冲突。GPU 和其他加速器的 API 通常依赖异步操作，这可能与 JVM 的内存管理风格产生冲突。这些 API 通常允许数据移动请求和内核调度立即返回，而实际操作排队等待稍后执行。这种延迟隐藏机制对于在 GPU 和类似硬件上实现峰值性能至关重要，但其异步性质与 JVM 的垃圾收集器发生冲突，后者可能随时移动 Java 对象。通过 JNI 传递给 GPU 的指针可能在操作中途变得无效，需要使用 `GetPrimitiveArrayCritical` 等函数来"钉住"对象，防止它们被移动。然而，该函数只能在对应的 JNI 调用返回之前钉住对象，迫使 Java 应用程序人为等待数据传输完成，从而阻碍了异步操作的性能优势。值得注意的是，这种内存管理不匹配并非 LWJGL 独有。其他 Java 框架和工具，如 Aparapi 和 TornadoVM（截至撰写本文时），在这方面也面临类似的挑战。
+- **内存管理不匹配**：JVM 在管理内存方面高度自主。它控制着内存分配和释放的生命周期，提供自动垃圾回收来管理对象的生命周期。然而，这种控制可能与需要手动控制内存的原生库和硬件 API 的行为发生冲突。GPU 和其他加速器的 API 通常依赖异步操作，这可能与 JVM 的内存管理风格产生冲突。这些 API 通常允许数据移动请求和内核调度立即返回，而实际操作排队等待稍后执行。这种延迟隐藏机制对于在 GPU 和类似硬件上实现峰值性能至关重要，但其异步性质与 JVM 的垃圾收集器发生冲突，后者可能随时移动 Java 对象。通过 JNI 传递给 GPU 的指针可能在操作中途变得无效，需要使用 `GetPrimitiveArrayCritical` 等函数来"钉住"对象，防止它们被移动。然而，该函数只能在对应的 JNI 调用返回之前钉住对象，迫使 Java 应用程序人为等待数据传输完成，从而阻碍了异步操作的性能优势。这种内存管理不匹配并非 LWJGL 独有。其他 Java 框架和工具，如 Aparapi 和 TornadoVM（截至撰写本文时），在这方面也面临类似的挑战。
 
 - **性能开销**：通过 JNI 在 Java 和原生代码之间的转换通常比纯 Java 调用慢，因为需要转换数据类型和管理不同的调用约定。这种开销对于不频繁调用原生方法的应用程序来说相对较小。然而，对于严重依赖原生 API 的性能关键型任务，JNI 开销可能成为一个重大的性能瓶颈。JVM 与原生库之间的强制同步只是加剧了这个问题。
 
@@ -289,6 +290,7 @@ Aparapi 通过将 Java 字节码转换为可在 GPU 或其他硬件加速器上�
 [^15]: https://www.javadoc.io/doc/com.aparapi/aparapi/1.9.0/com/aparapi/Kernel.html
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     subgraph "JVM"
         A["Java 应用程序<br>(使用 Aparapi)"]
@@ -328,7 +330,7 @@ flowchart LR
 
 > ▲ 上图根据原文 Figure 9.2 标题和上下文推测绘制，原文为英文截图
 
-**图 9.2 Aparapi 与 JVM**
+图 9.2 Aparapi 与 JVM
 
 #### 挑战与局限
 
@@ -367,6 +369,7 @@ Project Sumatra 被设计为与 JVM 紧密集成。它探索了将"Graal JIT 后
 Project Sumatra 的一个主要目标是增强 Java 8 Stream API 以在 GPU 上执行，将 Stream API 中表达的操作卸载到 GPU 进行处理。这种方法对于计算密集型任务特别有益，例如在前述的天文学场景中校正大量波前——GPU 的并行计算能力可以被用来比在 CPU 上更快地执行这些校正。然而，要使用这些增强功能，需要支持 HSA 基础设施的专用硬件，如 AMD 的加速处理单元（APU）。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     subgraph "Java Application"
         A["Java 应用程序<br>(使用 Project Sumatra)"]
@@ -408,7 +411,7 @@ flowchart LR
 
 > ▲ 上图根据原文 Figure 9.3 标题和上下文推测绘制，原文为英文截图
 
-**图 9.3 Project Sumatra 与 JVM**
+图 9.3 Project Sumatra 与 JVM
 
 在以下示例中，我们使用 Stream API 从波前列表中创建一个并行流。然后使用 lambda 表达式 `wavefront -> wavefront.correct()` 来校正每个波前。校正后的波前被收集到一个新列表中。
 
@@ -485,17 +488,18 @@ TornadoVM 被设计为与 JVM 紧密集成。它扩展了 JVM 以利用专用硬
 
 图 9.4 以非常高层次展示了 TornadoVM 架构的全面概览。如图所示，TornadoVM 向 JVM 引入了几个新组件，每个组件都旨在优化 Java 应用程序在异构硬件上的执行：
 
-- **API（任务图、执行计划和注解）**：开发者使用这个接口来定义可以卸载到 GPU 的任务。任务使用 Java 方法定义，并加上注解以指示它们可以被卸载，如前一个示例所示。
+- API（任务图、执行计划和注解）：开发者使用这个接口来定义可以卸载到 GPU 的任务。任务使用 Java 方法定义，并加上注解以指示它们可以被卸载，如前一个示例所示。
 
-- **运行时（数据优化器 + 字节码生成）**：TornadoVM 运行时负责优化主机（CPU）和设备（GPU）之间的数据移动。它使用基于任务的编程模型，每个任务都与一个数据描述符相关联。数据描述符提供关于数据大小、形状和类型的信息，TornadoVM 使用这些信息来管理主机和设备之间的数据传输。TornadoVM 还提供了一种缓存机制来避免不必要的数据传输。如果设备上的数据是最新的，TornadoVM 可以跳过数据传输，直接使用设备上的缓存数据。
+- 运行时（数据优化器 + 字节码生成）：TornadoVM 运行时负责优化主机（CPU）和设备（GPU）之间的数据移动。它使用基于任务的编程模型，每个任务都与一个数据描述符相关联。数据描述符提供关于数据大小、形状和类型的信息，TornadoVM 使用这些信息来管理主机和设备之间的数据传输。TornadoVM 还提供了一种缓存机制来避免不必要的数据传输。如果设备上的数据是最新的，TornadoVM 可以跳过数据传输，直接使用设备上的缓存数据。
 
-- **执行引擎（字节码解释器 + OpenCL + PTX + SPIR-V/LevelZero 驱动）**：TornadoVM 不是生成在加速器上执行的字节码，而是使用字节码从主机端编排整个应用程序。这种方法虽然是一个实现细节，但为运行时优化提供了广泛的可能性，例如动态任务迁移和批处理，同时保持了清晰的设计[^18]。
+- 执行引擎（字节码解释器 + OpenCL + PTX + SPIR-V/LevelZero 驱动）：TornadoVM 不是生成在加速器上执行的字节码，而是使用字节码从主机端编排整个应用程序。这种方法虽然是一个实现细节，但为运行时优化提供了广泛的可能性，例如动态任务迁移和批处理，同时保持了清晰的设计[^18]。
 
-- **JIT 编译器 + 内存管理**：TornadoVM 扩展了 Graal JIT 编译器，生成针对 GPU 和其他加速器优化的代码。最近在内存管理方面的变化意味着每个 Java 对象现在在目标加速器上都拥有自己独立的内存缓冲区，这与 Aparapi 的方法类似。这一转变增强了系统的灵活性，允许多个应用程序共享一个 GPU，这非常适合云环境设置。
+- JIT 编译器 + 内存管理：TornadoVM 扩展了 Graal JIT 编译器，生成针对 GPU 和其他加速器优化的代码。最近在内存管理方面的变化意味着每个 Java 对象现在在目标加速器上都拥有自己独立的内存缓冲区，这与 Aparapi 的方法类似。这一转变增强了系统的灵活性，允许多个应用程序共享一个 GPU，这非常适合云环境设置。
 
 [^18]: Juan Fumero, Michail Papadimitriou, Foivos S. Zakkak, Maria Xekalaki, James Clarkson, and Christos Kotselidis. "Dynamic Application Reconfiguration on Heterogeneous Hardware." 载于 *Proceedings of the 15th ACM SIGPLAN/SIGOPS International Conference on Virtual Execution Environments* (VEE '19), 2019 年 4 月 14 日。https://jjfumero.github.io/files/VEE2019_Fumero_Preprint.pdf。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TB
     subgraph "Java Application"
         A["Java 分析应用程序"]
@@ -521,7 +525,7 @@ flowchart TB
 
 > ▲ 上图根据原文 Figure 9.4 标题和上下文推测绘制，原文为英文截图
 
-**图 9.4 TornadoVM**
+图 9.4 TornadoVM
 
 在传统的 JVM 中，Java 字节码在 CPU 上执行。然而，使用 TornadoVM，被注解为任务的 Java 方法可以卸载到 GPU 或其他加速器。这使得 TornadoVM 能够提升基于 JVM 的应用程序的性能。
 
@@ -540,6 +544,7 @@ Project Panama 在面向专用硬件的 Java 性能优化领域取得了显著�
 > **注意**：为了本章和本节的目的，我使用了撰写本书时可用的最新构建版本：JDK 21 EA。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     subgraph "Java Application"
         A["Java 应用程序<br>(使用 Project Panama)"]
@@ -589,7 +594,7 @@ flowchart LR
 
 > ▲ 上图根据原文 Figure 9.5 标题和上下文推测绘制，原文为英文截图
 
-**图 9.5 Project Panama**
+图 9.5 Project Panama
 
 #### Vector API（向量 API）
 
@@ -597,11 +602,11 @@ flowchart LR
 
 - **向量计算表达**：该 API 提供了一套向量操作，可用于表述对向量的计算。每个操作都是逐元素应用的，确保向量中每个元素处理的一致性。
 
-- **最优硬件指令编译 → 增强的可移植性**：该 API 被巧妙设计为在运行时将这些计算编译为目标架构上最高效的向量硬件指令。这一独特特性使同一段 Java 代码能够在各种不同的 CPU 上利用向量指令，而无需任何修改。
+- 最优硬件指令编译 → 增强的可移植性：该 API 被巧妙设计为在运行时将这些计算编译为目标架构上最高效的向量硬件指令。这一独特特性使同一段 Java 代码能够在各种不同的 CPU 上利用向量指令，而无需任何修改。
 
-- **利用 SIMD 指令 → 性能提升**：该 API 利用了 SIMD 指令的强大能力，这可以显著提升大数据集上的计算性能。
+- 利用 SIMD 指令 → 性能提升：该 API 利用了 SIMD 指令的强大能力，这可以显著提升大数据集上的计算性能。
 
-- **高级操作对应低级指令 → 提高开发者生产力**：该 API 的架构使得高级向量操作通过内部指令直接对应低级 SIMD 指令。因此，开发者可以在高级抽象层次编写代码，同时仍然获得低级硬件指令的性能优势。
+- 高级操作对应低级指令 → 提高开发者生产力：该 API 的架构使得高级向量操作通过内部指令直接对应低级 SIMD 指令。因此，开发者可以在高级抽象层次编写代码，同时仍然获得低级硬件指令的性能优势。
 
 - **可伸缩性**：Vector API 为以并发方式处理海量数据提供了可伸缩的解决方案。随着数据集持续增长，对向量进行计算的能力变得越来越关键。
 
@@ -759,6 +764,7 @@ Project Panama 仍在演进中，仍然存在几个挑战和未来的工作领�
 当我们站在技术进步的前沿时，地平线预示着 JVM 和 Project Panama 即将迎来一个转型时代。根据我在该领域的经验和理解，我想分享一下我对未来的愿景。图 9.6 说明了一个可能的用例，其中游戏应用程序通过高级 JVM 语言 API 的帮助，利用 FFM 和 Vector API 使用加速器。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TB
     subgraph "Java Application"
         A["Java 游戏应用程序和库"]
@@ -802,7 +808,7 @@ flowchart TB
 
 > ▲ 上图根据原文 Figure 9.6 标题和上下文推测绘制，原文为英文截图
 
-**图 9.6 通过高级 JVM 语言 API 的帮助，游戏应用程序利用 FFM API 和 Vector API 使用加速器**
+图 9.6 通过高级 JVM 语言 API 的帮助，游戏应用程序利用 FFM API 和 Vector API 使用加速器
 
 ### 高级 JVM 语言 API 与原生库
 
@@ -814,11 +820,11 @@ flowchart TB
 
 Vector API 在与向量化数据处理系统（如 Apache Spark 和向量数据库）协同作用时，有潜力彻底改变分析处理。通过对整个数据向量而不是离散数据点同时执行操作，它可以实现显著的���度提升。该 API 的硬件无关优化承诺将进一步提升此类处理，使开发者能够编写适用于各种硬件架构的高效代码：
 
-- **向量数据库与 Vector API**：向量数据库为高维数据提供可伸缩的搜索和分析功能。Vector API 凭借其平台无关的优化，可以进一步扩展这些操作。
+- 向量数据库与 Vector API：向量数据库为高维数据提供可伸缩的搜索和分析功能。Vector API 凭借其平台无关的优化，可以进一步扩展这些操作。
 
-- **分析查询、Apache Spark 与 Vector API**：Spark 在其查询优化器中使用向量化操作以增强性能。将 Vector API 集成到这一过程中可以进一步加速分析查询的执行，充分利用该 API 跨不同硬件架构进行优化的能力。
+- 分析查询、Apache Spark 与 Vector API：Spark 在其查询优化器中使用向量化操作以增强性能。将 Vector API 集成到这一过程中可以进一步加速分析查询的执行，充分利用该 API 跨不同硬件架构进行优化的能力。
 
-- **Parquet 列式存储文件格式**：Hadoop 生态系统的 Parquet 列式存储文件格式可能从 Vector API 中受益。可以使用向量操作高效处理 Parquet 文件的压缩格式，有可能提升整个 Hadoop 平台上数据处理任务的性能。
+- Parquet 列式存储文件格式：Hadoop 生态系统的 Parquet 列式存储文件格式可能从 Vector API 中受益。可以使用向量操作高效处理 Parquet 文件的压缩格式，有可能提升整个 Hadoop 平台上数据处理任务的性能。
 
 ### 用于数据访问、缓存和格式化的加速器描述符
 
@@ -859,4 +865,4 @@ JVMLS 2023 讨论的另一个亮点是 Dr. Fumero 关于 TornadoVM 对混合 API
 
 感谢你与我一同踏上这段启迪之旅。
 
-**让我们继续一起探索、创新，并塑造 JVM 性能工程的未来。**
+让我们继续一起探索、创新，并塑造 JVM 性能工程的未来。

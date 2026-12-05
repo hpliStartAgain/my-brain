@@ -4,6 +4,7 @@ node_modules
 dist
 .astro
 public/_vault-assets/
+public/katex/
 public/pagefind/
 public/search-meta.json
 public/popover-index.json

@@ -24,7 +24,7 @@ aliases: []
 
 ### 1.1 一个命名空间装下哪些东西
 
-**网络命名空间（Network Namespace）**在二零零八年随 Linux 2.6.24 进入主线，由 Eric Biederman 维护的那一批 namespace 改动引入。内核里每个命名空间对应一个 `struct net` 实例，它不是一个"网卡容器"，而是一整套网络协议栈状态的容器。
+网络命名空间（Network Namespace）在二零零八年随 Linux 2.6.24 进入主线，由 Eric Biederman 维护的那一批 namespace 改动引入。内核里每个命名空间对应一个 `struct net` 实例，它不是一个"网卡容器"，而是一整套网络协议栈状态的容器。
 
 把 `struct net` 的字段摊开看，能更清楚地知道隔离发生在哪一层：`netns_core` 放 sysctl 参数（诸如 `tcp_rmem`），`netns_ipv4` 与 `netns_ipv6` 放各自的协议状态与路由表，`netns_nf` 与 `netns_xt` 放 netfilter 的钩子点与 iptables 表，`netns_ct` 放连接跟踪表，`dev_base_head` 是这个命名空间里所有网络设备的链表，`loopback_dev` 指回环设备。任何一项在命名空间之间都不共享，因此一个容器里 `iptables -L` 看不到宿主机的规则，`ip route` 也拿不到宿主机的路由。
 

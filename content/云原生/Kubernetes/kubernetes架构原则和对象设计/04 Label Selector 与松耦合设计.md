@@ -42,11 +42,11 @@ spec:
 
 第三道墙是**关联维度爆炸**。同一个 Pod 会同时被 Deployment（管副本数）、Service（管流量）、NetworkPolicy（管谁能连它）、PodDisruptionBudget（管它能不能被驱逐）盯上。如果每种关联都靠硬编码名字，这个 Pod 一旦被替换，四个对象都要跟着改，四份列表都可能各自失败——关联的维护成本不是相加，而是相乘。
 
-第四道墙最隐蔽：**它把"副本"这个概念废掉了**。硬引用只能表达"我认识这三个具体实例"，无法表达"我要三个符合某种形状的实例"；前者是命令式的、与当下绑定，后者才是声明式的、可以跨越重启与重建。K8s 的整个控制面建立在期望状态上，而期望状态要能被反复对账，前提就是不指向任何具体实例。
+第四道墙最隐蔽：它把"副本"这个概念废掉了。硬引用只能表达"我认识这三个具体实例"，无法表达"我要三个符合某种形状的实例"；前者是命令式的、与当下绑定，后者才是声明式的、可以跨越重启与重建。K8s 的整个控制面建立在期望状态上，而期望状态要能被反复对账，前提就是不指向任何具体实例。
 
 ### 1.2 硬引用为什么会崩：身份与可替换性的冲突
 
-把四道墙归结成一句话：**硬引用把"身份"写进了"关系"里，而副本设计的第一前提恰恰是"身份可以被丢弃"**。
+把四道墙归结成一句话：硬引用把"身份"写进了"关系"里，而副本设计的第一前提恰恰是"身份可以被丢弃"。
 
 这里要区分两个容易混为一谈的概念。一个是**身份**，指"这一个具体实例"，由名字和 UID 唯一确定，随实例生灭而生灭；另一个是**角色**，指"这一类实例中的一个位置"，由属性描述，只要还有实例满足这组属性，角色就被填满了。硬引用表达前者，属性匹配表达后者。
 
@@ -92,7 +92,7 @@ spec:
 
 这段 YAML 里没有任何一处出现 Pod 的名字，也没有任何一处出现 Pod 的数量。Deployment 说的是"我要三个符合这个模板的东西"，Service 说的是"我要所有长成 `app=nginx` 的东西"，两句话都不指向实例，因此都对实例的更替免疫。
 
-这就是所谓**松耦合（Loose Coupling）**在 K8s 里的具体含义：耦合没有被消灭，它只是从"对象之间的直接指针"下移到了"对象之间共享的词汇表"上。Deployment 和 Service 依然耦合在 `app=nginx` 这个词上，但这个耦合是通过约定而非通过地址建立的，任何一方都不知道另一方的存在。
+这就是所谓松耦合（Loose Coupling）在 K8s 里的具体含义：耦合没有被消灭，它只是从"对象之间的直接指针"下移到了"对象之间共享的词汇表"上。Deployment 和 Service 依然耦合在 `app=nginx` 这个词上，但这个耦合是通过约定而非通过地址建立的，任何一方都不知道另一方的存在。
 
 用一张图把三条路的差别摊开来看：
 
@@ -128,11 +128,11 @@ graph LR
 
 属性匹配不是免费的，它把三笔账转移给了使用者。
 
-**第一笔是无法精确指向某一个实例。** 你没有办法用选择器表达"就把流量发给 `web-7d4b5695d8-x1y2z` 这一个 Pod"。排查故障时这格外难受：想把一个有问题的实例从负载均衡里摘出来，你不能改 Service 的 selector，只能改那个 Pod 的标签，或者加一个 `NotIn` 排除条件——而后者需要整个 selector 一起改。手工维护 EndpointSlice、服务网格的 outlier detection，都是在给这件事打补丁。
+第一笔是无法精确指向某一个实例。 你没有办法用选择器表达"就把流量发给 `web-7d4b5695d8-x1y2z` 这一个 Pod"。排查故障时这格外难受：想把一个有问题的实例从负载均衡里摘出来，你不能改 Service 的 selector，只能改那个 Pod 的标签，或者加一个 `NotIn` 排除条件——而后者需要整个 selector 一起改。手工维护 EndpointSlice、服务网格的 outlier detection，都是在给这件事打补丁。
 
-**第二笔是标签漂移（Label Drift）的风险。** 属性匹配的可靠性完全建立在"标签如实反映了对象的角色"这个假设上。一旦有人手工改了 Pod 的标签，或者某个 Operator 同步标签时写错了值，关联关系就会静默改变——没有报错，没有事件，只是流量走了另一条路。硬引用不会出现这种问题：指针要么有效，要么明显失效。
+第二笔是标签漂移（Label Drift）的风险。 属性匹配的可靠性完全建立在"标签如实反映了对象的角色"这个假设上。一旦有人手工改了 Pod 的标签，或者某个 Operator 同步标签时写错了值，关联关系就会静默改变——没有报错，没有事件，只是流量走了另一条路。硬引用不会出现这种问题：指针要么有效，要么明显失效。
 
-**第三笔是选择器重叠时的不可判定性。** 两个控制器用了重叠的 selector，系统里没有任何一处能检测出来——API Server 校验的是"你的 selector 是否匹配你自己的模板"，不是"你的 selector 是否和别人冲突"。这类冲突要等 Pod 开始被反复删除重建时才暴露，那时代价已经付出去了，第 4 章会给出它的完整形态。
+第三笔是选择器重叠时的不可判定性。 两个控制器用了重叠的 selector，系统里没有任何一处能检测出来——API Server 校验的是"你的 selector 是否匹配你自己的模板"，不是"你的 selector 是否和别人冲突"。这类冲突要等 Pod 开始被反复删除重建时才暴露，那时代价已经付出去了，第 4 章会给出它的完整形态。
 
 ### 1.5 图书馆的比喻
 
@@ -169,7 +169,7 @@ prometheus.io/scrape: "true"
 | 名称 | 必填。以字母或数字开头和结尾，中间可含 `-`、`_`、`.`，总长不超过 63 字符 |
 | 值 | 可以为空字符串。非空时必须以字母或数字开头和结尾，中间可含 `-`、`_`、`.`，总长不超过 63 字符 |
 
-这里有一个绝大多数人都踩过一次的坑：**前缀必须全小写，名称和值却允许大写**。`App: nginx` 是合法的，`MyDomain/app: nginx` 是非法的——因为前缀走的是 DNS 子域名的校验规则，而 DNS 本身大小写不敏感，K8s 干脆要求全小写。这个不对称不是笔误，而是两套校验函数叠加的结果：前缀用 `IsDNS1123Subdomain`，名称和值用 `IsValidLabelValue`。
+这里有一个绝大多数人都踩过一次的坑：前缀必须全小写，名称和值却允许大写。`App: nginx` 是合法的，`MyDomain/app: nginx` 是非法的——因为前缀走的是 DNS 子域名的校验规则，而 DNS 本身大小写不敏感，K8s 干脆要求全小写。这个不对称不是笔误，而是两套校验函数叠加的结果：前缀用 `IsDNS1123Subdomain`，名称和值用 `IsValidLabelValue`。
 
 另一处不对称在于值的字符集：允许 `-`、`_`、`.`，不允许 `/`、空格以及任何非 ASCII 字符，中文与 emoji 全被排除在外。标签是给机器筛选用的标识符，不是给人阅读的说明，凡是需要承载自然语言的地方都该去注解（Annotation）。
 
@@ -189,7 +189,7 @@ kubectl label pod web-abc trace=0123456789abcdef0123456789abcdef0123456789abcdef
 
 设想一个没有前缀的世界：所有标签挤在同一个扁平命名空间里，`version`、`name`、`env`、`team` 这些短词会被几十个工具各自定义一遍。Prometheus 认为 `name` 是抓取任务名，Helm 认为 `name` 是 release 名，某个自研 Operator 认为 `name` 是数据库集群名——三者贴在同一个 Pod 上，互相覆盖，谁都不知道自己被谁改了。早期的 K8s 生态确实经历过这个阶段，`app` 这个标签至今仍是"各家有各家语义"的典型遗留。
 
-前缀的解法是**把唯一性的责任外包给一个已经存在且全球唯一的命名空间**——DNS 域名。这跟 Java 包名用反写域名、Maven 用 `groupId` 是同一个思路：你不需要去中心化机构注册标签名，只要拥有一个域名，就自动拥有了以它为前缀的整个标签子空间。
+前缀的解法是把唯一性的责任外包给一个已经存在且全球唯一的命名空间——DNS 域名。这跟 Java 包名用反写域名、Maven 用 `groupId` 是同一个思路：你不需要去中心化机构注册标签名，只要拥有一个域名，就自动拥有了以它为前缀的整个标签子空间。
 
 ```yaml
 # 官方保留
@@ -223,7 +223,7 @@ cert-manager.io/cluster-issuer: letsencrypt
 
 关于标签有一条流传很广的说法："标签会被 etcd 索引，所以高基数标签会拖垮 etcd。"这句话的前半段是错的，后半段是对的，但对的理由和大多数人以为的不一样。
 
-etcd 是一个扁平的键值存储，K8s 在它里面的布局大致是 `/registry/<resource>/<namespace>/<name>`，值是一份序列化后的完整对象。**etcd 里没有任何针对标签的二级索引**——你按标签查 Pod，etcd 并不知道哪些 Pod 带 `app=nginx`，只能把整个 `/registry/pods/` 前缀下的对象全部吐出来。真正的筛选发生在 API Server：早期实现是"List 出全部对象、在内存里逐个比对"，现在主要走 watch cache，cache 内部确实维护了一个 `labels` 索引（`key=value` 映射到对象集合），但它在内存里、进程重启即重建、只覆盖被缓存的对象，不落盘。
+etcd 是一个扁平的键值存储，K8s 在它里面的布局大致是 `/registry/<resource>/<namespace>/<name>`，值是一份序列化后的完整对象。etcd 里没有任何针对标签的二级索引——你按标签查 Pod，etcd 并不知道哪些 Pod 带 `app=nginx`，只能把整个 `/registry/pods/` 前缀下的对象全部吐出来。真正的筛选发生在 API Server：早期实现是"List 出全部对象、在内存里逐个比对"，现在主要走 watch cache，cache 内部确实维护了一个 `labels` 索引（`key=value` 映射到对象集合），但它在内存里、进程重启即重建、只覆盖被缓存的对象，不落盘。
 
 所以高基数标签的真实代价是另外四处，每一处都比"etcd 索引"更具体：
 
@@ -234,7 +234,7 @@ etcd 是一个扁平的键值存储，K8s 在它里面的布局大致是 `/regis
 | Watch 放大 | 对象任何变更都会推给所有 watch 该资源的客户端 | 一个带 `lastSeen` 标签的 Pod，会让每个节点的 kubelet、每个控制器都收到心跳级事件 |
 | 缓存内存 | 每个控制器的 informer 都持有一份完整对象副本 | 标签数量直接乘进内存占用，十万 Pod × 40 标签是相当可观的一笔 |
 
-至于"为什么不能把 requestID 放进标签"，除了上面四条还有两条硬约束：值的长度上限只有 63 字符，装不下一个 UUID 加时间戳的组合；字符集不允许 `/`，装不下 URL 或路径。**标签是分类维度，不是数据字段**——凡是"每个对象都不一样、且需要原样保留"的信息，都属于注解，后者没有长度与字符集限制，也不会被 selector 消费。
+至于"为什么不能把 requestID 放进标签"，除了上面四条还有两条硬约束：值的长度上限只有 63 字符，装不下一个 UUID 加时间戳的组合；字符集不允许 `/`，装不下 URL 或路径。标签是分类维度，不是数据字段——凡是"每个对象都不一样、且需要原样保留"的信息，都属于注解，后者没有长度与字符集限制，也不会被 selector 消费。
 
 ---
 
@@ -260,7 +260,7 @@ selector:
 # 等价于 app=nginx AND env=production
 ```
 
-这里有一个必须点明的语义细节：**`!=` 和 `NotIn` 会把"根本没有这个键"的对象也算作匹配**。`env!=production` 匹配的是"env 的值不等于 production，或者 env 这个键不存在"的集合。这条规则在数学上自洽（它让 `!=` 成为 `=` 的补集），在工程上却极其容易出错：
+这里有一个必须点明的语义细节：`!=` 和 `NotIn` 会把"根本没有这个键"的对象也算作匹配。`env!=production` 匹配的是"env 的值不等于 production，或者 env 这个键不存在"的集合。这条规则在数学上自洽（它让 `!=` 成为 `=` 的补集），在工程上却极其容易出错：
 
 ```yaml
 # 意图：找出所有非生产的 Pod
@@ -317,9 +317,9 @@ selector:
 
 K8s 为什么不做？社区里关于 union selector 的提案存在过，但一直没有推进，原因可以归到两条。
 
-**第一条是所有权判定的确定性。** 选择器在 K8s 里不只是查询条件，它同时是所有权声明——Deployment 说"这些 Pod 归我管"，ReplicaSet 说"这些 Pod 归我数"。一旦允许析取，两个控制器的 selector 是否重叠就从一个可以逐项检查的问题变成了布尔可满足性判定。今天的 K8s 其实根本不检查重叠（这正是第 4 章事故的根源），但至少"两个合取式是否相交"一眼可辨：逐键比对，同键不同值即不相交。析取会把这个廉价的判断彻底摧毁。
+第一条是所有权判定的确定性。 选择器在 K8s 里不只是查询条件，它同时是所有权声明——Deployment 说"这些 Pod 归我管"，ReplicaSet 说"这些 Pod 归我数"。一旦允许析取，两个控制器的 selector 是否重叠就从一个可以逐项检查的问题变成了布尔可满足性判定。今天的 K8s 其实根本不检查重叠（这正是第 4 章事故的根源），但至少"两个合取式是否相交"一眼可辨：逐键比对，同键不同值即不相交。析取会把这个廉价的判断彻底摧毁。
 
-**第二条是不可变性校验的复杂度。** 第 6 章会讲到 `spec.selector` 不可修改，创建时 API Server 会校验"selector 必须匹配 template 里的 labels"。在合取范式下，这个校验是逐条 requirement 的包含检查：模板里有没有这个键、值是否落在允许集合里；在析取范式下，"模板的标签集合是否蕴含 selector"需要证明一个逻辑蕴含式，实现与报错信息都会变得难以理解。
+第二条是不可变性校验的复杂度。 第 6 章会讲到 `spec.selector` 不可修改，创建时 API Server 会校验"selector 必须匹配 template 里的 labels"。在合取范式下，这个校验是逐条 requirement 的包含检查：模板里有没有这个键、值是否落在允许集合里；在析取范式下，"模板的标签集合是否蕴含 selector"需要证明一个逻辑蕴含式，实现与报错信息都会变得难以理解。
 
 由此可以看到，这不是能力缺失，而是一次自觉的能力收缩：K8s 宁可让你多查两次（或者把要 OR 的维度提前合并进一个键、用 `In` 表达），也不愿让"谁管谁"这个问题变得不可判定。
 
@@ -343,7 +343,7 @@ K8s 为什么不做？社区里关于 union selector 的提案存在过，但一
 | kubectl | `-l` 参数 | 字符串解析 | 等式 + 集合 | — |
 | kubectl | `--field-selector` | 字符串解析 | 仅等式，且只作用于少数字段 | — |
 
-表里有两处容易被忽略。一是 **`--field-selector` 是另一套东西**：它筛的是对象字段（`metadata.name`、`status.phase`、`spec.nodeName` 等），不是标签，支持的字段由各资源的 `GetAttrs` 实现决定。二是 **NetworkPolicy 与 PDB 的 selector 可变**——因为它们不是所有权声明，只是"当前关注哪些对象"的声明，改它不会破坏已有对象的归属。
+表里有两处容易被忽略。一是 `--field-selector` 是另一套东西：它筛的是对象字段（`metadata.name`、`status.phase`、`spec.nodeName` 等），不是标签，支持的字段由各资源的 `GetAttrs` 实现决定。二是 NetworkPolicy 与 PDB 的 selector 可变——因为它们不是所有权声明，只是"当前关注哪些对象"的声明，改它不会破坏已有对象的归属。
 
 ### 3.5 Service 为什么只认等式选择器
 
@@ -502,7 +502,7 @@ spec:
 
 ### 5.1 Service 不直连 Pod，它只声明"我要哪些标签"
 
-一个初学者很容易产生的印象是"Service 指向 Pod"。这个印象在功能上没错，在结构上是错的：**Service 与 Pod 之间从来没有直接关系，中间隔着一层物化出来的对象**。这层间接机制的运行时行为，在 [[云原生/Kubernetes/kubernetes生命周期管理和服务发现/00 专栏导览|生命周期与服务发现专栏]] 里有完整展开，本文只关心它的结构意义。
+一个初学者很容易产生的印象是"Service 指向 Pod"。这个印象在功能上没错，在结构上是错的：Service 与 Pod 之间从来没有直接关系，中间隔着一层物化出来的对象。这层间接机制的运行时行为，在 [[云原生/Kubernetes/kubernetes生命周期管理和服务发现/00 专栏导览|生命周期与服务发现专栏]] 里有完整展开，本文只关心它的结构意义。
 
 Service 的 `spec.selector` 读起来像一句声明而不是一次查找：我要所有带 `app=nginx` 的 Pod。它没有说"现在有哪几个"，也没有说"它们的 IP 是多少"。这个声明被写进对象之后，Service 自己就再也不关心后端了——真正干活的是另一个控制器。这层间接性有一个直接好处：Service 的 selector 可以被修改，因为它不承载所有权。你把 selector 从 `app=nginx` 改成 `app=nginx-v2`，Service 对象不需要重建，ClusterIP 不变，DNS 记录不变，客户端连接不受影响，只是后端换了一批。
 
@@ -536,17 +536,17 @@ graph LR
     class RULE,NET data
 ```
 
-这条链路上有三处细节值得单独说。其一，**只有 Ready 的 Pod 会进入默认端点集**。控制器读取 Pod 的 `status.conditions` 里 `Ready` 那一项，`Ready=False` 的 Pod 会被写进 `endpoints[].conditions.ready: false` 而不是直接丢弃——保留它们是为了让 `publishNotReadyAddresses: true` 的 Service（典型场景是 StatefulSet 的 Headless Service）能用上，也让排查时能看到"为什么这个 Pod 没接流量"。
+这条链路上有三处细节值得单独说。其一，只有 Ready 的 Pod 会进入默认端点集。控制器读取 Pod 的 `status.conditions` 里 `Ready` 那一项，`Ready=False` 的 Pod 会被写进 `endpoints[].conditions.ready: false` 而不是直接丢弃——保留它们是为了让 `publishNotReadyAddresses: true` 的 Service（典型场景是 StatefulSet 的 Headless Service）能用上，也让排查时能看到"为什么这个 Pod 没接流量"。
 
-其二，**Pod 的 IP 与端口是从 Pod 对象上读的，不是从 Service 上推的**。Service 的 `targetPort` 支持命名端口，此时控制器要去 Pod 的容器定义里找同名端口的实际值——这就是为什么 Pod 还没被调度（没有 IP）、或者端口名写错时，端点里不会出现它。其三，**EndpointSlice 里带着 `targetRef`**，指向产生这个端点的 Pod，排查时可以从"某个 IP 在不在端点里"回溯到"哪个 Pod 贡献了这个 IP"。
+其二，Pod 的 IP 与端口是从 Pod 对象上读的，不是从 Service 上推的。Service 的 `targetPort` 支持命名端口，此时控制器要去 Pod 的容器定义里找同名端口的实际值——这就是为什么 Pod 还没被调度（没有 IP）、或者端口名写错时，端点里不会出现它。其三，EndpointSlice 里带着 `targetRef`，指向产生这个端点的 Pod，排查时可以从"某个 IP 在不在端点里"回溯到"哪个 Pod 贡献了这个 IP"。
 
 ### 5.3 这层间接带来的三个好处
 
-**Service 与工作负载彻底解耦。** Service 不知道 Deployment、StatefulSet、DaemonSet 的存在，它只认标签，因此一套 Service 可以被任意工作负载复用：今天后端是 Deployment，明天换成 StatefulSet，Service 一个字都不用改。反过来，一个 Deployment 也可以被多个 Service 同时选中——内部调用一个、外部访问一个、灰度流量一个，三者的 selector 各有侧重。
+Service 与工作负载彻底解耦。 Service 不知道 Deployment、StatefulSet、DaemonSet 的存在，它只认标签，因此一套 Service 可以被任意工作负载复用：今天后端是 Deployment，明天换成 StatefulSet，Service 一个字都不用改。反过来，一个 Deployment 也可以被多个 Service 同时选中——内部调用一个、外部访问一个、灰度流量一个，三者的 selector 各有侧重。
 
-**跨 Deployment 聚合。** 一个 Service 可以把多个不同 Deployment 的 Pod 聚合到同一个端点集里，这在渐进式迁移中非常有用：旧版本 `app=nginx,version=v1`、新版本 `app=nginx,version=v2`，selector 为 `app=nginx` 的 Service 会同时把两边收进来，流量按 Pod 数量自然分配；迁移完成后删掉旧 Deployment，端点集自动收缩。
+跨 Deployment 聚合。 一个 Service 可以把多个不同 Deployment 的 Pod 聚合到同一个端点集里，这在渐进式迁移中非常有用：旧版本 `app=nginx,version=v1`、新版本 `app=nginx,version=v2`，selector 为 `app=nginx` 的 Service 会同时把两边收进来，流量按 Pod 数量自然分配；迁移完成后删掉旧 Deployment，端点集自动收缩。
 
-**手工创建的 Pod 也能接入。** 一个完全不受任何控制器管理的裸 Pod，只要带上正确的标签，就会自动被 Service 选中。这条特性看起来是边缘场景，实际上是逃生通道：调试时起一个临时 Pod 挂到生产 Service 后面，或者把集群外部的进程通过手工 EndpointSlice 接进来，都不需要改动 Service。
+手工创建的 Pod 也能接入。 一个完全不受任何控制器管理的裸 Pod，只要带上正确的标签，就会自动被 Service 选中。这条特性看起来是边缘场景，实际上是逃生通道：调试时起一个临时 Pod 挂到生产 Service 后面，或者把集群外部的进程通过手工 EndpointSlice 接进来，都不需要改动 Service。
 
 用一个医院分诊台做对照：病人到院之后不是自己去找医生，而是先到分诊台，护士按"症状标签"把他分到对应诊室。医生的排班换了、诊室搬了、某个医生请假了，分诊规则一个字都不用改——它只认症状，不认人。关键差别在于：分诊台是被动接收病人的，病人不来就没有记录；EndpointSlice 控制器是主动轮询的，会周期性把全部 Pod 重新数一遍，因此错过一次事件不会导致端点永久缺失——这正是 [[01 Kubernetes 的诞生与设计哲学]] 讲的电平触发原则，事件只是提前叫醒，状态才是决策依据。
 
@@ -554,11 +554,11 @@ graph LR
 
 在 EndpointSlice 出现之前，这条链路的中间对象叫端点（Endpoints），它是 `core/v1` 里的一个对象，一个 Service 对应一个 Endpoints，里面装着一个平铺的地址列表。这个设计在中小规模下没有问题，但在大规模集群里撞上两堵墙。
 
-**第一堵墙是对象体积。** 一个 Endpoints 对象承载某个 Service 的全部后端地址，一个两千副本的 Service，对象轻松达到数百 KB 乃至逼近 1 MB。而 etcd 对单个对象的写入有大小限制（`--max-request-bytes` 默认 1.5 MiB），接近上限的对象不但写入慢，还会让快照与碎片整理的成本显著上升。
+第一堵墙是对象体积。 一个 Endpoints 对象承载某个 Service 的全部后端地址，一个两千副本的 Service，对象轻松达到数百 KB 乃至逼近 1 MB。而 etcd 对单个对象的写入有大小限制（`--max-request-bytes` 默认 1.5 MiB），接近上限的对象不但写入慢，还会让快照与碎片整理的成本显著上升。
 
-**第二堵墙是全量重写带来的更新风暴。** Endpoints 是一个整体对象，任何一个后端的增删都会导致整个对象被重写一次，`resourceVersion` 递增一次，所有 watch 这个对象的客户端都收到一次全量推送。而 watch 它的客户端是每个节点上的 kube-proxy——一个五百节点的集群，一次后端变化会产生五百次全量对象推送。滚动更新期间后端每秒都在变，这条通道就成了 API Server 上最烫的一条。
+第二堵墙是全量重写带来的更新风暴。 Endpoints 是一个整体对象，任何一个后端的增删都会导致整个对象被重写一次，`resourceVersion` 递增一次，所有 watch 这个对象的客户端都收到一次全量推送。而 watch 它的客户端是每个节点上的 kube-proxy——一个五百节点的集群，一次后端变化会产生五百次全量对象推送。滚动更新期间后端每秒都在变，这条通道就成了 API Server 上最烫的一条。
 
-端点切片把这两堵墙一起推倒了：一个 Service 的后端被切成多个切片，**每个切片默认最多 100 个端点**；一次后端变化只影响其中一个切片，被重写的对象体积从数百 KB 降到几 KB；切片里还带 `conditions`（`ready`/`serving`/`terminating`）、`nodeName`、`zone`、`targetRef` 等结构化字段，拓扑感知与优雅摘除才有落脚点。
+端点切片把这两堵墙一起推倒了：一个 Service 的后端被切成多个切片，每个切片默认最多 100 个端点；一次后端变化只影响其中一个切片，被重写的对象体积从数百 KB 降到几 KB；切片里还带 `conditions`（`ready`/`serving`/`terminating`）、`nodeName`、`zone`、`targetRef` 等结构化字段，拓扑感知与优雅摘除才有落脚点。
 
 | 维度 | Endpoints | EndpointSlice |
 | --- | --- | --- |
@@ -591,9 +591,9 @@ kubectl patch deployment web -p '{"spec":{"selector":{"matchLabels":{"app":"web-
 
 假如 selector 可以改，两种灾难会立刻出现。
 
-**第一种是失去已有 Pod。** 你把 selector 从 `app=nginx` 改成 `app=nginx-v2`，而现有 Pod 的标签还是 `app=nginx`。下一次协调时 ReplicaSet 数了一遍，发现匹配自己 selector 的 Pod 是 0 个，于是按期望副本数补足——集群里凭空多出一批新 Pod，而旧的那批还带着 ownerReference 留在原地，既不被统计、也不被回收，成为幽灵副本。同时旧 Pod 还在被原来的 Service 选中继续接流量，于是"已经下线的版本还在提供服务"这种最令人不安的故障形态出现了。
+第一种是失去已有 Pod。 你把 selector 从 `app=nginx` 改成 `app=nginx-v2`，而现有 Pod 的标签还是 `app=nginx`。下一次协调时 ReplicaSet 数了一遍，发现匹配自己 selector 的 Pod 是 0 个，于是按期望副本数补足——集群里凭空多出一批新 Pod，而旧的那批还带着 ownerReference 留在原地，既不被统计、也不被回收，成为幽灵副本。同时旧 Pod 还在被原来的 Service 选中继续接流量，于是"已经下线的版本还在提供服务"这种最令人不安的故障形态出现了。
 
-**第二种是误接管他人 Pod。** 反过来，你把 selector 放宽，从 `app=nginx,tier=frontend` 改成 `app=nginx`，新的 selector 会匹配到同命名空间里所有带 `app=nginx` 的 Pod，包括另一个 Deployment 管的那批。ReplicaSet 数到"我多出来了 5 个"，于是删掉 5 个——删的正是别人的。这种故障排查难度极高，因为被删的 Pod 会立刻被它自己的控制器补回来，日志里只有一条条"Pod 被删除"的事件，看起来和正常缩容没有区别。
+第二种是误接管他人 Pod。 反过来，你把 selector 放宽，从 `app=nginx,tier=frontend` 改成 `app=nginx`，新的 selector 会匹配到同命名空间里所有带 `app=nginx` 的 Pod，包括另一个 Deployment 管的那批。ReplicaSet 数到"我多出来了 5 个"，于是删掉 5 个——删的正是别人的。这种故障排查难度极高，因为被删的 Pod 会立刻被它自己的控制器补回来，日志里只有一条条"Pod 被删除"的事件，看起来和正常缩容没有区别。
 
 两种灾难的共同点是**没有报错**。selector 修改是一次合法的 API 写入，API Server 校验的是格式与"selector 是否匹配自己的模板"，它不会也无法校验"新的 selector 是否与别人重叠"。破坏性后果要等下一次协调循环才显现，那时已经发生了实际的删除。
 
@@ -664,11 +664,11 @@ metadata:
 
 `ownerReferences` 的每个元素有六个字段，其中三个决定了它的行为。
 
-**`uid` 是唯一的判定依据。** 垃圾回收器判定"owner 是否还存在"时，**比对的是 uid 而不是 name**。设想这样一个序列：ReplicaSet `web-7d4b5695d8` 被删除，随后一个同名对象被重建。如果 ownerReference 里存的是 name，旧的 Pod 会认为"我的 owner 还在"，继续存活，而它实际上属于一个已经不存在的对象，新的同名对象也不认为它是自己的孩子。用 uid 就切断了这种误认——重建出来的对象 uid 不同，旧 Pod 的 owner 判定为不存在，于是被回收。
+`uid` 是唯一的判定依据。 垃圾回收器判定"owner 是否还存在"时，比对的是 uid 而不是 name。设想这样一个序列：ReplicaSet `web-7d4b5695d8` 被删除，随后一个同名对象被重建。如果 ownerReference 里存的是 name，旧的 Pod 会认为"我的 owner 还在"，继续存活，而它实际上属于一个已经不存在的对象，新的同名对象也不认为它是自己的孩子。用 uid 就切断了这种误认——重建出来的对象 uid 不同，旧 Pod 的 owner 判定为不存在，于是被回收。
 
-**`controller: true` 标记控制型所有者。** 一个对象可以有多个 ownerReference，但**最多只能有一个被标记为 `controller: true`**。这个标记有两个作用：让 `kubectl` 与各类工具知道"谁是这个对象的主要管理者"；让 `metav1.GetControllerOf()` 能返回唯一答案，控制器代码里大量使用它来确认"这个 Pod 是不是我的"。
+`controller: true` 标记控制型所有者。 一个对象可以有多个 ownerReference，但最多只能有一个被标记为 `controller: true`。这个标记有两个作用：让 `kubectl` 与各类工具知道"谁是这个对象的主要管理者"；让 `metav1.GetControllerOf()` 能返回唯一答案，控制器代码里大量使用它来确认"这个 Pod 是不是我的"。
 
-**`blockOwnerDeletion: true` 与前台级联删除配合。** 这个字段经常被误解为"保护 owner 不被删除"，实际含义更窄：它表示"在删除 owner 时，必须等这个子对象先被删掉"，只在 owner 处于前台删除（`foregroundDeletion`）过程中生效。还有一处权限细节：设置它为 `true` 需要对 owner 对象有 `delete` 权限，否则会被 `OwnerReferencesPermissionEnforcement` 准入插件拒绝——这是为了防止低权限用户通过伪造 ownerReference 阻塞高权限对象的删除。
+`blockOwnerDeletion: true` 与前台级联删除配合。 这个字段经常被误解为"保护 owner 不被删除"，实际含义更窄：它表示"在删除 owner 时，必须等这个子对象先被删掉"，只在 owner 处于前台删除（`foregroundDeletion`）过程中生效。还有一处权限细节：设置它为 `true` 需要对 owner 对象有 `delete` 权限，否则会被 `OwnerReferencesPermissionEnforcement` 准入插件拒绝——这是为了防止低权限用户通过伪造 ownerReference 阻塞高权限对象的删除。
 
 ### 7.3 三种级联策略
 
@@ -690,7 +690,7 @@ metadata:
 
 构建过程是这样的：GC 通过 discovery API 拿到集群里所有可用资源类型，为每个类型启动一个 informer；任何对象被创建、更新、删除时，它的 `ownerReferences` 关系就被记进图里。于是每个对象都知道"我的 owner 是谁"，每个 owner 也知道"我有哪些 dependents"。
 
-判定孤儿的逻辑很直白：**一个对象的全部 ownerReference 都指向不存在的 uid 时，它就是孤儿，应当被删除**。这里的"不存在"是通过向 API Server 查询确认的，GC 内部有一个 `absentOwnerCache` 来避免对同一个 uid 反复查询。
+判定孤儿的逻辑很直白：一个对象的全部 ownerReference 都指向不存在的 uid 时，它就是孤儿，应当被删除。这里的"不存在"是通过向 API Server 查询确认的，GC 内部有一个 `absentOwnerCache` 来避免对同一个 uid 反复查询。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -720,7 +720,7 @@ graph TD
 
 这条规则不是靠校验拦下来的，而是靠语义上的"视为不存在"：如果你给一个 Pod 写了一个指向另一个命名空间的 ReplicaSet 的 ownerReference，API Server 会接受这次写入（格式合法），但垃圾回收器会把这个 ownerReference 当作不存在处理，于是这个 Pod 立刻变成孤儿，随即被删除。在较新的版本里，这种情况还会产生一条 `OwnerRefInvalidNamespace` 事件，让排查有据可依。
 
-为什么不允许？因为**命名空间是 K8s 里隔离与配额的边界**。如果允许跨命名空间的所有权，那么删除 A 命名空间的某个对象就会牵连 B 命名空间的对象——这直接击穿了"删一个命名空间不会影响其他命名空间"这条最基本的运维假设。在多租户集群里，这个假设更是安全边界的一部分：一个租户不应该有能力通过构造 ownerReference 去影响另一个租户的资源生命周期。
+为什么不允许？因为命名空间是 K8s 里隔离与配额的边界。如果允许跨命名空间的所有权，那么删除 A 命名空间的某个对象就会牵连 B 命名空间的对象——这直接击穿了"删一个命名空间不会影响其他命名空间"这条最基本的运维假设。在多租户集群里，这个假设更是安全边界的一部分：一个租户不应该有能力通过构造 ownerReference 去影响另一个租户的资源生命周期。
 
 这里有一个真实的误判：有人为了"让 ConfigMap 跟着 Deployment 一起删"，把 Deployment 写成 ConfigMap 的 owner。这在同命名空间内可行，但会带来一个副作用——`ownerReferences` 的权限校验要求写入者对该 Deployment 有 `delete` 权限，很多 CI 用的 ServiceAccount 只有 `edit` 没有 `delete`，于是 apply 时报 `cannot set blockOwnerDeletion`。更稳妥的做法是让一个上层对象（譬如 Helm release 的管理对象，或一个自定义的 CR）同时拥有这两者，而不是让平级的两个对象互相认亲。
 
@@ -755,7 +755,7 @@ graph TD
     class GONE,GONE2 done
 ```
 
-关键在于第二阶段的那次写入：**对象还在 etcd 里，但已经"死了"**。它能被读到、能被 patch、`deletionTimestamp` 也在，但它不会再接受任何实质性更新（大多数控制器会跳过带 `deletionTimestamp` 的对象），也绝不会再被创建出来。
+关键在于第二阶段的那次写入：对象还在 etcd 里，但已经"死了"。它能被读到、能被 patch、`deletionTimestamp` 也在，但它不会再接受任何实质性更新（大多数控制器会跳过带 `deletionTimestamp` 的对象），也绝不会再被创建出来。
 
 用退租验房做一次对照：租约到期时房东不能直接把锁换掉，得先验房——水电是否结清、钥匙是否归还、墙面是否有损坏。验房单上每一项都由对应的责任方签字，全部签完，押金才退、合同才终止。房东单方面宣布"合同已结束"是无效的，因为签字栏还空着。这个类比有一处重要失真：验房有时限与责任人，终结器没有——K8s 不记录"这个 finalizer 该由谁在多久内清掉"，也不提供超时机制，一旦负责的控制器消失，它就会永久留在对象上，这正是第 8.4 节那类事故的根源。
 
@@ -772,13 +772,13 @@ K8s 自身与主流生态用到的终结器大致如下：
 | `customresourcecleanup.apiextensions.k8s.io` | apiextensions 控制器 | CRD 删除时清理其下所有自定义资源 |
 | `kubernetes`（Namespace 的 `spec.finalizers`） | Namespace 控制器 | 命名空间删除前清理其中的全部资源 |
 
-表里最后一行值得单独说一句：**Namespace 有两个 finalizer 字段**，一个是 `metadata.finalizers`，另一个是 `spec.finalizers`，后者固定为 `["kubernetes"]`，由 Namespace 控制器负责清除。清理逻辑是"列出该命名空间下所有类型的资源并逐个删除"，这就解释了那个经典的卡死场景：如果集群里有一个 `APIService` 不可用（譬如某个 aggregated API server 挂了），Namespace 控制器在 discovery 阶段就会失败，`spec.finalizers` 永远清不掉，命名空间永久停在 `Terminating`。
+表里最后一行值得单独说一句：Namespace 有两个 finalizer 字段，一个是 `metadata.finalizers`，另一个是 `spec.finalizers`，后者固定为 `["kubernetes"]`，由 Namespace 控制器负责清除。清理逻辑是"列出该命名空间下所有类型的资源并逐个删除"，这就解释了那个经典的卡死场景：如果集群里有一个 `APIService` 不可用（譬如某个 aggregated API server 挂了），Namespace 控制器在 discovery 阶段就会失败，`spec.finalizers` 永远清不掉，命名空间永久停在 `Terminating`。
 
 `pv-protection` 与 `pvc-protection` 的组合则解释了另一个常见疑问：为什么删了 PVC，PV 还在？因为 PVC 上有 `pvc-protection`，只有当没有任何 Pod 挂载它时才被移除；而 PV 上的 `pv-protection` 又要求它不再被任何 PVC 绑定。这两个 finalizer 形成了一条"从 Pod 到 PVC 到 PV"的引用链，任何一环还在，下一环就走不掉。
 
 ### 8.3 卡在 Terminating 的排查与恢复
 
-一个对象长期停在 `Terminating`，几乎总是同一个原因：**它的某个 finalizer 没有人来清**。排查路径是固定的三步。
+一个对象长期停在 `Terminating`，几乎总是同一个原因：它的某个 finalizer 没有人来清。排查路径是固定的三步。
 
 ```bash
 # 第一步：确认是 finalizer 而不是别的原因
@@ -861,19 +861,19 @@ kubectl label pod web-7d4b5695d8-x1y2z tier=cache
 
 这一条命令可能同时触发三种后果。
 
-**后果一：被不该选它的 Service 选中。** 如果集群里存在一个 selector 为 `tier=cache` 的 Service（原本指向 Redis 集群），这个 nginx Pod 会立刻出现在它的 EndpointSlice 里，开始接缓存流量。EndpointSlice 控制器对此毫无警觉——它只负责匹配，不负责判断"这个匹配是否合理"。
+后果一：被不该选它的 Service 选中。 如果集群里存在一个 selector 为 `tier=cache` 的 Service（原本指向 Redis 集群），这个 nginx Pod 会立刻出现在它的 EndpointSlice 里，开始接缓存流量。EndpointSlice 控制器对此毫无警觉——它只负责匹配，不负责判断"这个匹配是否合理"。
 
-**后果二：从自己的控制器视野里消失。** 如果改的是 selector 用到的那个键，譬如把 `app=nginx` 改成 `app=nginx-debug`，ReplicaSet 下一次协调时就数不到这个 Pod 了。它会认为副本不足，补一个新的；而被改掉的 Pod 依然带着 ownerReference 活着，成为一个既不被统计、也不会被 GC 回收的幽灵副本。你会看到 `kubectl get pods` 里的数量比 `replicas` 多，而 `kubectl get deployment` 的 `readyReplicas` 却是对的。
+后果二：从自己的控制器视野里消失。 如果改的是 selector 用到的那个键，譬如把 `app=nginx` 改成 `app=nginx-debug`，ReplicaSet 下一次协调时就数不到这个 Pod 了。它会认为副本不足，补一个新的；而被改掉的 Pod 依然带着 ownerReference 活着，成为一个既不被统计、也不会被 GC 回收的幽灵副本。你会看到 `kubectl get pods` 里的数量比 `replicas` 多，而 `kubectl get deployment` 的 `readyReplicas` 却是对的。
 
-**后果三：破坏滚动更新的收敛判断。** Deployment 控制器判断"新 ReplicaSet 是否已就绪"时，依据的是匹配 selector 的 Pod 数与 `updatedReplicas`；一个漂移出去的 Pod 会让这个判断长期不成立，`kubectl rollout status` 挂在那里，看起来像卡住了，实际上只是数不对。
+后果三：破坏滚动更新的收敛判断。 Deployment 控制器判断"新 ReplicaSet 是否已就绪"时，依据的是匹配 selector 的 Pod 数与 `updatedReplicas`；一个漂移出去的 Pod 会让这个判断长期不成立，`kubectl rollout status` 挂在那里，看起来像卡住了，实际上只是数不对。
 
 防范的手段是收窄写入权限：生产命名空间不该给人类 `patch pods` 的权限，标签变更一律走 GitOps；必要时再加一层准入策略限制"哪些标签可以被改"，并用 `kubectl get pod -o yaml --show-managed-fields` 追溯 `metadata.managedFields` 里记录的变更来源。
 
 ### 9.2 跨 Namespace 的 Selector 不生效
 
-这是一条必须记住的规则：**除了极少数例外，K8s 里的选择器只在同一个命名空间内生效**。Service 的 selector 不会匹配到别的命名空间的 Pod，Deployment 的 selector 也一样，ReplicaSet 的协调循环只在 `rs.Namespace` 里列 Pod。这条约束在实现上很自然（API 的 list 路径本身就是 `/namespaces/<ns>/<resource>`），但它经常在迁移和重构时被忘记——把一个 Deployment 从 `default` 移到 `prod`，Service 却留在了 `default`，结果端点集为空，而 Service 对象看起来一切正常。
+这是一条必须记住的规则：除了极少数例外，K8s 里的选择器只在同一个命名空间内生效。Service 的 selector 不会匹配到别的命名空间的 Pod，Deployment 的 selector 也一样，ReplicaSet 的协调循环只在 `rs.Namespace` 里列 Pod。这条约束在实现上很自然（API 的 list 路径本身就是 `/namespaces/<ns>/<resource>`），但它经常在迁移和重构时被忘记——把一个 Deployment 从 `default` 移到 `prod`，Service 却留在了 `default`，结果端点集为空，而 Service 对象看起来一切正常。
 
-**唯一的例外是 NetworkPolicy 的 `namespaceSelector`**，值得单独说明，因为它经常被误认为"选择器可以跨命名空间了"。
+唯一的例外是 NetworkPolicy 的 `namespaceSelector`，值得单独说明，因为它经常被误认为"选择器可以跨命名空间了"。
 
 ```yaml
 apiVersion: networking.k8s.io/v1
@@ -931,11 +931,11 @@ metadata:
 
 这类写法在自研 Operator 里很常见，动机通常是"想让 `kubectl get pods -l phase=running` 方便地筛选"。它有三个问题。
 
-**第一，它与 K8s 的状态模型冲突。** [[01 Kubernetes 的诞生与设计哲学]] 讲过，`spec` 是用户写的期望状态，`status` 是控制器写的观测状态，两者的写入通道是分离的（`/status` 子资源）。标签属于 `metadata`，走的是主资源通道，写标签会触发完整的准入链与 `resourceVersion` 递增——这与写 `status` 的语义完全不同。把状态塞进 `metadata`，等于绕过了那套分离设计。
+第一，它与 K8s 的状态模型冲突。 [[01 Kubernetes 的诞生与设计哲学]] 讲过，`spec` 是用户写的期望状态，`status` 是控制器写的观测状态，两者的写入通道是分离的（`/status` 子资源）。标签属于 `metadata`，走的是主资源通道，写标签会触发完整的准入链与 `resourceVersion` 递增——这与写 `status` 的语义完全不同。把状态塞进 `metadata`，等于绕过了那套分离设计。
 
-**第二，它让 selector 变得不稳定。** 标签是 selector 的输入，把状态写进标签，就意味着 selector 的匹配结果会随对象状态变化而变化。一个 selector 为 `phase=running` 的 Service，会在 Pod 从 `pending` 变 `running` 时突然把端点加进来——这恰好是 Readiness Probe 该干的事，而 Probe 有更精细的控制（`initialDelaySeconds`、`failureThreshold`），标签没有。
+第二，它让 selector 变得不稳定。 标签是 selector 的输入，把状态写进标签，就意味着 selector 的匹配结果会随对象状态变化而变化。一个 selector 为 `phase=running` 的 Service，会在 Pod 从 `pending` 变 `running` 时突然把端点加进来——这恰好是 Readiness Probe 该干的事，而 Probe 有更精细的控制（`initialDelaySeconds`、`failureThreshold`），标签没有。
 
-**第三，它不准确。** 标签是控制器在某一时刻写下的一个值，没有任何机制保证它与现实持续一致；而 `status.conditions` 有明确的时间戳（`lastTransitionTime`）、原因（`reason`）、消息（`message`），以及"由谁写的"（控制器身份）。前者的可信度远低于后者。
+第三，它不准确。 标签是控制器在某一时刻写下的一个值，没有任何机制保证它与现实持续一致；而 `status.conditions` 有明确的时间戳（`lastTransitionTime`）、原因（`reason`）、消息（`message`），以及"由谁写的"（控制器身份）。前者的可信度远低于后者。
 
 > [!note] 一条实用的判别准则
 > 当你准备往标签里写一个值时，先问自己：这个值会变吗？变了之后，我希望有哪些对象的筛选结果跟着变？如果答案是"会变，但我并不希望任何 selector 的结果跟着变"，那它一定不属于标签。如果答案是"会变，而且我确实想按它筛选"，请先确认你有能力处理第 6 章那个"selector 不可变"的约束——多数情况下，你其实需要的是一个 `status` 字段加一个自定义的查询接口。
@@ -950,7 +950,7 @@ K8s 的所有关系机制都在回避这个错误：标签与选择器把关系�
 
 代价同样要说清楚。属性匹配让"谁管谁"不可判定，于是 K8s 放弃 selector 重叠检测，把发现责任推给使用者（第 4.4 节）；反向指针让级联删除依赖一张全局依赖图，于是垃圾回收器成了控制面里最难调试的组件之一（第 7.4 节）；finalizer 给了控制器协商删除的权力，却不提供超时或责任追踪机制，于是"卡在 Terminating"成了最经典的运维问题（第 8.3 节）。这些都不是实现疏漏，而是同一个设计取向在边界处的必然投影。
 
-如果要从这一整篇里拎出一句可以带走的判断，笔者以为是这一句：**关系不依赖身份，替换才能廉价**。一个系统的可运维性，很大程度上取决于"替换一个实例需要动多少东西"——硬引用要求你同时改动引用方，属性匹配只要求新实例带上同样的标签。K8s 在 2014 年做的这个选择，与它在声明式 API、控制器模式、电平触发上做的选择同源：把易变的和稳定的分开，让易变的那部分可以随时被丢弃。
+如果要从这一整篇里拎出一句可以带走的判断，笔者以为是这一句：关系不依赖身份，替换才能廉价。一个系统的可运维性，很大程度上取决于"替换一个实例需要动多少东西"——硬引用要求你同时改动引用方，属性匹配只要求新实例带上同样的标签。K8s 在 2014 年做的这个选择，与它在声明式 API、控制器模式、电平触发上做的选择同源：把易变的和稳定的分开，让易变的那部分可以随时被丢弃。
 
 下一篇 [[05 核心工作负载对象深度解析]] 会把这套关系机制落到具体的五种工作负载上——Pod、Deployment、StatefulSet、DaemonSet、Job，看它们各自如何用标签、ownerReference 与 finalizer 组合出自己的语义，以及为什么"有状态"这件事会让前面所有的简洁设计都变得昂贵。
 

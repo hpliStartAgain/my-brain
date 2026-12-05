@@ -125,6 +125,7 @@ aliases: ["Design a Notification-Alerting Service", "Design a Notification/Alert
 - 各种通道的通知可能由外部第三方服务处理，如图 9.1 所示。Android 推送通知通过 Firebase Cloud Messaging（FCM）发送。iOS 推送通知通过 Apple Push Notification Service 发送。我们也可能为 Email、SMS/短信和电话呼叫使用第三方服务。向第三方服务发请求意味着我们必须限制请求速率并处理请求失败。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Client["Client"] --> NotificationService["Notification Service"]
     NotificationService --> External["External notification services"]
@@ -137,6 +138,7 @@ flowchart LR
 基于这些考虑，图 9.2 和图 9.3 展示了我们的初始高层架构。要发送通知时，客户端会向我们的通知服务发起请求。请求先经过前端服务或 API 网关，再发送到后端服务。后端服务包含 producer 集群、notification Kafka topic 和 consumer 集群。producer 主机只需向 notification Kafka topic 生成一条消息，然后返回 200 成功。consumer 集群消费这些消息，生成通知事件，并把它们发送到相关的通道队列中。每个通知事件对应单个接收者/目的地。这种异步、事件驱动的方式，使通知服务能够处理不可预测的流量高峰。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Client["Client"] --> Frontend["Frontend"] --> BackendSvc["Backend"]
 
@@ -194,6 +196,7 @@ flowchart LR
 在队列的另一侧，我们为每个通知通道都有一个独立服务。其中一些服务可能依赖外部服务，例如 Android 的 Firebase Cloud Messaging（FCM）和 iOS 的 Apple Push Notification Service（APNs）。浏览器通知服务还可以进一步按浏览器类型拆分（例如 Firefox 和 Chrome）。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Frontend["Frontend"] --> Producer["Producer cluster"] --> Queue["notification queue"] --> Consumer["Consumer cluster"]
     Consumer --> Queues["Various channel notification event queues"]
@@ -248,6 +251,7 @@ flowchart LR
 在图 9.3 中，后端可能会把一整条 1 MB 的通知发送到 Kafka topic。然而，一条通知也可能包含大文件或对象。例如，一条电话通知可能包含一个很大的音频文件，或者一条 Email 通知可能包含多个视频附件。我们的后端可以先把这些大对象 POST 到对象存储中，后者会返回对象 ID。随后后端可以生成一条包含这些对象 ID 而不是原始对象的通知事件，并把它发送到合适的 Kafka topic。某个通道服务消费这条事件后，会从对象存储中 GET 这些对象，组装通知，然后将其投递给接收者。在图 9.4 中，我们把元数据服务加入到了高层架构里。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Client["Client"] --> Frontend["Frontend"] --> Backend["Backend"]
     Backend --> Metadata["Metadata service"]
@@ -269,13 +273,14 @@ flowchart LR
 
 许多通知事件几乎相同，只是带有少量个性化内容。例如，图 9.5 展示了一条可以发送给数百万用户的推送通知，它包含所有接收者共有的一张图片，并且只包含一段随接收者姓名变化的字符串。另一个例子是发送 Email 时，邮件标题和正文对不同接收者可能只有轻微差异（比如用户姓名不同，或每个用户的折扣百分比不同），而附件很可能对所有接收者都相同。
 
-![图 9.5 推送通知示例](images/chapter-009/page0239_img001.png)
+一条典型推送通知可以抽象为“公共图片 + 公共文案模板 + 少量个性化字段”：例如模板 `Hi ${name}! Welcome to Deliver & Dine.` 中，只有 `${name}` 随接收者变化，图片和其余文案对数百万接收者都相同。
 
 *图 9.5 一条推送通知示例：其中包含一张对所有接收者都相同的图片，并且可以带有一段仅随接收者姓名变化的字符串。公共内容可以放入模板中，例如 “Hi ${name}! Welcome to Deliver & Dine.”。Kafka 队列事件可以只包含形如（“name”、接收者姓名、destination ID）的键值对。图片来源：`https://buildfire.com/what-is-a-push-notification/`。*
 
 在 9.1.4 节中我们讨论过，模板对用户管理这类个性化内容很有帮助。模板还有助于提升通知服务的可扩展性。我们可以把所有公共数据放进模板中，从而最小化通知事件的大小。模板的创建与管理本身也可以是一个复杂系统。我们可以称之为 notification template service，简称 template service。图 9.6 展示了引入 template service 之后的高层架构。客户端只需要在通知中包含模板 ID，通道服务在生成通知时再从 template service 中 GET 模板。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Client["Client"] --> Frontend["Frontend"] --> Backend["Backend"]
     Backend --> TemplateService["Template Service"]
@@ -306,7 +311,7 @@ flowchart LR
 
 进一步扩展变更管理时，用户可能还需要回滚之前的变更，或者恢复到某个特定版本。
 
-**可复用、可扩展的模板类与函数**
+可复用、可扩展的模板类与函数
 
 一个模板可以由多个可复用的子模板组成，每个子模板都可以独立归属并管理。我们可以把它们称为 template classes。
 
@@ -331,6 +336,7 @@ flowchart LR
 当用户设置或修改周期性通知时，Airflow 作业的 Python 脚本会被自动生成，并合并到调度器的代码仓库中。对 Airflow 服务的详细讨论超出了本题范围。出于面试目的，面试官也可能要求我们自己设计一个任务调度系统，而不是使用 Airflow 或 Luigi 这样的现成方案。我们可以使用 4.6.1 节中讨论的基于 cron 的方案。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Client["Client"] --> Frontend["Frontend"] --> Backend["Backend"]
     Backend --> Scheduler["Job Scheduler / Airflow"]
@@ -359,6 +365,7 @@ flowchart LR
 图 9.8 展示了加入 address group service 后的高层架构。用户可以在通知请求中指定某个 address group。后端可以向 address group service 发起 GET 请求，以取得该 address group 中的用户 ID。由于一个组中可能有超过 10 亿个用户 ID，单个 GET 响应不可能包含全部用户 ID，而应只返回一批最多数量的用户 ID。Address Group Service 必须提供 `GET /address-group/count/{name}` endpoint，用于返回该组地址总数；还要提供 `GET /address-group/{name}/start-index/{start-index}/end-index/{end-index}` endpoint，使后端能够分批次 GET 地址。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Client["Client"] --> Frontend["Frontend"] --> Backend["Backend"]
     Backend --> AddressGroup["Address Group Service"]
@@ -370,6 +377,7 @@ flowchart LR
 我们可以使用 choreography saga（5.6.1 节）来 GET 这些地址，并生成通知事件。这能应对 address group service 上的流量激增。图 9.9 展示了为完成该任务而设计的后端架构。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Backend["Backend"] --> Req["1. Produce request"]
     Req --> Fetcher["2. Consume / Address Group Fetcher"]
@@ -387,6 +395,7 @@ flowchart LR
 3. 将其发送到相应的 notification event Kafka topic
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 sequenceDiagram
     participant Backend
     participant Fetcher as Address Group Fetcher
@@ -433,7 +442,7 @@ sequenceDiagram
 
 我们也可以像图 9.11 那样，在应用中增加一个通知管理页面。应用用户可以选择自己希望接收的通知类别。我们的通知服务应提供通知类别列表，而通知请求中应包含一个 category 字段，并把它设为必填字段。
 
-![图 9.11 通知管理界面示例](images/chapter-009/page0247_img001.png)
+通知管理界面可以按类别列出订阅开关，例如“推荐内容”“评论回复”“系统公告”“营销优惠”等，让用户分别选择接收或关闭。
 
 *图 9.11 YouTube Android 应用中的通知管理。我们可以定义一组通知类别，让应用用户选择订阅哪些类别。*
 
@@ -462,6 +471,7 @@ sequenceDiagram
 如果是只影响特定接收者的网络问题，或者接收者设备关机，那么第三方投递服务会向我们的通道服务返回相应信息。通道服务可以把重试次数加入通知事件；如果该字段已经存在（也就是说，这次投递本身已经是重试），则将其递增。接着，它会把这条通知发送到一个充当 dead letter queue 的 Kafka topic。通道服务可以从 dead letter queue 中消费，并再次尝试投递请求。在图 9.12 中，我们把 dead letter queue 加入到高层架构中。如果重试三次仍失败，通道服务可以记录日志，并向 address group service 发请求，记录该用户当前不可联系。address group service 应提供相应 API endpoint。它还应在将来的 GET 请求中停止返回该用户。实现细节不在本题范围内。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     BrowserSvc["Browser notification service"] --> Deliver["Deliver notification"]
     Deliver -->|503 Service Unavailable| DLQ["Browser notification dead letter queue"]
@@ -487,6 +497,7 @@ flowchart LR
 通知可能具有不同优先级。参见图 9.13，我们可以决定需要多少个优先级层级，例如 2 到 5 个，并为每个优先级单独创建一个 Kafka topic。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Producer["Producer"] --> High["High-priority Kafka topic"]
     Producer --> Low["Low-priority Kafka topic"]

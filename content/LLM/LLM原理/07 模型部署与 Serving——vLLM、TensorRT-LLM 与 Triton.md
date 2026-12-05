@@ -40,7 +40,7 @@ LLM Serving 需要同时平衡三个相互矛盾的目标：
 
 增大 batch size 可以提升吞吐量（GPU 算力利用率更高），但会增加排队延迟（请求需要等待 batch 凑齐）和单请求延迟（batch 内请求共享带宽）。降低延迟需要小 batch 和快速响应，但牺牲了吞吐量。使用更小或量化的模型可以降低成本，但可能影响质量。
 
-不过这里有一个反直觉的工程事实值得强调：在访存密集的解码阶段，batch 内所有请求共享同一份权重读取，batch 越大，单位 token 摊薄的显存带宽成本越低——这与传统 Web 服务"并发越高资源竞争越烈"恰好相反，**LLM Serving 的规模化收益来自把并发请求塞进同一批计算，而不是像 Web 服务那样把请求打散到更多实例**。因此"低延迟"与"高吞吐"在 LLM 语境下并非简单的此消彼长，而是可以通过调度手段（下文将展开的连续批处理、chunked prefill、PD 分离）在相当程度上同时逼近。三个矛盾的真正约束其实是两块显存——模型权重显存与 KV Cache 显存，后者才是决定并发上限的那个。
+不过这里有一个反直觉的工程事实值得强调：在访存密集的解码阶段，batch 内所有请求共享同一份权重读取，batch 越大，单位 token 摊薄的显存带宽成本越低——这与传统 Web 服务"并发越高资源竞争越烈"恰好相反，LLM Serving 的规模化收益来自把并发请求塞进同一批计算，而不是像 Web 服务那样把请求打散到更多实例。因此"低延迟"与"高吞吐"在 LLM 语境下并非简单的此消彼长，而是可以通过调度手段（下文将展开的连续批处理、chunked prefill、PD 分离）在相当程度上同时逼近。三个矛盾的真正约束其实是两块显存——模型权重显存与 KV Cache 显存，后者才是决定并发上限的那个。
 
 ### 1.3 关键性能指标
 
@@ -64,16 +64,16 @@ LLM Serving 需要同时平衡三个相互矛盾的目标：
 vLLM 由 UC Berkeley 的 Sky Computing Lab 开发，2023 年凭 PagedAttention 论文（Kwon et al., SOSP 2023）与开箱即用的 OpenAI 兼容接口迅速成为开源 LLM Serving 的事实标准。它的核心思路是把操作系统里的"虚拟内存分页"搬进 GPU 显存：KV Cache 不再为每个请求预分配一整块连续空间，而是切成固定大小的页（Block，vLLM 默认 16 个 token 一页），请求按需取页、物理页不必连续。传统做法的显存浪费率实测高达 60-80%——按最大可能长度给每个请求预分配，实际输出往往远短于上限，碎片与空置并存；PagedAttention 把这块浪费几乎全部榨出来，同等显存能容纳的并发请求数因此提升数倍。关于分页机制本身与它在系统层的意义，上一章（[[06 推理优化——KV Cache、量化与投机解码]]）已经拆过，这里不重复，我们聚焦它在 Serving 里的调度语义。
 
 **核心技术栈**：
-- **PagedAttention**：虚拟内存分页式 KV Cache 管理，消除显存碎片
-- **Continuous Batching**：迭代级调度，请求完成后立即替换
-- **Prefix Caching（APC）**：自动检测和复用共享前缀的 KV Cache
+- PagedAttention：虚拟内存分页式 KV Cache 管理，消除显存碎片
+- Continuous Batching：迭代级调度，请求完成后立即替换
+- Prefix Caching（APC）：自动检测和复用共享前缀的 KV Cache
 - **张量并行**：支持跨多块 GPU 分片模型
 - **量化支持**：GPTQ、AWQ、FP8、BitsAndBytes
 - **LoRA 热加载**：运行时动态加载/切换 LoRA 适配器
 
-**2025 年的引擎重写：V1**。2025 年 1 月 27 日，v0.7.0 随 V1 引擎的 alpha 版本发布（以环境变量 `VLLM_USE_V1=1` 开启），v0.7.1 便加入针对 DeepSeek 家族的 MLA kernel 与 FP8 kernel，官方给出的数字是相对 v0.7.0 约 3 倍的生成吞吐与约 10 倍的 token 显存容量，chunked prefill 也自 v0.7 起默认开启；到 2025 年 10 月的 v0.11.0，V0 引擎（LLMEngine、AsyncLLMEngine、MQLLMEngine 等）被整体移除，V1 成为代码库中唯一的引擎。在笔者看来，这场重写背后的动机尤其值得玩味：GPU 越来越快，一次前向执行在 H100 上跑 Llama-8B 可能只要数毫秒，CPU 侧的调度、tokenize、detokenize、流式响应反而成为瓶颈，V1 的目标就是把 CPU 开销压到"近零"，官方博客给出的对比是相对 V0 最高约 1.7 倍吞吐提升。这好比把一栋被历代改造得千疮百孔的老楼推倒重盖，为的是不再为每一个新功能打补丁。
+2025 年的引擎重写：V1。2025 年 1 月 27 日，v0.7.0 随 V1 引擎的 alpha 版本发布（以环境变量 `VLLM_USE_V1=1` 开启），v0.7.1 便加入针对 DeepSeek 家族的 MLA kernel 与 FP8 kernel，官方给出的数字是相对 v0.7.0 约 3 倍的生成吞吐与约 10 倍的 token 显存容量，chunked prefill 也自 v0.7 起默认开启；到 2025 年 10 月的 v0.11.0，V0 引擎（LLMEngine、AsyncLLMEngine、MQLLMEngine 等）被整体移除，V1 成为代码库中唯一的引擎。在笔者看来，这场重写背后的动机尤其值得玩味：GPU 越来越快，一次前向执行在 H100 上跑 Llama-8B 可能只要数毫秒，CPU 侧的调度、tokenize、detokenize、流式响应反而成为瓶颈，V1 的目标就是把 CPU 开销压到"近零"，官方博客给出的对比是相对 V0 最高约 1.7 倍吞吐提升。这好比把一栋被历代改造得千疮百孔的老楼推倒重盖，为的是不再为每一个新功能打补丁。
 
-**迭代级调度语义**。V1 的调度器把 prompt 与输出 token 一视同仁，用一个简单的字典按请求记录 token 预算并动态分配，这使 chunked prefill、前缀缓存、投机解码不再需要严格的 prefill/decode 阶段划分。每个迭代（iteration），调度器执行四件事：其一，从等待队列中挑选请求进入 running 集合，策略可选先到先服务（First-Come-First-Served，FCFS）或优先级调度——2025 年 6 月合入的 priority scheduling 用最小堆实现，priority 值小者优先、同值按到达时间排队；其二，为进入的请求分配 KV block；其三，对已完成的请求（命中 EOS 或达到 max_tokens）回收其全部 block，并立刻把等待队列里的新请求补进空位——这就是连续批处理（Continuous Batching）的调度语义，**GPU 上永远运行着一个"满编"的 batch，空位出现即被填补，而不是像静态 batching 那样等整批结束**；其四，当 KV 显存不足时触发抢占（Preemption），把优先级最低的 running 请求的 KV Cache 换出到 CPU 内存（swap），或标记稍后重算（recompute）。理解这四件事，也就理解了为什么"排队长度"与"KV 可用 block 数"是比 QPS 更本质的容量信号。
+**迭代级调度语义**。V1 的调度器把 prompt 与输出 token 一视同仁，用一个简单的字典按请求记录 token 预算并动态分配，这使 chunked prefill、前缀缓存、投机解码不再需要严格的 prefill/decode 阶段划分。每个迭代（iteration），调度器执行四件事：其一，从等待队列中挑选请求进入 running 集合，策略可选先到先服务（First-Come-First-Served，FCFS）或优先级调度——2025 年 6 月合入的 priority scheduling 用最小堆实现，priority 值小者优先、同值按到达时间排队；其二，为进入的请求分配 KV block；其三，对已完成的请求（命中 EOS 或达到 max_tokens）回收其全部 block，并立刻把等待队列里的新请求补进空位——这就是连续批处理（Continuous Batching）的调度语义，GPU 上永远运行着一个"满编"的 batch，空位出现即被填补，而不是像静态 batching 那样等整批结束；其四，当 KV 显存不足时触发抢占（Preemption），把优先级最低的 running 请求的 KV Cache 换出到 CPU 内存（swap），或标记稍后重算（recompute）。理解这四件事，也就理解了为什么"排队长度"与"KV 可用 block 数"是比 QPS 更本质的容量信号。
 
 **Ray 的去留**。早期 vLLM 的多节点分布式执行依赖 Ray，单节点多卡则在 2024 年引入原生 multiprocessing 执行器；到 2026 年（v0.19.0 起），Ray 从默认依赖与官方镜像中移除，成为可选的 `--distributed-executor-backend ray`，多节点推理改由 `--nnodes/--node-rank/--master-addr` 直连。对只想把 vLLM 当作引擎嵌进自有集群的团队，这卸掉了一个版本耦合极重的依赖；但对本就用 Ray 做编排的组织，两条路仍然都走得通。
 
@@ -99,25 +99,25 @@ response = client.chat.completions.create(
 TensorRT-LLM 是 NVIDIA 官方的 LLM 推理引擎，通过深度定制的 CUDA Kernel 和图优化来榨取 NVIDIA GPU 的极致性能。
 
 **核心优势**：
-- **定制 CUDA Kernel**：针对特定 GPU 架构（Ampere/Hopper/Blackwell）的手写 Kernel，比通用实现快 20-50%
+- 定制 CUDA Kernel：针对特定 GPU 架构（Ampere/Hopper/Blackwell）的手写 Kernel，比通用实现快 20-50%
 - **图优化**：算子融合（将多个小操作合并为一个大 Kernel，减少 Kernel Launch 开销和中间数据读写）
 - **FP8 支持**：在 Hopper（H100）及以上 GPU 上充分利用 FP8 Tensor Core
-- **In-Flight Batching**：NVIDIA 版本的 Continuous Batching
+- In-Flight Batching：NVIDIA 版本的 Continuous Batching
 
 **劣势**：
 - **构建复杂**：需要先将模型编译为 TensorRT 引擎文件，编译过程耗时（数十分钟到数小时）且对环境依赖严格
 - **灵活性低**：新模型支持速度慢于 vLLM
 - **绑定 NVIDIA**：只支持 NVIDIA GPU
 
-2025-2026 年，TensorRT-LLM 的演进围绕 Blackwell 与分布式展开。其一，FP8 是 Hopper 与 Blackwell 两代架构的默认甜点位，TensorRT-LLM 对 FP8 Tensor Core 的 kernel 级调优（权重 FP8、KV Cache FP8、activation FP8）是它与通用引擎拉开差距的护城河，DeepL 在生产中正是用它把 FP8 训练出的新一代翻译模型跑进原有延迟窗口。其二，TensorRT 11.0 起支持多设备推理（multi-device inference），单个 engine 可通过 NCCL 跨多块 GPU 执行，配合下文将讲的 Dynamo-Triton，一个模型入口即可占有多个 GPU 而不必在应用层协调 rank。其三，它被整体嵌入 NVIDIA Dynamo 的分布式运行时，支持 PD 分离、KV-aware 路由与多节点部署。不过，**"编译后绑定 GPU 型号与 batch shape"的局限依旧**——在频繁扩缩容的云环境中，每换一种机型都要重新编译引擎，编译缓存的复制与复用（vLLM 的做法）在 TensorRT-LLM 侧要粗糙得多，这仍是它与 vLLM 式"动态引擎"最本质的分野，也是选择它之前必须算清的账。
+2025-2026 年，TensorRT-LLM 的演进围绕 Blackwell 与分布式展开。其一，FP8 是 Hopper 与 Blackwell 两代架构的默认甜点位，TensorRT-LLM 对 FP8 Tensor Core 的 kernel 级调优（权重 FP8、KV Cache FP8、activation FP8）是它与通用引擎拉开差距的护城河，DeepL 在生产中正是用它把 FP8 训练出的新一代翻译模型跑进原有延迟窗口。其二，TensorRT 11.0 起支持多设备推理（multi-device inference），单个 engine 可通过 NCCL 跨多块 GPU 执行，配合下文将讲的 Dynamo-Triton，一个模型入口即可占有多个 GPU 而不必在应用层协调 rank。其三，它被整体嵌入 NVIDIA Dynamo 的分布式运行时，支持 PD 分离、KV-aware 路由与多节点部署。不过，"编译后绑定 GPU 型号与 batch shape"的局限依旧——在频繁扩缩容的云环境中，每换一种机型都要重新编译引擎，编译缓存的复制与复用（vLLM 的做法）在 TensorRT-LLM 侧要粗糙得多，这仍是它与 vLLM 式"动态引擎"最本质的分野，也是选择它之前必须算清的账。
 
-**适用场景**：对性能要求极致、使用 NVIDIA GPU、模型固定不频繁变更的生产环境。
+适用场景：对性能要求极致、使用 NVIDIA GPU、模型固定不频繁变更的生产环境。
 
 ### 2.3 SGLang——结构化生成的新星
 
 SGLang（Structured Generation Language）与 vLLM 同出 LMSYS/UC Berkeley 一脉，2024 年 1 月发布，在设计上把"前缀复用"推到了极致。
 
-**RadixAttention 的机制**：它把过往所有请求的 KV Cache 按共享前缀组织成一棵基数树（Radix Tree，压缩前缀树），新请求的 prompt 与树中节点做最长前缀匹配，命中的部分直接复用缓存，只对未命中的尾巴做预填充。与 vLLM 的 Automatic Prefix Caching（APC）按哈希精确匹配整段前缀不同，RadixAttention 把"可复用的边界"拆到了任意粒度——多轮对话的历史、并行分支、RAG 场景多个请求引用同一文档片段，这类模式都能吃满前缀复用；再配合 cache-aware scheduling（按匹配前缀长度排序等待请求，让缓存命中率优先），官方数据是前缀复用与并行采样最多带来约 5 倍吞吐提升。这好比印刷厂的活字排印——相同的字块反复使用，而不是每印一页都重新铸一遍字。到 2025 年，SGLang 进一步推出 Unified Radix Cache，把混合注意力模型（FULL/SWA/MAMBA 三类组件）的前缀缓存统一到一棵树上，多轮命中率在接入远端缓存（Mooncake L3）后接近 98%。
+RadixAttention 的机制：它把过往所有请求的 KV Cache 按共享前缀组织成一棵基数树（Radix Tree，压缩前缀树），新请求的 prompt 与树中节点做最长前缀匹配，命中的部分直接复用缓存，只对未命中的尾巴做预填充。与 vLLM 的 Automatic Prefix Caching（APC）按哈希精确匹配整段前缀不同，RadixAttention 把"可复用的边界"拆到了任意粒度——多轮对话的历史、并行分支、RAG 场景多个请求引用同一文档片段，这类模式都能吃满前缀复用；再配合 cache-aware scheduling（按匹配前缀长度排序等待请求，让缓存命中率优先），官方数据是前缀复用与并行采样最多带来约 5 倍吞吐提升。这好比印刷厂的活字排印——相同的字块反复使用，而不是每印一页都重新铸一遍字。到 2025 年，SGLang 进一步推出 Unified Radix Cache，把混合注意力模型（FULL/SWA/MAMBA 三类组件）的前缀缓存统一到一棵树上，多轮命中率在接入远端缓存（Mooncake L3）后接近 98%。
 
 **结构化生成**：原生支持 JSON Schema、正则表达式等约束输出格式（guided decoding），服务端在采样阶段就把输出约束进合法结构，而非生成后再解析纠错。这里的机制值得点一句：guided decoding 并不是"先生成再校验"，而是把 JSON Schema 或正则表达式编译成有限状态自动机（Finite State Automaton，FSA），在每一步采样时把"当前状态不允许的 token"直接屏蔽掉——生成过程天然合法，代价只是采样阶段多了一次掩码计算。对需要严格 JSON 输出的 Agent 场景，这比"生成后解析失败再重试"省掉一整轮推理，直接消除一层"重试循环"。
 
@@ -125,9 +125,9 @@ SGLang（Structured Generation Language）与 vLLM 同出 LMSYS/UC Berkeley 一�
 
 **并行采样**：同一 prompt 高效生成多个候选回答，配合 RadixAttention 的共享前缀，天然适合"采样多次再投票"的 Agent 工作流。
 
-**PD 分离与专家并行的规模实践**：2025 年 5 月，LMSYS 团队用 SGLang 在 12 节点 96 块 H100 上部署 DeepSeek-R1，采用 prefill 与 decode 分离加大规模专家并行（EP），达到每节点 52.3k input tokens/s 与 22.3k output tokens/s，是首个在开源栈上追平 DeepSeek 官方博客数字的实现，折算成本约 $0.20/1M output tokens，约为官方 API 的五分之一。这一案例的工程细节见第 4 章。
+PD 分离与专家并行的规模实践：2025 年 5 月，LMSYS 团队用 SGLang 在 12 节点 96 块 H100 上部署 DeepSeek-R1，采用 prefill 与 decode 分离加大规模专家并行（EP），达到每节点 52.3k input tokens/s 与 22.3k output tokens/s，是首个在开源栈上追平 DeepSeek 官方博客数字的实现，折算成本约 $0.20/1M output tokens，约为官方 API 的五分之一。这一案例的工程细节见第 4 章。
 
-**适用场景**：Agent 应用（需要结构化输出）、复杂 prompt 工程、多次采样+投票的场景，以及 DeepSeek 这类 MLA/MoE 模型的高吞吐服务。
+适用场景：Agent 应用（需要结构化输出）、复杂 prompt 工程、多次采样+投票的场景，以及 DeepSeek 这类 MLA/MoE 模型的高吞吐服务。
 
 ### 2.4 llama.cpp——本地部署的王者
 
@@ -135,12 +135,12 @@ llama.cpp 是一个纯 C/C++ 实现的 LLM 推理引擎，专注于在消费级�
 
 **核心特性**：
 - **CPU 推理**：充分优化 x86（AVX2/AVX-512）和 ARM（NEON）指令集
-- **Apple Silicon 优化**：通过 Metal 框架利用 Mac 的统一内存和 GPU
+- Apple Silicon 优化：通过 Metal 框架利用 Mac 的统一内存和 GPU
 - **GGUF 量化**：灵活的混合精度量化（2-bit 到 8-bit）
 - **跨平台**：Windows/macOS/Linux/Android/iOS
 - **零依赖**：不依赖 Python、CUDA Runtime 等重量级环境
 
-**适用场景**：本地部署、隐私敏感场景、嵌入式设备、Mac 用户。它几乎不参与在线服务的军备竞赛，却在"边缘"这条赛道上没有对手——但也要看到它的边界：CPU 推理的吞吐远低于数据中心 GPU，GGUF 的混合精度量化对事实性知识的损伤在 4-bit 以下会变得不可忽略，这些问题上一章（[[06 推理优化——KV Cache、量化与投机解码]]）已有数据。
+适用场景：本地部署、隐私敏感场景、嵌入式设备、Mac 用户。它几乎不参与在线服务的军备竞赛，却在"边缘"这条赛道上没有对手——但也要看到它的边界：CPU 推理的吞吐远低于数据中心 GPU，GGUF 的混合精度量化对事实性知识的损伤在 4-bit 以下会变得不可忽略，这些问题上一章（[[06 推理优化——KV Cache、量化与投机解码]]）已有数据。
 
 ### 2.5 框架选型矩阵
 
@@ -150,7 +150,7 @@ llama.cpp 是一个纯 C/C++ 实现的 LLM 推理引擎，专注于在消费级�
 | 易用性 | **高** | 低 | 高 | 高 |
 | 模型支持 | 广 | 中 | 广 | 广 |
 | 硬件要求 | NVIDIA/AMD GPU | NVIDIA GPU | NVIDIA GPU | **CPU/任意 GPU** |
-| 量化支持 | GPTQ/AWQ/FP8 | FP8/INT8/INT4 | GPTQ/AWQ | **GGUF (2-8bit)** |
+| 量化支持 | GPTQ/AWQ/FP8 | FP8/INT8/INT4 | GPTQ/AWQ | GGUF (2-8bit) |
 | 生态成熟度 | **最成熟** | 成熟 | 发展中 | 成熟 |
 | 适用场景 | 通用在线服务 | 极致性能 | 结构化生成 | 本地/边缘 |
 
@@ -165,7 +165,7 @@ llama.cpp 是一个纯 C/C++ 实现的 LLM 推理引擎，专注于在消费级�
 一个生产级的 LLM 服务通常包含以下层次：
 
 ```mermaid
-%%{init: {'theme': 'dracula', 'themeVariables': {'primaryColor': '#282a36', 'primaryTextColor': '#f8f8f2', 'primaryBorderColor': '#6272a4', 'lineColor': '#bd93f9', 'secondaryColor': '#44475a', 'tertiaryColor': '#44475a'}}%%
+%%{init: {'theme': 'dracula', 'themeVariables': {'primaryColor': '#282a36', 'primaryTextColor': '#f8f8f2', 'primaryBorderColor': '#6272a4', 'lineColor': '#bd93f9', 'secondaryColor': '#44475a', 'tertiaryColor': '#44475a'}}}%%
 graph TD
     CLIENT["客户端 (Web/App/API)"] --> GW["API Gateway</br>(认证/限流/路由)"]
     GW --> LB["负载均衡器</br>(Round Robin / 最少连接)"]
@@ -186,7 +186,7 @@ graph TD
     class MON monitor
 ```
 
-**API Gateway 层**：负责认证（API Key 验证）、限流（Rate Limiting，防止单用户过度使用）、请求路由（根据模型名称路由到对应的推理集群）、请求/响应日志记录。流式场景下，Gateway 还需正确处理 SSE 的连接生命周期——超时要从"空闲超时"改判为"总时长 + 心跳"双重标准。
+API Gateway 层：负责认证（API Key 验证）、限流（Rate Limiting，防止单用户过度使用）、请求路由（根据模型名称路由到对应的推理集群）、请求/响应日志记录。流式场景下，Gateway 还需正确处理 SSE 的连接生命周期——超时要从"空闲超时"改判为"总时长 + 心跳"双重标准。
 
 **负载均衡层**：将请求分发到多个推理节点。LLM Serving 的负载均衡比传统 Web 服务更复杂，因为请求的处理时间差异巨大——"最少连接"策略比"轮询"更适合，它类似于医院分诊台按当前队列长度而非挂号顺序放号。更进一步的做法是按 KV Cache 占用率路由：GKE Inference Gateway 的实践表明，把"当前实例剩余 KV 容量"作为路由信号，可以避免把新请求发给一个显存即将见底的副本——这比看 CPU 或 QPS 精准得多，因为 LLM 的容量瓶颈几乎总是 KV 显存而非算力。
 
@@ -208,14 +208,14 @@ graph TD
 
 LLM 服务的负载通常有明显的波动——工作日白天高峰、夜间低谷。弹性伸缩可以在高峰期自动增加 GPU 实例，低谷期释放资源降低成本。在笔者看来，它更像公交车队调度——早高峰加车、平峰减车，而"车队"是几十万元一张的 GPU，调度的收益直接进成本线。KEDA 相比裸 HPA 的一个实用点，是它可以直接消费请求队列深度这类外部指标，而不必把队列长度翻译成 CPU 用量；更激进的做法是"缩到零"——无请求时把整个推理 Pod 组停掉，用 Serverless 冷启动兜底，但这只适合对延迟不敏感的场景，因为冷启动的分钟级代价会原样转嫁给第一个请求。
 
-在 Kubernetes 环境下，可以使用 **KEDA**（Kubernetes Event-Driven Autoscaling）根据请求队列长度或 GPU 利用率自动扩缩推理 Pod。但指标选型有坑：DCGM 暴露的 GPU 利用率（`DCGM_FI_DEV_GPU_UTIL`）衡量的是 duty cycle——GPU 活跃的时间占比，并不反映活跃期间做了多少有效计算；而对 vLLM/TGI 这类启动即预分配显存的工作负载，显存用量指标只能触发扩容、几乎不会触发缩容（显存一旦分配就不释放）。更实用的信号组合是：**请求队列深度 + KV Cache 占用率 + P99 TTFT 偏离度**。Kubernetes HPA 的缩容稳定窗口默认约 5 分钟，避免指标抖动引发反复横跳。
+在 Kubernetes 环境下，可以使用 **KEDA**（Kubernetes Event-Driven Autoscaling）根据请求队列长度或 GPU 利用率自动扩缩推理 Pod。但指标选型有坑：DCGM 暴露的 GPU 利用率（`DCGM_FI_DEV_GPU_UTIL`）衡量的是 duty cycle——GPU 活跃的时间占比，并不反映活跃期间做了多少有效计算；而对 vLLM/TGI 这类启动即预分配显存的工作负载，显存用量指标只能触发扩容、几乎不会触发缩容（显存一旦分配就不释放）。更实用的信号组合是：请求队列深度 + KV Cache 占用率 + P99 TTFT 偏离度。Kubernetes HPA 的缩容稳定窗口默认约 5 分钟，避免指标抖动引发反复横跳。
 
 关键挑战是**冷启动**：一个新的推理实例需要加载模型到 GPU 显存，这通常需要 30 秒到数分钟。对于 70B 模型（140 GB），加载时间可能超过 2 分钟。缓解方案包括：
 - 预热池（保持少量空闲实例随时可用）
 - 模型缓存（将模型文件缓存在本地 NVMe SSD 上，而非每次从对象存储下载）
 - 模型分片预加载（利用张量并行，多块 GPU 同时加载）
 
-2025-2026 年，扩缩容的难点进一步与 PD 分离叠加：长输入序列（ISL）压的是 prefill GPU，长输出序列（OSL）压的是 decode GPU，负载会在这两类池子之间瞬时漂移，单纯按 QPS 扩缩必然错位。NVIDIA Dynamo Planner（v0.2）就是为此而生的"推理感知"扩缩器——它理解 prefill/decode 分离架构与各自的资源语义，决定何时扩、扩哪类 GPU。这提示一个趋势：**弹性伸缩正在从"通用容器编排问题"变成"推理语义问题"**，通用 K8s 组件负责 Pod 生命周期，推理语义（KV 容量、阶段配比）由专门的控制器负责。
+2025-2026 年，扩缩容的难点进一步与 PD 分离叠加：长输入序列（ISL）压的是 prefill GPU，长输出序列（OSL）压的是 decode GPU，负载会在这两类池子之间瞬时漂移，单纯按 QPS 扩缩必然错位。NVIDIA Dynamo Planner（v0.2）就是为此而生的"推理感知"扩缩器——它理解 prefill/decode 分离架构与各自的资源语义，决定何时扩、扩哪类 GPU。这提示一个趋势：弹性伸缩正在从"通用容器编排问题"变成"推理语义问题"，通用 K8s 组件负责 Pod 生命周期，推理语义（KV 容量、阶段配比）由专门的控制器负责。
 
 ---
 
@@ -247,7 +247,7 @@ graph TD
     DCN --> RESP
 ```
 
-prefill 节点完成预填充后，把 KV Cache 通过网络传给 decode 节点，后者接管后续逐 token 生成。代价是明显的：Perplexity 的实践文章给出的数字是，KV Cache 传输要花数十到数百毫秒，TTFT 相应增加——**PD 分离的收益买的是 TPOT 稳定性与两端吞吐，付的账单是 TTFT**。为压缩这笔账单，工程上有三条路：其一，架构层面的 KV 压缩——譬如 MLA 把缓存压小一个数量级，传输量随之缩小，这是 DeepSeek 敢做大规模分离的底气之一；其二，分片传输（sharded KV transfers），把大块 KV 拆成多片并行搬移；其三，KV 的远端层级——LMCache、Mooncake 这类组件把 KV 落到主机内存甚至远端存储，decode 节点按需拉取，让"传输"变成"缓存命中的旁路"。
+prefill 节点完成预填充后，把 KV Cache 通过网络传给 decode 节点，后者接管后续逐 token 生成。代价是明显的：Perplexity 的实践文章给出的数字是，KV Cache 传输要花数十到数百毫秒，TTFT 相应增加——PD 分离的收益买的是 TPOT 稳定性与两端吞吐，付的账单是 TTFT。为压缩这笔账单，工程上有三条路：其一，架构层面的 KV 压缩——譬如 MLA 把缓存压小一个数量级，传输量随之缩小，这是 DeepSeek 敢做大规模分离的底气之一；其二，分片传输（sharded KV transfers），把大块 KV 拆成多片并行搬移；其三，KV 的远端层级——LMCache、Mooncake 这类组件把 KV 落到主机内存甚至远端存储，decode 节点按需拉取，让"传输"变成"缓存命中的旁路"。
 
 ### 4.3 DeepSeek 的规模实践与开源跟进
 
@@ -281,8 +281,8 @@ NVIDIA Triton Inference Server 是一个通用的模型服务框架，不仅支�
 
 - **多后端支持**：TensorRT、ONNX Runtime、PyTorch、TensorFlow、vLLM、Python 自定义后端
 - **动态 Batching**：自动将多个请求合并为 batch
-- **模型仓库（Model Repository）**：基于文件系统的模型版本管理，支持热更新
-- **模型集成（Ensemble）**：将多个模型串联为流水线（如 Tokenizer → LLM → Detokenizer）
+- 模型仓库（Model Repository）：基于文件系统的模型版本管理，支持热更新
+- 模型集成（Ensemble）：将多个模型串联为流水线（如 Tokenizer → LLM → Detokenizer）
 - **指标暴露**：原生 Prometheus 指标，便于监控
 
 动态 batching 值得多说一句：它对"到达时间接近"的请求做窗口内合并（collection window 通常 5-200ms），窗口越长、batch 越大、吞吐越高，但排队延迟越明显——这与第 1 章的三矛盾完全同构。Triton 的动态 batching 针对的是传统模型的短请求，LLM 场景下它把调度权交给了后端引擎的连续批处理，自己专注于版本管理与多模型共存。
@@ -290,7 +290,7 @@ NVIDIA Triton Inference Server 是一个通用的模型服务框架，不仅支�
 ### 5.3 Triton + TensorRT-LLM 部署架构
 
 ```mermaid
-%%{init: {'theme': 'dracula', 'themeVariables': {'primaryColor': '#282a36', 'primaryTextColor': '#f8f8f2', 'primaryBorderColor': '#6272a4', 'lineColor': '#bd93f9', 'secondaryColor': '#44475a', 'tertiaryColor': '#44475a'}}%%
+%%{init: {'theme': 'dracula', 'themeVariables': {'primaryColor': '#282a36', 'primaryTextColor': '#f8f8f2', 'primaryBorderColor': '#6272a4', 'lineColor': '#bd93f9', 'secondaryColor': '#44475a', 'tertiaryColor': '#44475a'}}}%%
 graph LR
     REQ["HTTP/gRPC 请求"] --> TRITON["Triton Server"]
     TRITON --> PRE["预处理</br>(Tokenizer)"]
@@ -310,7 +310,7 @@ graph LR
 
 如果说 Triton 解决的是"一台服务器上的多模型服务"，2025 年发布的 NVIDIA Dynamo 则把问题抬升到"一整个 AI 工厂的编排"。NVIDIA 官方的定位是推理的分布式"操作系统"：把 GPU 与显存资源在集群范围协调起来，为 vLLM、SGLang、TensorRT-LLM 这些引擎提供统一的 PD 分离、KV-aware 路由、KV 块管理（KVBM）与多节点部署能力。2026 年 3 月 Dynamo 1.0 正式 GA 并开源，官方宣称在 Blackwell 上可带来最高 7 倍推理性能提升，AWS、Azure、Google Cloud、OCI 与多家云厂商接入，Cursor、Perplexity、Baseten、Deep Infra 等厂商在其上运行。同一条产品线上，原 Triton Inference Server 演化为 Dynamo-Triton，26.07 版本解锁了 TensorRT multi-device——单个模型实例跨多 GPU 执行，应用通过一个 gRPC 入口调用，rank 协调由框架代劳。
 
-在笔者看来，Dynamo 的价值不在单个 kernel 有多快，而在**把集群级能力从"每个引擎自研"变成"公共组件"**——这正应了第 4 章描述的趋势：PD 分离从论文到行业默认只用了不到两年，而 Dynamo 要把这条路上的集群能力再标准化一层。但它的代价同样清晰：能力越深，绑定越深，Dynamo 的组件与 NVIDIA 硬件和引擎版本强耦合（其兼容矩阵精确到 vLLM/SGLang/TRT-LLM 的具体版本），选了它几乎等于选定 NVIDIA 全栈。对 GPU 集群已达百卡规模的团队，这笔账值得细算；对混合硬件或偏开源路线的团队，Dynamo 提供的是一份"参照系"而非必选项。
+在笔者看来，Dynamo 的价值不在单个 kernel 有多快，而在把集群级能力从"每个引擎自研"变成"公共组件"——这正应了第 4 章描述的趋势：PD 分离从论文到行业默认只用了不到两年，而 Dynamo 要把这条路上的集群能力再标准化一层。但它的代价同样清晰：能力越深，绑定越深，Dynamo 的组件与 NVIDIA 硬件和引擎版本强耦合（其兼容矩阵精确到 vLLM/SGLang/TRT-LLM 的具体版本），选了它几乎等于选定 NVIDIA 全栈。对 GPU 集群已达百卡规模的团队，这笔账值得细算；对混合硬件或偏开源路线的团队，Dynamo 提供的是一份"参照系"而非必选项。
 
 ---
 
@@ -377,20 +377,20 @@ DP 是"复制"，TP/PP/EP 是"切分"，其中 EP 是 2024 年后被 MoE 模型�
 
 ### 7.2 常见生产问题与排查
 
-**问题一：TTFT 突然增大**
+问题一：TTFT 突然增大
 - 可能原因：输入 prompt 过长（Prefill 阶段计算量大）、请求排队（并发过高）、Prefix Cache 未命中
 - 排查方向：检查输入长度分布、队列深度、Cache 命中率
 
-**问题二：GPU 利用率持续偏低**
+问题二：GPU 利用率持续偏低
 - 可能原因：batch size 太小（请求不够多）、Decode 阶段占主导（访存密集，算力闲置）
 - 优化方向：增大最大 batch size、启用 Continuous Batching、增加并发请求
 - 一个常被忽略的补充：GPU 利用率低不一定意味着"流量不够"，也可能意味着**请求的输出长度过短**——每个请求只生成几十个 token 就结束，decode 阶段的访存密集特性根本没机会摊薄权重读取，此时该优化的是请求形态（合并短请求）而非加流量
 
-**问题三：OOM（Out of Memory）**
+问题三：OOM（Out of Memory）
 - 可能原因：KV Cache 超出预分配显存、同时处理的请求过多、模型+KV Cache+激活值总和超出 GPU 显存
 - 解决方案：限制最大并发数、缩短最大序列长度、启用 KV Cache 量化（FP8）、开启 KV 换出到 CPU（vLLM V1 的 LRU offload）
 
-**问题四：P99 延迟被抢占与重算拉高**
+问题四：P99 延迟被抢占与重算拉高
 - 可能原因：KV 显存不足触发抢占（Preemption），被抢占的请求要么换出到 CPU 再换回（swap，引入换页延迟），要么丢弃重算（recompute，把已生成的 token 作废重来）
 - 排查方向：检查 preemption 计数与 recompute 次数、KV 可用 block 数的下降曲线、并发峰值与 max-model-len 的关系
 - 优化方向：把 gpu-memory-utilization 调低留出余量、缩短最大序列长度、对长输出请求单独建池、启用 KV 换出让 swap 路径变快
@@ -401,7 +401,7 @@ DP 是"复制"，TP/PP/EP 是"切分"，其中 EP 是 2024 年后被 MoE 模型�
 | :--- | :--- | :--- |
 | **4-bit 量化** | 模型显存减 75%，同等 GPU 可服务更多请求 | 对质量要求不极致的场景 |
 | **GQA/MQA 模型** | KV Cache 减 4-8 倍 | 选择支持 GQA 的模型（Mistral/LLaMA2-70B） |
-| **Prefix Caching** | 减少重复 Prefill 计算 | 固定 System Prompt 场景 |
+| Prefix Caching | 减少重复 Prefill 计算 | 固定 System Prompt 场景 |
 | **模型路由** | 简单请求用小模型，省 GPU | 请求复杂度差异大的场景 |
 | **弹性伸缩** | 低谷期释放 GPU | 负载波动明显的场景 |
 | **Spot/竞价实例** | GPU 成本降 50-70% | 对中断有容错能力的批量任务 |
@@ -435,9 +435,9 @@ KV 显存是推理集群真正的"库存"，管理它如同管理仓库货架—
 
 应对长上下文，2025 年的服务化实践主要走两条路。
 
-第一条是**上下文并行（Context Parallelism）**：把长序列按 token 切到多卡，各卡算自己那段的注意力（ring attention 的 pass-KV/pass-Q 两种变体），再用跨卡通信把部分结果合并。MLSys 2025 的工作在 16 节点 128 块 H100 上把 Llama-3.1-405B 的 1M token prefill 压到 77 秒（并行效率 93%），128K 的 prefill 只要 3.8 秒。对 decode 阶段，上下文并行的收益有限，主战场在 prefill——这与第 4 章的结论一脉相承：长上下文的 prefill 是集群里最"重"的计算，值得为它单独调度。
+第一条是上下文并行（Context Parallelism）：把长序列按 token 切到多卡，各卡算自己那段的注意力（ring attention 的 pass-KV/pass-Q 两种变体），再用跨卡通信把部分结果合并。MLSys 2025 的工作在 16 节点 128 块 H100 上把 Llama-3.1-405B 的 1M token prefill 压到 77 秒（并行效率 93%），128K 的 prefill 只要 3.8 秒。对 decode 阶段，上下文并行的收益有限，主战场在 prefill——这与第 4 章的结论一脉相承：长上下文的 prefill 是集群里最"重"的计算，值得为它单独调度。
 
-第二条是**分级缓存（Hierarchical KV Caching）**：把 KV 按热度分布到 GPU 显存（L1）、主机内存（L2）与远端存储（L3），前缀命中时从最近的层级加载，避免整段重算：
+第二条是分级缓存（Hierarchical KV Caching）：把 KV 按热度分布到 GPU 显存（L1）、主机内存（L2）与远端存储（L3），前缀命中时从最近的层级加载，避免整段重算：
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -451,7 +451,7 @@ graph LR
     L3 -->|"未命中"| PREFILL["完整 Prefill 计算"]
 ```
 
-Strata（arXiv 2508.18572）用 GPU 辅助 I/O 解决分页布局下的碎片化读盘，配合缓存感知调度，长上下文基准上相对 vLLM+LMCache 最多降低 5 倍 TTFT、相对 TensorRT-LLM 快 3.75 倍；ShadowKV 则把低秩 key 留在显存、value 换到 CPU，A100 上把 batch 放大 6 倍、吞吐提升 3 倍。这些数字印证了一个判断：**长上下文的成本大头已经从"算"转移到"存与取"**，服务层的缓存工程正在吃掉原本属于架构层的红利。
+Strata（arXiv 2508.18572）用 GPU 辅助 I/O 解决分页布局下的碎片化读盘，配合缓存感知调度，长上下文基准上相对 vLLM+LMCache 最多降低 5 倍 TTFT、相对 TensorRT-LLM 快 3.75 倍；ShadowKV 则把低秩 key 留在显存、value 换到 CPU，A100 上把 batch 放大 6 倍、吞吐提升 3 倍。这些数字印证了一个判断：长上下文的成本大头已经从"算"转移到"存与取"，服务层的缓存工程正在吃掉原本属于架构层的红利。
 
 还有一条互动值得单独挑出来说：长上下文与 PD 分离是一对天然的搭档。长请求的 prefill 极重，把它赶进独立的 prefill 池，decode 池就能保住 TPOT 的确定性；而 decode 侧拿到的是已经完整计算好的 KV，长上下文的 decode 虽然访存压力大，但至少不再被新来的长 prefill 打断。反过来，长上下文也让 KV 传输的体积变大，PD 分离原本"数十到数百毫秒"的传输账单被同步放大——这就是为什么长上下文服务化与 PD 分离通常要一起规划：分离解决阶段干扰，分级缓存解决传输与容量，上下文并行解决单次 prefill 的墙钟时间，三者缺一不可。这条线的机制细节（稀疏注意力、RoPE 外推等）与 [[08 长上下文与多模态——技术前沿]] 分工，本篇只讲服务化这一半。
 
@@ -459,7 +459,7 @@ Strata（arXiv 2508.18572）用 GPU 辅助 I/O 解决分页布局下的碎片化
 
 2025 年前后，FP8 事实上成为新一代推理的默认精度，这既是硬件驱动的，也是服务化的需求。Hopper 一代在 H100 上提供约 2 PFLOP/s 的 FP8 算力，Blackwell 的 B200 提升到约 5 PFLOP/s，同时权重与 KV Cache 各省一半显存——对访存密集的 decode 与显存紧张的 KV 池，这是双重利好。DeepSeek 官方推理系统即采用 FP8 权重部署，DeepL 也把 FP8 训练出的模型直接用 TensorRT-LLM 跑进生产，vLLM 从 v0.7.1 起为 DeepSeek 提供 FP8 kernel 与 KV Cache FP8 量化。
 
-但 FP8 有一个容易被忽视的工程性质：**它更像一种量化格式，而非标准的数值表示**。FP8 需要共享缩放因子（shared scale），E4M3 与 E5M2 两种子格式在不同硬件上的缩放与累加方式并不一致，跨硬件、跨框架的"FP8"可能不是同一个东西——这给可移植性埋了坑。实践上的建议是：先在真实负载上做质量回归（FP8 对事实性知识的损伤通常大于对推理能力的损伤，这在前一章已讨论），再决定是否全线切 FP8；而 KV Cache 的 FP8 量化因为只影响注意力数值精度，一般比权重的 FP8 量化更安全，可以先行。FP8 的收益上限由"访存密集程度"决定——decode 阶段收益最大、prefill 次之，而真正吃掉 FP8 红利的，是那些能把 batch 拉满的高并发服务。
+但 FP8 有一个容易被忽视的工程性质：它更像一种量化格式，而非标准的数值表示。FP8 需要共享缩放因子（shared scale），E4M3 与 E5M2 两种子格式在不同硬件上的缩放与累加方式并不一致，跨硬件、跨框架的"FP8"可能不是同一个东西——这给可移植性埋了坑。实践上的建议是：先在真实负载上做质量回归（FP8 对事实性知识的损伤通常大于对推理能力的损伤，这在前一章已讨论），再决定是否全线切 FP8；而 KV Cache 的 FP8 量化因为只影响注意力数值精度，一般比权重的 FP8 量化更安全，可以先行。FP8 的收益上限由"访存密集程度"决定——decode 阶段收益最大、prefill 次之，而真正吃掉 FP8 红利的，是那些能把 batch 拉满的高并发服务。
 
 ---
 
@@ -476,7 +476,7 @@ Strata（arXiv 2508.18572）用 GPU 辅助 I/O 解决分页布局下的碎片化
 
 ### 9.2 本地部署方案
 
-**方案一：llama.cpp + Ollama**
+方案一：llama.cpp + Ollama
 
 最轻量级的本地部署方案。Ollama 封装了 llama.cpp，提供一键安装和 OpenAI 兼容 API：
 
@@ -487,7 +487,7 @@ ollama run llama3:8b
 
 适合个人使用和小团队快速体验。
 
-**方案二：vLLM 容器化部署**
+方案二：vLLM 容器化部署
 
 在企业内部的 GPU 服务器上，使用 Docker 部署 vLLM：
 
@@ -501,7 +501,7 @@ docker run --gpus all \
 
 适合有 GPU 服务器的企业内部服务。
 
-**方案三：Kubernetes + GPU Operator**
+方案三：Kubernetes + GPU Operator
 
 在 Kubernetes 集群中使用 NVIDIA GPU Operator 调度 GPU 资源，部署多实例 vLLM/TensorRT-LLM 服务。这是生产级本地部署的标准方案，支持弹性伸缩、滚动更新、健康检查等企业级特性。
 
@@ -509,7 +509,7 @@ docker run --gpus all \
 
 对于 Mac 用户，Apple Silicon（M1/M2/M3/M4）的统一内存架构是一个独特的优势——CPU 和 GPU 共享同一块内存，好比一家人合租一间大客厅，客厅（内存）够大就能容下更多的"家具"（模型参数）。64GB M3 Max 可以运行 70B 量化模型（GGUF Q4），这在 NVIDIA GPU 上需要至少一块 A100。
 
-llama.cpp 的 Metal 后端充分利用了 Apple Silicon 的 GPU 和神经引擎，在 M3 Max 上可以达到约 15-30 tokens/s 的生成速度（7B Q4 模型）。不过要泼一盆冷水：统一内存的带宽（M3 Max 约 400GB/s 量级）与 H100 的 3.35TB/s 相差一个数量级，**统一内存解决的是"容量问题"，解决不了"带宽问题"**——长上下文的 decode 在 Apple Silicon 上依旧会慢得明显。
+llama.cpp 的 Metal 后端充分利用了 Apple Silicon 的 GPU 和神经引擎，在 M3 Max 上可以达到约 15-30 tokens/s 的生成速度（7B Q4 模型）。不过要泼一盆冷水：统一内存的带宽（M3 Max 约 400GB/s 量级）与 H100 的 3.35TB/s 相差一个数量级，统一内存解决的是"容量问题"，解决不了"带宽问题"——长上下文的 decode 在 Apple Silicon 上依旧会慢得明显。
 
 ---
 
@@ -529,7 +529,7 @@ llama.cpp 的 Metal 后端充分利用了 Apple Silicon 的 GPU 和神经引擎�
 
 ### 10.2 部署是一条权衡曲线
 
-把全篇的线索收拢起来，可以看到 LLM Serving 的演进其实是一条清晰的权衡曲线：连续批处理解决了"静态 batching 的空转"，PagedAttention 解决了"预分配显存的浪费"，PD 分离解决了"prefill 与 decode 的相互干扰"，分级缓存解决的是"KV 显存的天花板"，而每一次解决都以引入一层新的复杂度为代价——调度语义更复杂、网络更依赖、运维翻倍。这正是分布式系统里"复杂性不会消失只会转移"的又一注脚：**没有放之四海皆准的部署方案，只有与你的负载画像、硬件禀赋、团队能力对齐的方案**。笔者的建议是把第 2 章的选型矩阵当作起点而非终点，把第 4 章的规模判断当作扩集群的闸门，再让第 7 章的指标持续校准每一次投入——架构是演进出来的，不是选出来的。
+把全篇的线索收拢起来，可以看到 LLM Serving 的演进其实是一条清晰的权衡曲线：连续批处理解决了"静态 batching 的空转"，PagedAttention 解决了"预分配显存的浪费"，PD 分离解决了"prefill 与 decode 的相互干扰"，分级缓存解决的是"KV 显存的天花板"，而每一次解决都以引入一层新的复杂度为代价——调度语义更复杂、网络更依赖、运维翻倍。这正是分布式系统里"复杂性不会消失只会转移"的又一注脚：没有放之四海皆准的部署方案，只有与你的负载画像、硬件禀赋、团队能力对齐的方案。笔者的建议是把第 2 章的选型矩阵当作起点而非终点，把第 4 章的规模判断当作扩集群的闸门，再让第 7 章的指标持续校准每一次投入——架构是演进出来的，不是选出来的。
 
 ### 10.3 下一步
 

@@ -20,7 +20,7 @@ aliases: [PG 状态机, Peering, Recovery, Backfill, 数据一致性, 副本策�
 
 在 [[中间件/Ceph/01 Ceph 全局架构——RADOS、CRUSH 与三大存储接口|01 架构篇]] 中已经介绍过，PG 是 RADOS 的中间逻辑层：对象先映射到 PG，PG 再通过 CRUSH 映射到 OSD。
 
-PG 的引入不仅是为了减少元数据量（将 N 亿对象映射问题降维为几千 PG 的管理问题），更重要的是：**PG 是数据一致性管理的最小单元**。
+PG 的引入不仅是为了减少元数据量（将 N 亿对象映射问题降维为几千 PG 的管理问题），更重要的是：PG 是数据一致性管理的最小单元。
 
 一个 PG 的所有对象，被分配到同一组 OSD 上（Primary + Replica）。一致性保证、故障检测、数据恢复，都以 PG 为粒度进行：
 
@@ -79,10 +79,10 @@ PG 在正常运行和故障恢复过程中，会经历多种状态，最重要�
 
 | 状态 | 含义 | 是否影响读写 | 处理建议 |
 | :--- | :--- | :---: | :--- |
-| **active+clean** | 完全健康 | 否 | 正常 |
-| **active+degraded** | 有对象副本不足，恢复中 | 读写正常 | 等待恢复，监控进度 |
-| **active+undersized** | PG 的实际 OSD 数少于 size 配置 | 读写正常 | 检查 OSD 是否足够 |
-| **active+remapped** | CRUSH 计算出新的 OSD 映射，迁移中 | 读写正常 | 等待 Backfill 完成 |
+| active+clean | 完全健康 | 否 | 正常 |
+| active+degraded | 有对象副本不足，恢复中 | 读写正常 | 等待恢复，监控进度 |
+| active+undersized | PG 的实际 OSD 数少于 size 配置 | 读写正常 | 检查 OSD 是否足够 |
+| active+remapped | CRUSH 计算出新的 OSD 映射，迁移中 | 读写正常 | 等待 Backfill 完成 |
 | **peering** | PG 正在协商状态，短暂不可用 | 暂时不可用 | 等待 Peering 完成（通常几秒） |
 | **stale** | PG 的 Primary 长时间未上报状态 | 不可用 | 检查 Primary OSD 是否宕机 |
 | **inconsistent** | Scrub 发现副本间数据不一致 | 读写正常（但数据有问题） | 立即执行 `ceph pg repair` |
@@ -96,23 +96,23 @@ PG 在正常运行和故障恢复过程中，会经历多种状态，最重要�
 | :--- | :--- | :--- | :--- |
 | **active** | Peering 完成，Primary 可服务读写 | 正常运行 | 正常 |
 | **clean** | 所有副本数达标且经过校验，无多余副本 | 正常运行 | 正常 |
-| **degraded** | 部分对象副本数不足 size，但 PG 仍可服务 | OSD 故障、OSD 被 out、写入尚未复制完 | 关注（持续不收敛则告警） |
+| degraded | 部分对象副本数不足 size，但 PG 仍可服务 | OSD 故障、OSD 被 out、写入尚未复制完 | 关注（持续不收敛则告警） |
 | **undersized** | acting set 成员数少于池 size | OSD down 未被替换、池 size 调大后未补齐 | 关注 |
 | **remapped** | 数据正从旧 acting set 向 CRUSH 新算出的位置迁移 | 扩容、缩容、CRUSH map 变更、OSD 换盘 | 关注 |
 | **recovering** | 正在基于 PG log 做增量恢复 | OSD 短暂 down 后回归 | 关注 |
-| **recovery_wait** | 恢复任务已就绪，在排队等并发配额 | 恢复限速参数压得太低、恢复量太大 | 关注（长期不动则告警） |
-| **backfill_wait** | 回填已排程，等待开始 | 回填并发受限、按优先级排队 | 关注 |
+| recovery_wait | 恢复任务已就绪，在排队等并发配额 | 恢复限速参数压得太低、恢复量太大 | 关注（长期不动则告警） |
+| backfill_wait | 回填已排程，等待开始 | 回填并发受限、按优先级排队 | 关注 |
 | **backfilling** | 回填正在进行 | 扩容、换盘、remapped 迁移 | 关注 |
-| **backfill_toofull** | 回填目标盘接近 backfillfull 水位，拒绝写入 | 容量触顶、CRUSH 权重倾斜 | 告警 |
-| **backfill_unfound** | 回填发现无法定位来源的对象 | 极端故障序列、快照克隆链断裂 | 告警（需人工裁决） |
-| **peering** | 成员间正在对齐 PG log 与元数据 | OSD map 变更、OSD 重启 | 正常（秒级）；持续数分钟即告警 |
-| **activating / activating+peered** | Peering 完成，正在广播日志、等待激活 | 大规模 Peering 后的收尾 | 关注 |
-| **stale** | Primary 超过阈值未向 Monitor 上报 | Primary 宕机、网络分区、负载过高卡死 | 告警（大面积 stale 为紧急） |
+| backfill_toofull | 回填目标盘接近 backfillfull 水位，拒绝写入 | 容量触顶、CRUSH 权重倾斜 | 告警 |
+| backfill_unfound | 回填发现无法定位来源的对象 | 极端故障序列、快照克隆链断裂 | 告警（需人工裁决） |
+| peering | 成员间正在对齐 PG log 与元数据 | OSD map 变更、OSD 重启 | 正常（秒级）；持续数分钟即告警 |
+| activating / activating+peered | Peering 完成，正在广播日志、等待激活 | 大规模 Peering 后的收尾 | 关注 |
+| stale | Primary 超过阈值未向 Monitor 上报 | Primary 宕机、网络分区、负载过高卡死 | 告警（大面积 stale 为紧急） |
 | **down** | PG 当前没有 Primary 可用 | acting set 全部或关键成员 down | 紧急 |
-| **incomplete** | 无法凑齐足够 OSD 重建权威历史 | 故障叠加、min_size 以下、log 断裂 | 紧急 |
-| **scrubbing / deep-scrubbing** | 正在校验副本元数据或数据 | 周期性 Scrub 调度 | 正常 |
-| **snaptrim / snaptrim_wait** | 正在修剪快照引用的废弃对象 | 快照删除后的后台清理 | 正常（堆积过多则关注） |
-| **inconsistent** | Scrub 发现副本间不一致 | 静默损坏、历史写入缺陷 | 告警（`ceph pg repair`） |
+| incomplete | 无法凑齐足够 OSD 重建权威历史 | 故障叠加、min_size 以下、log 断裂 | 紧急 |
+| scrubbing / deep-scrubbing | 正在校验副本元数据或数据 | 周期性 Scrub 调度 | 正常 |
+| snaptrim / snaptrim_wait | 正在修剪快照引用的废弃对象 | 快照删除后的后台清理 | 正常（堆积过多则关注） |
+| inconsistent | Scrub 发现副本间不一致 | 静默损坏、历史写入缺陷 | 告警（`ceph pg repair`） |
 | **unfound** | 存在无法定位来源的对象 | 与 backfill_unfound 同源 | 告警 |
 
 读这张表的关键不是背，而是建立"判级→动作"的条件反射：正常与关注档交给自动化（监控采集、等待自愈），告警档才值得人介入，紧急档意味着数据正在裸奔。譬如同样是 degraded，恢复进度条在动就是关注档，卡在 `backfill_toofull` 一小时不动就是告警档——判级看的是趋势与组合，不是单个词。
@@ -200,12 +200,12 @@ sequenceDiagram
 
 **详细步骤**：
 
-1. **客户端发送写请求到 Primary OSD**（Primary 由 CRUSH 计算，通常是 OSD 列表的第一个）
-2. **Primary 并发转发写请求到所有 Replica OSD**（不串行，并行发送）
-3. **Replica OSD 将数据写入本地 BlueStore，返回 ACK**
-4. **Primary 等待所有 Replica 的 ACK**
-5. **Primary 将数据写入本地**，同时更新 PG log（记录这次操作）
-6. **Primary 返回写成功给客户端**
+1. 客户端发送写请求到 Primary OSD（Primary 由 CRUSH 计算，通常是 OSD 列表的第一个）
+2. Primary 并发转发写请求到所有 Replica OSD（不串行，并行发送）
+3. Replica OSD 将数据写入本地 BlueStore，返回 ACK
+4. Primary 等待所有 Replica 的 ACK
+5. Primary 将数据写入本地，同时更新 PG log（记录这次操作）
+6. Primary 返回写成功给客户端
 
 这个流程保证了**强一致性**：客户端收到成功响应时，数据已经写入所有副本（Primary + 所有 Replica）。如果任何一个 OSD 写入失败，Primary 不会返回成功，写操作对客户端不可见。官方文档对此有一句精确的表述：Ceph 不会在 Acting Set 中每个 OSD 都持久化该写操作之前，向客户端确认写入——这正是 Peering 时能够重建权威历史的前提，第 4 章会回到这句话。
 
@@ -216,9 +216,9 @@ sequenceDiagram
 
 RADOS 写操作支持两种 ACK 语义：
 
-**Journal ACK（默认）**：数据写入 BlueStore 的 WAL（对 HDD 来说就是 journal）后即返回 ACK。数据此时持久化到磁盘（WAL），但可能还没有最终写到对象文件（BlueStore 的大写路径是异步的）。这是默认行为，提供持久化保证。
+Journal ACK（默认）：数据写入 BlueStore 的 WAL（对 HDD 来说就是 journal）后即返回 ACK。数据此时持久化到磁盘（WAL），但可能还没有最终写到对象文件（BlueStore 的大写路径是异步的）。这是默认行为，提供持久化保证。
 
-**Full Disk ACK**：数据完全写入 BlueStore 的数据区域后才返回 ACK。比 Journal ACK 延迟更高，但对应数据已经完全落盘。
+Full Disk ACK：数据完全写入 BlueStore 的数据区域后才返回 ACK。比 Journal ACK 延迟更高，但对应数据已经完全落盘。
 
 对于大多数场景，Journal ACK 已经足够安全——数据在 WAL 中持久化，即使 OSD 崩溃重启，WAL 会在启动时自动回放。
 
@@ -240,11 +240,11 @@ PG log 的保留量由两个参数控制：`osd_min_pg_log_entries`（默认 300
 
 **阻塞窗口**：OSD map 变更触发 Peering 后，受影响的 PG 进入 peering 状态，此期间 PG 无法服务，客户端的读写请求在 Primary 侧排队等待。客户端并不会立刻收到错误——librados 会把 op 挂起等待，直到 PG 恢复 active 或触及超时，而客户端侧的 `rados_osd_op_timeout` 默认为 0，即无限等待。这就是故障瞬间业务表现为"IO hang 几秒"而不是"立刻报错"的原因，也是 Kubernetes CSI 场景里 Pod 卡在 IO 上、容器却显示 Running 的原因——存储层没有返回错误，上层自然无从感知。Peering 通常几秒到数十秒完成，超过分钟级就该去查 OSD 日志而不是继续等。
 
-**放行时机**：Primary 完成权威历史裁决、向所有 Replica 发出 Activate 之后，PG 立刻恢复服务——注意，此时副本往往还没补齐，PG 仍处于 degraded 甚至 remapped 状态。换句话说，**放行的条件是"协商一致"，而不是"数据齐全"**。这是 Ceph 可用性设计的关键一笔：先让业务继续跑，恢复在后台慢慢做。
+**放行时机**：Primary 完成权威历史裁决、向所有 Replica 发出 Activate 之后，PG 立刻恢复服务——注意，此时副本往往还没补齐，PG 仍处于 degraded 甚至 remapped 状态。换句话说，放行的条件是"协商一致"，而不是"数据齐全"。这是 Ceph 可用性设计的关键一笔：先让业务继续跑，恢复在后台慢慢做。
 
 **降级写的边界**：恢复期间的新写入能不能成功，取决于池的 min_size（默认为 `size - size/2`，size=3 时即 2）。只要在岗副本数不低于 min_size，写入照常确认；低于 min_size，写入会被拒绝，宁可让业务报错也不放松一致性。不过副本池与 EC 池在这条边界上的表现差异很大，下一节展开。
 
-**remapped 的过渡期**：CRUSH 重算出新位置后，数据还没搬过去，此时旧 acting set 会继续顶班服务（老 Primary 临时上岗），直到 Backfill 完成才切换到新位置。客户端对此无感，只是请求路径多了一层转发。
+remapped 的过渡期：CRUSH 重算出新位置后，数据还没搬过去，此时旧 acting set 会继续顶班服务（老 Primary 临时上岗），直到 Backfill 完成才切换到新位置。客户端对此无感，只是请求路径多了一层转发。
 
 ### 3.5 副本池与 EC 池写路径差异
 
@@ -301,27 +301,27 @@ ceph pg map 2.1f
 
 ### 4.3 primary 选举规则与 pg_temp
 
-**Primary 的产生规则**朴素得出人意料：acting set 的第一个成员就是 Primary，由它协调 Peering、接受客户端写、向 Replica 转发子操作。CRUSH 在生成 up set 时会尽量把"适合当 Primary"的 OSD 排在首位（`primary affinity` 权重可以人工微调某 OSD 被选为 Primary 的概率），所以正常情况下 Primary 既确定又稳定。
+Primary 的产生规则朴素得出人意料：acting set 的第一个成员就是 Primary，由它协调 Peering、接受客户端写、向 Replica 转发子操作。CRUSH 在生成 up set 时会尽量把"适合当 Primary"的 OSD 排在首位（`primary affinity` 权重可以人工微调某 OSD 被选为 Primary 的概率），所以正常情况下 Primary 既确定又稳定。
 
 但"应然"的 Primary 未必随时可用。譬如 CRUSH 算出的新 Primary 是一块刚加入集群的空盘，它既没有数据也没完成 Peering，此时若强行让它上岗，这个 PG 的 IO 就得干等。pg_temp 就是为这种时刻准备的机制：Monitor 在 OSDMap 里为该 PG 记录一份临时 acting set，让旧名单里状态最好的 OSD 继续担任 Primary，IO 不中断；等新 OSD 完成 Backfill、具备上岗条件后，临时名单作废，Primary 平滑切回 CRUSH 的"应然"人选。你在 `ceph pg map` 里看到 up 与 acting 不一致，多半就是 pg_temp 在起作用。
 
-还有一个不起眼但关乎数据安全的细节：**up_thru**。Primary 完成 Peering 之前，必须先让 Monitor 在 OSDMap 里记下"我存活到了第 N 个 epoch"。这个登记是为了防一种刁钻的故障序列——acting set 依次经历 [A,B] → [A] → 短暂空缺 → [B]，如果 B 重启后直接以旧历史上岗，可能把一段从未完成 Peering 的写入历史当成权威。up_thru 登记让 Monitor 能够识别"哪些历史 epoch 的 acting set 从未真正完成过协商"，从而把它们排除在权威历史的候选之外。一句话总结：**Primary 不是自封的，要过 Monitor 的登记才算数**。
+还有一个不起眼但关乎数据安全的细节：**up_thru**。Primary 完成 Peering 之前，必须先让 Monitor 在 OSDMap 里记下"我存活到了第 N 个 epoch"。这个登记是为了防一种刁钻的故障序列——acting set 依次经历 [A,B] → [A] → 短暂空缺 → [B]，如果 B 重启后直接以旧历史上岗，可能把一段从未完成 Peering 的写入历史当成权威。up_thru 登记让 Monitor 能够识别"哪些历史 epoch 的 acting set 从未真正完成过协商"，从而把它们排除在权威历史的候选之外。一句话总结：Primary 不是自封的，要过 Monitor 的登记才算数。
 
 ### 4.4 Peering 的完整流程
 
-**Step 1：Monitor 通知**
+Step 1：Monitor 通知
 
 当某个 OSD 故障（心跳超时），Monitor 将其标记为 `down`，更新 OSD Map，并通知所有相关 OSD 的 Primary。
 
-**Step 2：Primary 选举**
+Step 2：Primary 选举
 
 如果 Primary OSD 本身故障，该 PG 没有 Primary 了。Monitor 根据新的 OSD Map，指定 Acting Set 中第一个存活的 OSD 作为新 Primary（必要时借助 pg_temp 过渡）。
 
-**Step 3：Primary 收集 PG Info**
+Step 3：Primary 收集 PG Info
 
 新的 Primary 向 Acting Set 中的所有 Replica 发送 `Query` 请求，收集各 Replica 上的 PG 状态信息（最新版本号、PG log 范围、last_epoch_started 等元数据）。任何 OSD 之间的 PG 通信都携带这份 PG Info，因此每个参与者对"这个 PG 至少进行到哪一步"都有下界认知。
 
-**Step 4：确定权威历史（Authoritative History）**
+Step 4：确定权威历史（Authoritative History）
 
 Primary 基于收集到的信息，确定哪些写操作是"已提交"的（在多数 OSD 上都有记录），哪些是"未提交"的（只在少数 OSD 上），构造出一份完整且全序的操作历史——只要按序重放，就能把任何一份副本补齐到最新。这个步骤是 Peering 最复杂的部分：它需要处理各种场景，如之前的 Primary 在写操作期间崩溃，导致部分 Replica 收到了写入而其他没有；对收到"分叉写"（divergent write）的副本，未提交的操作会被回滚。3.1 节那句"所有在岗 OSD 持久化后才向客户端确认"在这里兑现了价值——正因为确认门槛足够高，权威历史才总能从至少一个存活副本的 log 里完整重建。
 
@@ -408,7 +408,7 @@ ceph osd unset norecover
 | `osd_recovery_max_single_start` | 1 | 恢复已活跃时新启动的 op 数 | — | — |
 | `osd_backfill_scan_min/max` | 64 / 512 | 回填扫描的每批对象数上下限 | 海量小对象场景调大批次 | 扫描批次变大，瞬时 IO 更陡 |
 
-调优的思路可以归纳成一句话：**用"节奏"换"体验"，用"窗口"换"安全"**。默认值是保守的——每 OSD 同时 1 个回填、恢复优先级 3 对客户端 63，等于明确宣告恢复给业务让路。如果你的集群在深夜扩容、业务无感是首要目标，可以临时把 `osd_max_backfills` 调到 2-4、`osd_recovery_op_priority` 调高，天亮前改回来；如果故障发生在业务高峰，则反过来，宁可让恢复慢一点。mClock 调度器启用时，这套参数大多被 mClock 配置接管（需 `osd_mclock_override_recovery_settings` 才能手动覆盖），调优前先确认自己用的是哪套调度器。
+调优的思路可以归纳成一句话：用"节奏"换"体验"，用"窗口"换"安全"。默认值是保守的——每 OSD 同时 1 个回填、恢复优先级 3 对客户端 63，等于明确宣告恢复给业务让路。如果你的集群在深夜扩容、业务无感是首要目标，可以临时把 `osd_max_backfills` 调到 2-4、`osd_recovery_op_priority` 调高，天亮前改回来；如果故障发生在业务高峰，则反过来，宁可让恢复慢一点。mClock 调度器启用时，这套参数大多被 mClock 配置接管（需 `osd_mclock_override_recovery_settings` 才能手动覆盖），调优前先确认自己用的是哪套调度器。
 
 ### 5.5 backfillfull 与 full ratio 的触发链
 
@@ -439,7 +439,7 @@ graph LR
     class E safe
 ```
 
-值得注意的是，这三个比例在集群创建时写入 OSDMap，之后要用 `ceph osd set-nearfull-ratio`、`ceph osd set-backfillfull-ratio`、`ceph osd set-full-ratio` 修改——改配置文件里的同名参数是不生效的，这是新手常踩的暗坑。
+这三个比例在集群创建时写入 OSDMap，之后要用 `ceph osd set-nearfull-ratio`、`ceph osd set-backfillfull-ratio`、`ceph osd set-full-ratio` 修改——改配置文件里的同名参数是不生效的，这是新手常踩的暗坑。
 
 处置顺序上，笔者的建议是先查倾斜再加容量：`ceph osd tree` 里常见某些盘权重配错导致局部先满，修正 CRUSH weight 就能释放空间；确属总量不足，则删数据、降副本、扩盘按序评估。直接调高 full ratio 是最不该先做的动作——那相当于把刹车垫拆了继续开，水位线告警的全部意义就在于留出处置窗口。
 
@@ -451,7 +451,7 @@ graph LR
 2. **remapped 双跳**：pg_temp 过渡期间，请求先到旧 acting set 再转发，路径变长，延迟小幅上升，直到 Backfill 完成。
 3. **资源争抢**：恢复的读盘、写盘、网络传输与业务 IO 共享同一批磁盘与网卡。WPQ 优先级默认偏向客户端 op（63 对 3），`osd_recovery_sleep` 再插入强制间隙，但 HDD 的物理带宽就那么多，恢复高峰期延迟翻倍是常态而非异常。
 4. **EC 降级读放大**：EC 池缺分片期间，命中缺失对象的读请求要读 K 个分片在线重建，读延迟与带宽开销同步放大。
-5. **backfill_toofull 停滞**：恢复卡死不推进，降级窗口拉长，期间任何一次二次故障都在消耗剩余冗余——这是最危险的一条路径，因为它不表现为"慢"，而表现为"风险在积累"。
+5. backfill_toofull 停滞：恢复卡死不推进，降级窗口拉长，期间任何一次二次故障都在消耗剩余冗余——这是最危险的一条路径，因为它不表现为"慢"，而表现为"风险在积累"。
 
 观测这三条路径的入口都在 `ceph -s`：recovery io 行显示恢复速率，slow ops 与 `ceph daemon osd.N perf dump` 里的 op 队列暴露争抢程度，`ceph pg dump` 里各 PG 的状态串则告诉你恢复卡在哪一步。恢复调优没有免费午餐——调快恢复是拿业务延迟换冗余恢复时间，调慢恢复是拿冗余风险换业务体验，两个方向都有代价，取舍依据只能是你的冗余水位与业务敏感度。
 
@@ -493,8 +493,8 @@ rbd    6.1T                3.0   82T           0.223                  256     51
 
 autoscaler 计算目标 PG 数，需要先知道"这个池预期占多少容量"，有两条输入路径：
 
-- **target_size（绝对值）**：直接声明池的预期数据量，如 `ceph osd pool set foo target_size_bytes 100G`。
-- **target_size_ratio（相对占比）**：声明这个池占集群总容量的预期比例，autoscaler 在所有设了 ratio 的池之间归一化（四个池都设 1.0，各自 effective ratio 就是 0.25）。两者同时设置时 ratio 优先。
+- target_size（绝对值）：直接声明池的预期数据量，如 `ceph osd pool set foo target_size_bytes 100G`。
+- target_size_ratio（相对占比）：声明这个池占集群总容量的预期比例，autoscaler 在所有设了 ratio 的池之间归一化（四个池都设 1.0，各自 effective ratio 就是 0.25）。两者同时设置时 ratio 优先。
 
 以单池集群为例，计算过程就是 6.5 节公式的直接套用：200 块 OSD、副本数 3，目标 PG 数 = 200 × 100 / 3 ≈ 6667，向上取 2 的幂得 8192。autoscaler 的全局目标由 `mon_target_pg_per_osd`（默认 100）控制，按池的 target ratio 把总 PG 配额分摊到各池，且只在当前值与建议值差距超过因子 3 时才动手——这个保守系数避免了频繁拆分引发的反复迁移。`ceph osd pool autoscale-status` 的输出里，TARGET RATIO、EFFECTIVE RATIO、NEW PG_NUM 三列就是这条计算链路的直接投影，BIAS 列则留给你手工修正（譬如某个池的访问模式明显偏热，可以调高 bias 多分一些 PG）。
 
@@ -523,7 +523,7 @@ Total PGs = (OSD 数 × 100) / 池 size
 
 **上限来自元数据与故障放大**。每 OSD 为每个 PG 保留元数据，PG 数翻倍意味着常驻内存与 Peering 工作量翻倍；一块 OSD 故障时，它承载的几百个 PG 要同时重新 Peering，这个"Peering 风暴"的规模正比于 PG 总数，也是 MON 负载的主要来源。这正是 6.1 节 overdose 保护把单 OSD 上限压在 200-250 区间的动机——超过硬上限后 OSD 拒绝创建新 PG，用报错阻止你继续加码。
 
-把公式、区间与上限合起来看，"每 OSD 100-200 PG"的本质是一个三边权衡：**分布均匀性要求 PG 足够多，恢复与元数据开销要求 PG 足够少，100-200 是两者在常见硬件上的平衡带**。你的集群若以大容量 HDD 为主、单盘 TB 级，可以偏向区间下限；若 SSD 数量多、单盘容量小，偏向区间上限。EC 池代入公式时注意 size 取 K+M——同样是 200 块 OSD，4+2 的 EC 池算出来是 200 × 100 / 6 ≈ 3333，取 2 的幂为 4096，只有副本池的一半多，这正是 EC 节省的不只是空间，还有每 PG 的协商开销。最后提醒一句：autoscaler 按容量比例分摊 PG，但不知道你的负载热点——它算得对"容量"，算不了"热度"，热点池仍需要你用 target_size_ratio 或 bias 表达人工判断。
+把公式、区间与上限合起来看，"每 OSD 100-200 PG"的本质是一个三边权衡：分布均匀性要求 PG 足够多，恢复与元数据开销要求 PG 足够少，100-200 是两者在常见硬件上的平衡带。你的集群若以大容量 HDD 为主、单盘 TB 级，可以偏向区间下限；若 SSD 数量多、单盘容量小，偏向区间上限。EC 池代入公式时注意 size 取 K+M——同样是 200 块 OSD，4+2 的 EC 池算出来是 200 × 100 / 6 ≈ 3333，取 2 的幂为 4096，只有副本池的一半多，这正是 EC 节省的不只是空间，还有每 PG 的协商开销。最后提醒一句：autoscaler 按容量比例分摊 PG，但不知道你的负载热点——它算得对"容量"，算不了"热度"，热点池仍需要你用 target_size_ratio 或 bias 表达人工判断。
 
 ---
 
@@ -534,11 +534,11 @@ PG 是 Ceph 数据一致性体系的枢纽：
 - **写操作**通过 Primary-Replica 协议确保所有副本同步写入，强一致性
 - **故障感知**由 Monitor 的 OSD Map 更新驱动，以 PG 为粒度触发 Peering
 - **数据恢复**根据 PG log 是否完整，走 Recovery（增量高效）或 Backfill（全量）路径
-- **Scrub/Deep Scrub** 主动检测数据损坏，配合 Checksum 实现端到端完整性保护
+- Scrub/Deep Scrub 主动检测数据损坏，配合 Checksum 实现端到端完整性保护
 
 在原有四条主线之外，本文补齐了三块运维拼图。**状态词汇表**是读懂数据面的前提——状态是可组合的位，判级看组合与趋势，正常与关注档交给自动化，人才出手在告警与紧急档。**协议细节**上，Peering 只对齐账本、恢复只补货物，副本池与 EC 池在降级写与恢复成本上的差异，决定了"哪些池敢用 EC"这个选型问题的答案。**恢复限速**是一组四类旋钮的权衡题，`backfill_toofull` 的背后是 0.85/0.90/0.95 三条水位线的滑坡，处置要趁早、调阈值要慎重。**pg_num 规划**则是新手第一坑，autoscaler 把"算对"的问题自动化了，但"算好之后何时动、动多快"的分寸仍在运维手里。
 
-这套机制的设计目标是：**只要多数副本存活，写入已确认的数据就不会丢失，且系统能够在不需要人工干预的情况下自动恢复到健康状态**。但"自动"不等于"免看"——恢复速度与业务影响之间的每一次取舍，冗余窗口的长短，pg_num 的规划偏差，最终都以 PG 状态串的形式呈现在你面前。复杂性不会消失，只会转移：Ceph 把一致性的复杂性从应用转移到了集群自身，而读懂状态机，就是接住这份复杂性的第一步。至于副本对齐之后如何主动发现静默损坏，那是校验体系的职责，我们下一篇再谈。
+这套机制的设计目标是：只要多数副本存活，写入已确认的数据就不会丢失，且系统能够在不需要人工干预的情况下自动恢复到健康状态。但"自动"不等于"免看"——恢复速度与业务影响之间的每一次取舍，冗余窗口的长短，pg_num 的规划偏差，最终都以 PG 状态串的形式呈现在你面前。复杂性不会消失，只会转移：Ceph 把一致性的复杂性从应用转移到了集群自身，而读懂状态机，就是接住这份复杂性的第一步。至于副本对齐之后如何主动发现静默损坏，那是校验体系的职责，我们下一篇再谈。
 
 ---
 

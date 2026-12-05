@@ -10,7 +10,7 @@ aliases: []
 
 **摘要：**
 
-授权回答"这个已认证的身份能做什么"。RBAC（Role-Based Access Control，基于角色的访问控制）在 2017 年 Kubernetes 1.8 进入 GA 之后取代 ABAC 成为事实标准，靠的不是表达力，恰恰是它放弃表达力：只保留"把一组权限打成角色、把角色绑给主体"这一条语义。后果是**权限纯加法、没有 deny 规则**——管理员永远不能用一条配置"收回"权限，只能靠不授予、删绑定、改归属来收缩；任何一次"当时的最小权限"都会漂移成"现在的过度授权"。所以本篇不再重讲 Role 字段怎么填（机制推导见 [[云原生/Kubernetes/Kubernetes架构深度剖析/05 认证、授权与准入控制：K8s 的安全三级防线]]），而是回答运维现场的两个问题：怎么证明某个主体此刻实际能做什么，怎么判断手里这条权限已经越权。文章依次展开：四种授权器的管辖范围与选型代价，加法模型的三个审计推论，`kubectl auth can-i --list --as=`、`kubectl auth reconcile` 与审计日志反推这三套手段的用法和盲区，四条真实可走的越权路径各自的判据与封堵，外加聚合 ClusterRole 的盲区、默认角色的匿名边界与 ServiceAccount 的最小权限落地。
+授权回答"这个已认证的身份能做什么"。RBAC（Role-Based Access Control，基于角色的访问控制）在 2017 年 Kubernetes 1.8 进入 GA 之后取代 ABAC 成为事实标准，靠的不是表达力，恰恰是它放弃表达力：只保留"把一组权限打成角色、把角色绑给主体"这一条语义。后果是权限纯加法、没有 deny 规则——管理员永远不能用一条配置"收回"权限，只能靠不授予、删绑定、改归属来收缩；任何一次"当时的最小权限"都会漂移成"现在的过度授权"。所以本篇不再重讲 Role 字段怎么填（机制推导见 [[云原生/Kubernetes/Kubernetes架构深度剖析/05 认证、授权与准入控制：K8s 的安全三级防线]]），而是回答运维现场的两个问题：怎么证明某个主体此刻实际能做什么，怎么判断手里这条权限已经越权。文章依次展开：四种授权器的管辖范围与选型代价，加法模型的三个审计推论，`kubectl auth can-i --list --as=`、`kubectl auth reconcile` 与审计日志反推这三套手段的用法和盲区，四条真实可走的越权路径各自的判据与封堵，外加聚合 ClusterRole 的盲区、默认角色的匿名边界与 ServiceAccount 的最小权限落地。
 
 ---
 
@@ -33,7 +33,7 @@ aliases: []
 | **Webhook** | 外部服务返回的 SubjectAccessReview 结果 | 对接企业 IAM、按审批/时间窗授权、跨系统统一策略 | 每个决策一次同步 RPC，失败按拒绝；缓存让撤权有延迟 |
 | **ABAC** | 逐行 JSON 策略文件 | 1.8 之前的历史集群 | 需重启生效、无法通过 API 审计、已不演进；CIS 要求关闭 |
 
-表里最容易被低估的是 Node 那行最后半句：不启用 NodeRestriction 准入插件，kubelet 仍可改别的节点的 Node 对象、给别的节点上的 Pod 打标签——授权器判请求该不该放行，准入插件判对象内容该不该落库。Webhook 那行的"失败按拒绝"也要点明：用命令行参数配置时它没有失败策略，外部服务超时或返回 5xx 一律按拒绝处理；1.32 稳定的 `--authorization-config` 才把 `failurePolicy` 变成显式选项。**授权 Webhook 的可用性**等于集群 API 的可用性。
+表里最容易被低估的是 Node 那行最后半句：不启用 NodeRestriction 准入插件，kubelet 仍可改别的节点的 Node 对象、给别的节点上的 Pod 打标签——授权器判请求该不该放行，准入插件判对象内容该不该落库。Webhook 那行的"失败按拒绝"也要点明：用命令行参数配置时它没有失败策略，外部服务超时或返回 5xx 一律按拒绝处理；1.32 稳定的 `--authorization-config` 才把 `failurePolicy` 变成显式选项。授权 Webhook 的可用性等于集群 API 的可用性。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -240,8 +240,8 @@ flowchart LR
 
 把权限分成"高危"与"普通"不能靠动词——`get` 看起来最无害，`get secrets` 却是直接读凭据；`create` 看起来中性，`create pods` 却等于拿到整个命名空间的凭据集合。可操作的判据只有三条，命中任何一条就按高危管理：
 
-1. **能不能读到 Secret 内容**：直接读（`get`/`list`/`watch secrets`）、间接读（挂载、exec、以高权限 SA 起 Pod）。
-2. **能不能以任意 ServiceAccount 身份运行代码**：`create pods` 及全部工作负载变体、`create pods/exec`、`create pods/attach`。
+1. 能不能读到 Secret 内容：直接读（`get`/`list`/`watch secrets`）、间接读（挂载、exec、以高权限 SA 起 Pod）。
+2. 能不能以任意 ServiceAccount 身份运行代码：`create pods` 及全部工作负载变体、`create pods/exec`、`create pods/attach`。
 3. **能不能改变"谁能做什么"**：`bind`、`escalate`、创建绑定、改 ClusterRole 的标签、控制准入 Webhook 配置。
 
 第三条杀伤力最大，能一次性把前两条都拿到。官方文档单列了一节"Privilege escalation risks"，入口包括读 Secret、创建工作负载、创建 PersistentVolume（可指定 hostPath）、访问 `nodes/proxy`、`escalate`、`bind`、`impersonate`、创建并批准 CSR、`create serviceaccounts/token`、控制准入 Webhook 配置、修改 Namespace 标签。
@@ -305,7 +305,7 @@ kubectl auth can-i create pods/attach --as=system:serviceaccount:prod:ci-deploye
 kubectl auth can-i get pods --subresource=log --as=system:serviceaccount:prod:ci-deployer -n prod
 ```
 
-这里必须点破一个内置角色的真相：Kubernetes 自带的 `edit` 并不只是"编辑工作负载"。它的规则里包含 `pods/exec`、`pods/attach`、`pods/proxy`、`pods/portforward` 的读写，包含 `secrets` 的读写，还包含 `serviceaccounts` 上的 `impersonate` 与 `serviceaccounts/token` 的 `create`。官方文档的原话是：`edit` "允许访问 Secret 并以命名空间内任意 ServiceAccount 运行 Pod，因此可以用来获取该命名空间内任意 ServiceAccount 的 API 访问级别"。换句话说，把 `edit` 绑给一个开发团队，**等于把这个命名空间的实际 root 交出去**；`view` 是唯一被刻意切成"不含 Secret"的只读边界（但仍含 `pods/log`）。
+这里必须点破一个内置角色的真相：Kubernetes 自带的 `edit` 并不只是"编辑工作负载"。它的规则里包含 `pods/exec`、`pods/attach`、`pods/proxy`、`pods/portforward` 的读写，包含 `secrets` 的读写，还包含 `serviceaccounts` 上的 `impersonate` 与 `serviceaccounts/token` 的 `create`。官方文档的原话是：`edit` "允许访问 Secret 并以命名空间内任意 ServiceAccount 运行 Pod，因此可以用来获取该命名空间内任意 ServiceAccount 的 API 访问级别"。换句话说，把 `edit` 绑给一个开发团队，等于把这个命名空间的实际 root 交出去；`view` 是唯一被刻意切成"不含 Secret"的只读边界（但仍含 `pods/log`）。
 
 还有一条常被漏掉的旁路：`nodes/proxy` 的 `get` 不是只读权限。官方文档明确写着，拥有 `nodes/proxy` 访问权的主体可以调用 kubelet API，对节点上任意 Pod 执行命令、读取日志，而且绕过审计日志与准入控制；这类调用走 WebSocket 的 HTTP GET，因此只需要 `get` 动词授权。内置的 `system:kubelet-api-admin` 正是把 `nodes/proxy` 全权与 `nodes/log`、`nodes/stats`、`nodes/metrics` 一并给出。
 
@@ -351,7 +351,7 @@ rules:
 
 破口二：`escalate` 被授出去。它比 `bind` 更直接——取消了"不能造出比自己更强的角色"这条约束，持有者可以把任意规则写进 Role 再绑给自己。两者叠加时风险相乘：先用 `escalate` 造角色，再用 `bind` 绑出去。
 
-破口三：绑定作用域被误读。`RoleBinding` 的生效范围由**绑定对象自己所在的命名空间**决定，与被绑定主体的命名空间无关；官方那个"在 acme 里 bind 一个 myappnamespace 的 SA"的示例读起来像跨命名空间授权，实际仍只限 acme。反过来 `ClusterRoleBinding` 没有命名空间概念，建出来就全局生效。审计必须按"绑定所在命名空间"归类。
+破口三：绑定作用域被误读。`RoleBinding` 的生效范围由绑定对象自己所在的命名空间决定，与被绑定主体的命名空间无关；官方那个"在 acme 里 bind 一个 myappnamespace 的 SA"的示例读起来像跨命名空间授权，实际仍只限 acme。反过来 `ClusterRoleBinding` 没有命名空间概念，建出来就全局生效。审计必须按"绑定所在命名空间"归类。
 
 还有一层不构成提权、但要盯住的后果：`create rolebindings` 可以做持久化。攻击者不必提升权限，只要把自己已持有的权限绑给一个自己控制的 ServiceAccount，就能在主 token 被吊销之后继续持有同样的访问能力，这类绑定用 can-i 基线 diff 抓比用日志抓更有效。
 
@@ -544,7 +544,7 @@ Pod 里没有 `/var/run/secrets/kubernetes.io/serviceaccount/token` 时，先看
 
 1.22 之前，Pod 里挂的是长期有效的 Secret token，永不过期也不轮换。1.22 起默认走 BoundServiceAccountTokenVolume：kubelet 通过 TokenRequest API 申请短期 token，以 projected volume 形式挂进容器，到期前自动轮换，claim 里除 SA 身份外还绑定 Pod 的 UID 与受众（audience）。1.24 起（1.26 转稳定）不再为每个 SA 自动创建 Secret token，`LegacyServiceAccountTokenNoAutoGeneration` 特性门在 1.27 被移除，行为成为永久默认。
 
-这套变化对审计有两个直接后果。第一，"token 泄漏"的最长可用窗口从"永久"缩成"剩余有效期"，有效期由 TokenRequest 的 `expirationSeconds` 决定（默认 1 小时），上限受 `--service-account-max-token-expiration` 约束。第二，绑定到 Pod 的 token 在 Pod 被删除后立即失效——TokenReview 会校验 claim 里的对象引用（按 UID 匹配）是否还存在，**回收动作从"删 Secret"变成了"删 Pod"**。
+这套变化对审计有两个直接后果。第一，"token 泄漏"的最长可用窗口从"永久"缩成"剩余有效期"，有效期由 TokenRequest 的 `expirationSeconds` 决定（默认 1 小时），上限受 `--service-account-max-token-expiration` 约束。第二，绑定到 Pod 的 token 在 Pod 被删除后立即失效——TokenReview 会校验 claim 里的对象引用（按 UID 匹配）是否还存在，回收动作从"删 Secret"变成了"删 Pod"。
 
 ```bash
 # 为调试签发一个 15 分钟的 token，而不是去翻长期 Secret
@@ -582,13 +582,13 @@ kubectl auth can-i --list --as=system:serviceaccount:prod:ci-deployer -n prod
 
 ### 8.2 四个反例
 
-**反例一：高权限绑给 `default` SA 或 `system:serviceaccounts` 组**。症状是"所有 Pod 都能做某件事"，而且找不到是谁授权的——授权对象是一个组。`system:serviceaccounts` 覆盖集群里所有 ServiceAccount，绑 `view` 就让任意 Pod 能读全集群的非 Secret 资源，绑 `cluster-admin` 就是官方文档里那句"任何能读 Secret 或创建 Pod 的主体都能拿到全集群权限"。修法是换成具体 SA，并在 CI 里禁止 subject 为 `system:serviceaccounts` 的 ClusterRoleBinding。
+反例一：高权限绑给 `default` SA 或 `system:serviceaccounts` 组。症状是"所有 Pod 都能做某件事"，而且找不到是谁授权的——授权对象是一个组。`system:serviceaccounts` 覆盖集群里所有 ServiceAccount，绑 `view` 就让任意 Pod 能读全集群的非 Secret 资源，绑 `cluster-admin` 就是官方文档里那句"任何能读 Secret 或创建 Pod 的主体都能拿到全集群权限"。修法是换成具体 SA，并在 CI 里禁止 subject 为 `system:serviceaccounts` 的 ClusterRoleBinding。
 
-**反例二：`verbs: ["*"]` 配 `resources: ["*"]`**。症状是"新装的 CRD 自动对所有人生效"。机制不在于当下授予了什么，而在于未来：通配符会把集群今后新增的资源、子资源、自定义动词一并纳入，官方文档的原话是"如果新增了资源类型、子资源或自定义动词，通配符条目会自动授予访问权"。修法是拆成明确的资源与动词清单，用 can-i 的快照 diff 监控新增项。
+反例二：`verbs: ["*"]` 配 `resources: ["*"]`。症状是"新装的 CRD 自动对所有人生效"。机制不在于当下授予了什么，而在于未来：通配符会把集群今后新增的资源、子资源、自定义动词一并纳入，官方文档的原话是"如果新增了资源类型、子资源或自定义动词，通配符条目会自动授予访问权"。修法是拆成明确的资源与动词清单，用 can-i 的快照 diff 监控新增项。
 
-**反例三：忽略 RoleBinding 的作用域**。症状有两种：用 Role 想授予 Node 或 PV 这类集群级资源，规则写了但不生效；给 RoleBinding 引用 `cluster-admin`，以为只授了子集，实际在该命名空间内拥有全部权限，包括命名空间对象本身。修法是按"绑定对象 → 所在命名空间 → 被引用角色"三段式读。
+反例三：忽略 RoleBinding 的作用域。症状有两种：用 Role 想授予 Node 或 PV 这类集群级资源，规则写了但不生效；给 RoleBinding 引用 `cluster-admin`，以为只授了子集，实际在该命名空间内拥有全部权限，包括命名空间对象本身。修法是按"绑定对象 → 所在命名空间 → 被引用角色"三段式读。
 
-**反例四：聚合 ClusterRole 被意外扩展**。症状是"没人改过 `admin`，但 `admin` 多了权限"。机制在第 5 章拆过：给任意角色打上聚合标签，规则就进入对应聚合角色，且不需要 `escalate`。修法有三条：标签变更纳入审批；对 `aggregate-to-*` 标签的写入做准入限制；在审计流水线里对 ClusterRole 的 labels 做 diff。
+反例四：聚合 ClusterRole 被意外扩展。症状是"没人改过 `admin`，但 `admin` 多了权限"。机制在第 5 章拆过：给任意角色打上聚合标签，规则就进入对应聚合角色，且不需要 `escalate`。修法有三条：标签变更纳入审批；对 `aggregate-to-*` 标签的写入做准入限制；在审计流水线里对 ClusterRole 的 labels 做 diff。
 
 ### 8.3 可以照着跑的审计基线
 

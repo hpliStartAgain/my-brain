@@ -16,7 +16,7 @@ aliases: []
 
 2025 年 5 月 22 日，Iceberg 社区完成了一次并不喧闹却影响深远的投票：v3 表规范正式被采纳。此后半年里，大大小小的数据平台陆续碰到同一类事故。一个团队把用户行为日志表升级到 v3，用上了行级血缘（row lineage），Spark 侧一切正常，四十八小时后 Trino 上的看板集体失败；另一个团队在 Delta 表上开了删除向量（deletion vector），Databricks 上的作业毫无异样，Hive 里的历史报表却再也跑不出来；还有一个团队把 Hudi 的 MoR 表接进 Trino，查询能返回结果、也不报错，只是金额比 Spark 侧少了三成——Trino 读的是读优化视图，日志文件里的更新被整整齐齐地跳过了。
 
-三种事故，其实是两种失败形态：前两个是显式拒绝，最后一个是静默错读。显式拒绝还算体面，至少失败是可见的；静默错读最危险，因为它在所有监控指标上都表现为"成功"，只在业务口径上表现为"不对"。这三起事故是笔者写这一篇的直接由头：能把三种格式区分开的，从来不是厂商页面上的支持列表，而是另一个问题——**别的引擎实现的是不是同一份语义**。
+三种事故，其实是两种失败形态：前两个是显式拒绝，最后一个是静默错读。显式拒绝还算体面，至少失败是可见的；静默错读最危险，因为它在所有监控指标上都表现为"成功"，只在业务口径上表现为"不对"。这三起事故是笔者写这一篇的直接由头：能把三种格式区分开的，从来不是厂商页面上的支持列表，而是另一个问题——别的引擎实现的是不是同一份语义。
 
 ### 1.1 三个可检验的问题
 
@@ -85,7 +85,7 @@ Iceberg 2018 年由 Netflix 开源，动机是解决 Hive 表模型在多引擎�
 
 ### 2.2 Delta：先有机器，再把机器的行为写成协议
 
-Delta Lake 2019 年由 Databricks 开源，出发点是把数据湖上的写入做成事务性的，让 Parquet 目录具备 ACID 与时间旅行。它的协议文档 `PROTOCOL.md` 与实现同仓维护，措辞同样严谨，但设计目标里有一句决定了它后来所有取舍的话：**自描述（self describing）**——表的所有元数据都与数据放在一起，读一张表不需要额外的元数据服务，静态表可以用文件系统工具直接搬走。
+Delta Lake 2019 年由 Databricks 开源，出发点是把数据湖上的写入做成事务性的，让 Parquet 目录具备 ACID 与时间旅行。它的协议文档 `PROTOCOL.md` 与实现同仓维护，措辞同样严谨，但设计目标里有一句决定了它后来所有取舍的话：自描述（self describing）——表的所有元数据都与数据放在一起，读一张表不需要额外的元数据服务，静态表可以用文件系统工具直接搬走。
 
 这句话是优点，也是**路径依赖**。提交点因此落在 `_delta_log` 目录，靠对象存储的"键不存在才写入成功"原语实现原子性；并发冲突靠写者读当前版本、尝试写下一个版本号来判定。协议演进规则也随之定型：未知的 action、字段、metadata domain 必须被忽略，但表特性（table features）必须被理解——前者保证向前兼容，后者保证正确性。协议版本是两套账：`minReaderVersion` 从 1 到 3，`minWriterVersion` 从 2 到 7，再叠加一张特性名单，`columnMapping`、`deletionVectors`、`v2Checkpoint`、`rowTracking`、`variantType`、`catalogManaged`、`icebergCompatV1/V2` 等都在名单上，且明确标注属于读者、写者还是两者。
 
@@ -274,7 +274,7 @@ Hudi 的提交点在 `.hoodie/timeline` 下的 instant 文件里。一次提交�
 
 第三类是写坏。ClickHouse 写 Iceberg 是一个很具体的例子：它的文档承认，若开启某些 Parquet 自定义编码开关，写出的文件不会带 Parquet 字段 ID，而 Spark 一类引擎是按字段 ID 读列的，结果就是别的引擎读这张表时列错位。同一份文档还写明 ClickHouse 会把 `Int8`、`UInt8`、`Int16`、`UInt16` 拓宽成 Iceberg 的 `int`，读回来变成 `Int32`；它不支持写 `FixedString`、`Time`、`Time64`；删除向量只读不写；`ALTER TABLE ... DELETE/UPDATE` 不支持 v3 表；连 `OPTIMIZE TABLE ... MANIFEST` 这种维护动作，也明确在 v3 表上失败，原因是 v3 的行级血缘首行 ID 还没有在 manifest 重写里往返。
 
-DuckDB 的写限制是另一类证据：1.4.0 起支持建表与插入，1.4.2 起支持 DELETE 与 UPDATE，但只写位置删除、只支持 merge-on-read，且写入仅限未分区、未排序的表——对分区表做插入、更新、删除都会直接报错；写入还必须经过 REST catalog，不能用路径直连。这些限制谈不上缺陷，只是"规范开放、实现按需推进"的常态。它们共同说明一件事：**能写不等于写得对，写得对也不等于写全**。
+DuckDB 的写限制是另一类证据：1.4.0 起支持建表与插入，1.4.2 起支持 DELETE 与 UPDATE，但只写位置删除、只支持 merge-on-read，且写入仅限未分区、未排序的表——对分区表做插入、更新、删除都会直接报错；写入还必须经过 REST catalog，不能用路径直连。这些限制谈不上缺陷，只是"规范开放、实现按需推进"的常态。它们共同说明一件事：能写不等于写得对，写得对也不等于写全。
 
 下表把三种提交点放在一起对照。
 
@@ -454,7 +454,7 @@ Iceberg 的 REST Catalog 协议是一份 OpenAPI 3.1.1 文档，第一版就明�
 
 协议的端点清单能说明它的野心。`/v1/config` 返回 defaults、overrides 与 endpoints 三个字段，其中 endpoints 让服务端声明自己支持哪些端点，客户端据此做能力协商；`/v1/{prefix}/namespaces/{namespace}/tables/{table}` 负责表的读取与提交；`/v1/{prefix}/namespaces/{namespace}/tables/{table}/credentials` 负责凭证下发，配合 `X-Iceberg-Access-Delegation` 头决定是由服务端直接下发短期凭证，还是只做远程签名、把换凭证的动作留给客户端；`/v1/{prefix}/namespaces/{namespace}/tables/{table}/plan` 与 `tasks` 把扫描规划搬到服务端；`/v1/{prefix}/transactions/commit` 支持跨表提交；此外还有 `register`、`rename`、`metrics`、`views` 与 OAuth 端点。
 
-这一套端点的意义不在于数量，而在于它把"引擎与 catalog 之间怎么说话"也标准化了。引擎作者不需要为 Hive metastore 写一套、为 Glue 写一套、为自研服务再写一套；catalog 作者也不需要为每个引擎适配一遍。组合数从"引擎数乘 catalog 数"降到了**引擎数加 catalog 数**，这是典型的网络效应。AWS Glue、Apache Polaris、Snowflake Open Catalog、S3 Tables、Nessie 这些形态各异的实现能共存，靠的就是这条共同的协议线。
+这一套端点的意义不在于数量，而在于它把"引擎与 catalog 之间怎么说话"也标准化了。引擎作者不需要为 Hive metastore 写一套、为 Glue 写一套、为自研服务再写一套；catalog 作者也不需要为每个引擎适配一遍。组合数从"引擎数乘 catalog 数"降到了引擎数加 catalog 数，这是典型的网络效应。AWS Glue、Apache Polaris、Snowflake Open Catalog、S3 Tables、Nessie 这些形态各异的实现能共存，靠的就是这条共同的协议线。
 
 需要区分开源与商业的部分：Polaris 是 Apache 孵化项目（1.0.0-incubating 于 2025 年 7 月发布），Snowflake Open Catalog 是它的托管服务形态，AWS S3 Tables 是云服务，Unity Catalog 的 Iceberg REST 接口则横跨开源与商业两条线。同为"REST catalog"，治理主体与可用性承诺完全不同。
 
@@ -511,7 +511,7 @@ flowchart TD
 
 第二个代价是组合爆炸。一张表的状态由三个变量决定：表格式版本、引擎版本、连接器版本；再加上 catalog 实现与存储类型，真实的组合数远超直觉。
 
-举一个示例推算，数字只为说明量级。假设一个平台接入六类引擎、每类引擎保留两个在用的版本、三种格式各有一到两个在用版本，则"引擎版本乘格式版本"就有二十四到三十六个组合，再乘上 catalog 的两种形态与存储的两种类型，接近一百五十个格子。若每个格子做四类验证（读历史快照、读新特性、追加写、并发冲突写），每次十五分钟，一轮全量验证约需一百五十小时。这个数字当然可以靠自动化压缩，但它说明的是：**验证成本从厂商转移到了使用者**。
+举一个示例推算，数字只为说明量级。假设一个平台接入六类引擎、每类引擎保留两个在用的版本、三种格式各有一到两个在用版本，则"引擎版本乘格式版本"就有二十四到三十六个组合，再乘上 catalog 的两种形态与存储的两种类型，接近一百五十个格子。若每个格子做四类验证（读历史快照、读新特性、追加写、并发冲突写），每次十五分钟，一轮全量验证约需一百五十小时。这个数字当然可以靠自动化压缩，但它说明的是：验证成本从厂商转移到了使用者。
 
 ### 8.3 第三笔账：测试得自己组织
 

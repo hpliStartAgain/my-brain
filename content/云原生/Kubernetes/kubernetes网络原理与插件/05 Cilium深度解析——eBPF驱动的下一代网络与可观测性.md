@@ -29,7 +29,7 @@ eBPF 的源头要追溯到一个朴素得多的问题。1992 年，Steven McCann
 - **执行引擎换代**：寄存器从 2 个 32 位扩为 11 个 64 位，调用约定向 x86-64 对齐，字节码可被内核 JIT 编译为接近原生的机器码——eBPF 程序跑起来的成本与原生内核代码相差无几；
 - **状态载体 Map**：新增 **BPF Map** 一族内核数据结构，让程序可以跨触发记住东西，也让用户态能与内核态程序共享同一份数据；
 - **能力边界 ABI**：新增 **Helper 函数**——eBPF 程序不能直接调用任意内核函数，只能通过这组约两百个的受控接口（查表、改包、重定向、取随机数）与内核交换能力；
-- **安全闸门 Verifier**：加载前的静态验证器，证明程序有限步内终止、内存访问不越界——内核里跑用户提交的代码而不失控的全部信心都来自它；
+- 安全闸门 Verifier：加载前的静态验证器，证明程序有限步内终止、内存访问不越界——内核里跑用户提交的代码而不失控的全部信心都来自它；
 - **挂载点泛化**：钩子从报文扩到内核的几乎任意事件——XDP/TC 网络收发、kprobe/tracepoint 探针、cgroup/sockops 套接字生命周期、LSM 安全钩子。
 
 2016 年随 Linux 4.8 合入的 XDP（eXpress Data Path）把 eBPF 程序推到了网卡收包路径的最前端；几乎同一时期，曾任 Linux 内核网络子系统长期贡献者的 Thomas Graf 创立了 Isovalent，并在 2018 年发布 Cilium 1.0——一个从第一天起就把 eBPF 当作主数据面而非辅助工具的 CNI 插件。此后剧情一路加速：2021 年 Cilium 进入 CNCF 孵化，2023 年 10 月成为 CNCF 毕业项目中第一个以 eBPF 为底座的网络项目，2024 年 Isovalent 被思科收入麾下。eBPF 之于 Linux，正如社区那句流传甚广的评语——JavaScript 之于浏览器页面：它把一块原本静态的内核领地，变成了可编程的平台。
@@ -40,7 +40,7 @@ eBPF 的源头要追溯到一个朴素得多的问题。1992 年，Steven McCann
 
 算一笔细账更能看清坡度：一个 Service 对应若干条 KUBE-SERVICES 链规则加每条 Endpoint 一条 KUBE-SEP 规则，一万 Service、每 Service 三 Endpoint 的集群意味着四万条上下的规则；每个报文顺序过链，每次 Endpoint 变化整表重建。把同样的规模放到哈希表上，查找与更新都退化成常数级操作——eBPF 提供的就是另一条路：查找用哈希表而非链表，更新改一个 Map 元素而非重建规则集，逻辑是程序而非静态匹配项。Cilium 的全部架构，就是把这条路在云原生网络里走到底的答卷。
 
-还有一个行业维度值得记下：2021 年 Linux 基金会成立 **eBPF Foundation**（Isovalent、Meta、Google、Microsoft 等共同发起），把 eBPF 相关基础设施（编译工具链、运行时库、规范）升格为厂商中立的公共品。eBPF 从"几个内核黑客的聪明补丁"升级为行业级平台依赖，Cilium 是这趟列车上跑得最靠前的乘客之一。
+还有一个行业维度值得记下：2021 年 Linux 基金会成立 eBPF Foundation（Isovalent、Meta、Google、Microsoft 等共同发起），把 eBPF 相关基础设施（编译工具链、运行时库、规范）升格为厂商中立的公共品。eBPF 从"几个内核黑客的聪明补丁"升级为行业级平台依赖，Cilium 是这趟列车上跑得最靠前的乘客之一。
 
 值得顺带一问的是：为什么"可编程内核"的红利最先兑现在网络上，而不是存储或调度上。原因其实藏在数据面的形状里——网络处理是一条极热、极窄、判决逻辑极规整的热路径：每个报文都要走同一条流水线，判决所需的输入（五元组、身份、表项）高度结构化，产出无非"放行/丢弃/改写/转向"寥寥几种。这样的负载恰恰是"小程序 + 快查找"模型最擅长啃的骨头；相比之下，调度器的决策上下文散漫、文件系统的语义层叠缠绕，都不具备这种规整性。理解了这一点，就能明白为什么 eBPF 的第一个大规模战利品是网络数据面，也能预判它下一个目标会是谁——观测与安全，正是后文 Hubble 与 Tetragon 的方向。
 
@@ -50,15 +50,15 @@ eBPF 的源头要追溯到一个朴素得多的问题。1992 年，Steven McCann
 
 在展开 Cilium 之前，必须先把 eBPF 这台"内核虚拟机"的三块基石讲透——它们决定了 Cilium 所有设计的形状。
 
-**第一块是 Verifier**，eBPF 的安全底线也是能力天花板。 一段 eBPF 字节码被加载进内核前，必须通过静态验证：不允许无界循环、不允许越界内存访问、不允许调用白名单外的 Helper、必须能证明在有限步内终止。它的检查是逐寄存器、逐分支的符号执行——跟踪每个寄存器的类型与值域，推演所有可达路径上的内存访问是否合法、Map 引用是否泄漏、返回值是否被检查。早期内核对程序指令数限制在 4096 条，5.2 版本放宽到百万级，5.3 起允许有界循环。Verifier 保证了跑在内核里的这段代码不会崩溃、不会死循环拖垮调度——代价是你写不了"任意逻辑"，只能写"能被证明安全的逻辑"。
+第一块是 Verifier，eBPF 的安全底线也是能力天花板。 一段 eBPF 字节码被加载进内核前，必须通过静态验证：不允许无界循环、不允许越界内存访问、不允许调用白名单外的 Helper、必须能证明在有限步内终止。它的检查是逐寄存器、逐分支的符号执行——跟踪每个寄存器的类型与值域，推演所有可达路径上的内存访问是否合法、Map 引用是否泄漏、返回值是否被检查。早期内核对程序指令数限制在 4096 条，5.2 版本放宽到百万级，5.3 起允许有界循环。Verifier 保证了跑在内核里的这段代码不会崩溃、不会死循环拖垮调度——代价是你写不了"任意逻辑"，只能写"能被证明安全的逻辑"。
 
 **第二块是 BPF Map**，eBPF 程序与世界的共享记忆。 eBPF 程序单次触发是无状态的，一切跨报文、跨程序、跨内核态/用户态的状态都存放在 Map 里。哈希表、数组、LRU 表、环形缓冲区各就其位，后文将看到 Cilium 如何用一张 Service Map 换下 iptables 的数万条规则。
 
-**第三块是 Tail Call 与 Helper，程序化的逃生舱。** 单程序指令数仍有限，于是 eBPF 提供 `bpf_tail_call` 允许一个程序"尾调用"跳转至下一个程序（跳转次数有界），把长流水线拆成程序链；Helper 函数（`bpf_map_lookup_elem`、`bpf_skb_store_bytes`、`bpf_redirect` 等约两百个）则构成 eBPF 与内核交互的稳定 ABI，报文改写、重定向、校验和重算都由它们完成。Cilium 的数据面程序正是由数十个经 tail call 串联的小程序织成的——这不是优雅癖好，而是被 Verifier 逼出来的工程形态：当一个策略执行流超过程序尺寸上限，就切一刀、跳到下一段，Verifier 对每段独立验证，整体流水线长度因此可以远超单程序极限。
+第三块是 Tail Call 与 Helper，程序化的逃生舱。 单程序指令数仍有限，于是 eBPF 提供 `bpf_tail_call` 允许一个程序"尾调用"跳转至下一个程序（跳转次数有界），把长流水线拆成程序链；Helper 函数（`bpf_map_lookup_elem`、`bpf_skb_store_bytes`、`bpf_redirect` 等约两百个）则构成 eBPF 与内核交互的稳定 ABI，报文改写、重定向、校验和重算都由它们完成。Cilium 的数据面程序正是由数十个经 tail call 串联的小程序织成的——这不是优雅癖好，而是被 Verifier 逼出来的工程形态：当一个策略执行流超过程序尺寸上限，就切一刀、跳到下一段，Verifier 对每段独立验证，整体流水线长度因此可以远超单程序极限。
 
 三个约束共同塑造了 eBPF 开发的行业气质：写 eBPF 不像写应用代码，更像在海关层层申报的表格里写代码——每一笔内存访问要有出处，每一次循环要能被证明收敛，每一个内核调用要走白名单。理解了这层约束，后文 Cilium 的一切"绕路"设计——为什么 L7 要借道 Envoy、为什么程序要拆成碎块——就都有了出处。
 
-这里还要补一笔对可移植性的回答：eBPF 程序读写内核数据结构，而内核结构体随版本漂移，一段为 5.4 编译的程序到 5.15 上可能字段偏移全错。社区给出的答案是 **BTF/CO-RE（BPF Type Format / Compile Once, Run Everywhere）**——编译产物携带类型信息，加载时按目标内核的实际布局重定位。这项技术也是 Cilium 能在不同内核版本上分发同一份数据面程序的前提，反过来解释了官方文档里"特性支持矩阵随内核版本展开"的现实。
+这里还要补一笔对可移植性的回答：eBPF 程序读写内核数据结构，而内核结构体随版本漂移，一段为 5.4 编译的程序到 5.15 上可能字段偏移全错。社区给出的答案是 BTF/CO-RE（BPF Type Format / Compile Once, Run Everywhere）——编译产物携带类型信息，加载时按目标内核的实际布局重定位。这项技术也是 Cilium 能在不同内核版本上分发同一份数据面程序的前提，反过来解释了官方文档里"特性支持矩阵随内核版本展开"的现实。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -116,7 +116,7 @@ graph TD
     class App user
 ```
 
-四个卡位的取舍一目了然：**XDP 最早但上下文最贫瘠**（报文尚未封装成 sk_buff，能读到的只是原始字节）；**TC 位置适中且上下文完整**（sk_buff 已成型，元数据齐全）；**Socket 最晚但最贴近应用**（直接与 socket 对象打交道）。Cilium 的答案是三级并用、各司其职，而不是押注单点。
+四个卡位的取舍一目了然：XDP 最早但上下文最贫瘠（报文尚未封装成 sk_buff，能读到的只是原始字节）；TC 位置适中且上下文完整（sk_buff 已成型，元数据齐全）；Socket 最晚但最贴近应用（直接与 socket 对象打交道）。Cilium 的答案是三级并用、各司其职，而不是押注单点。
 
 这个"多级布防"背后其实是一条普适的设计原则：每类工作应该发生在"信息刚够用、代价尚最小"的那个点上。早弃类工作（黑名单、DDoS）信息需求少，就压到最靠前的 XDP；策略与转发需要完整报文上下文，就放在 TC；而同节点直连这种"发起时即已知结局"的优化，只有 connect 时刻的 Socket 层才有资格做。反过来理解：如果你把早弃规则放在 TC，就白白支付了 sk_buff 分配成本；把策略判决放在 XDP，又会发现读不到需要的上下文——挂载点的选择本质上是对"信息-代价"曲线的分段求解。
 
@@ -126,7 +126,7 @@ XDP 在驱动收包路径上执行，早于 sk_buff 分配——报文此刻只�
 
 这个位置的意义在于"把代价消灭在发生之前"：丢弃一个报文不必先为它分配内核对象，DDoS 清洗、黑名单过滤的边际成本被压到极限。Meta 公开过其基于 XDP 的负载均衡器 Katran 的数据——单核千万级 PPS 的量级，数倍于 iptables 路径。Cilium 把 NodePort 的 DNAT、DSR 回包改写、主机级防火墙的早弃规则放在了这里。需要清醒认识的是 XDP 的代价面：它工作在 raw packet 上，拿不到 conntrack、协议栈元数据这些"加工过"的上下文，复杂裁决力有不逮——它适合当刀口，不适合当法官。
 
-XDP 本身还分三种挂载形态，性能与普适性各不相同：**native/driver 模式**要求网卡驱动支持，报文在驱动收包函数内被处理，是常态部署的主力；**offload 模式**把程序下推到支持的智能网卡（SmartNIC）上执行，CPU 完全不参与；**generic/SKB 模式**则是驱动不支持 XDP 时的兜底，报文已被封装成 sk_buff 后才跑程序，性能优势大打折扣——生产上确认驱动是否支持 native XDP，与确认内核版本一样，都是 Cilium 落地的入门体检项。
+XDP 本身还分三种挂载形态，性能与普适性各不相同：native/driver 模式要求网卡驱动支持，报文在驱动收包函数内被处理，是常态部署的主力；**offload 模式**把程序下推到支持的智能网卡（SmartNIC）上执行，CPU 完全不参与；generic/SKB 模式则是驱动不支持 XDP 时的兜底，报文已被封装成 sk_buff 后才跑程序，性能优势大打折扣——生产上确认驱动是否支持 native XDP，与确认内核版本一样，都是 Cilium 落地的入门体检项。
 
 ### 3.3 TC：主战场
 
@@ -136,7 +136,7 @@ TC 之所以而非 netfilter 钩子被选为主战场，原因有二：其一它
 
 ### 3.4 Socket：同节点通信的近道
 
-最深的优化藏在对 `connect()` 系调用拦下的 **cgroup/sockops 钩子**里：当 Pod A 发起连接、目标恰是本节点的 ClusterIP 或同节点 Pod 时，Socket 层程序直接把目标改写为对端 socket——两个 socket 内核内直连，连 veth 对和 TC 都跳过，同节点通信被压缩成近似 loopback 的开销。这套 **Socket-Level Load Balancing（亦称 host-reachable services）** 顺带接管了节点上主机进程访问 ClusterIP 的路径，后者在 kube-proxy 时代要靠 iptables 的 OUTPUT 链兜住。
+最深的优化藏在对 `connect()` 系调用拦下的 cgroup/sockops 钩子里：当 Pod A 发起连接、目标恰是本节点的 ClusterIP 或同节点 Pod 时，Socket 层程序直接把目标改写为对端 socket——两个 socket 内核内直连，连 veth 对和 TC 都跳过，同节点通信被压缩成近似 loopback 的开销。这套 Socket-Level Load Balancing（亦称 host-reachable services） 顺带接管了节点上主机进程访问 ClusterIP 的路径，后者在 kube-proxy 时代要靠 iptables 的 OUTPUT 链兜住。
 
 值得点破的是这一层优化对"负载均衡发生时机"的重新定义：iptables DNAT 是**逐包**的——每个报文都要过一次规则匹配；Socket LB 与 Cilium 的连接跟踪协作，把负载均衡决策提前到 `connect()` 那一刻，之后的每个报文走的都是已确定的对端——从"每个包做一次选择题"变成"每条连接做一次选择题"，这是 eBPF 模型相对 netfilter 的又一处结构性优势。
 
@@ -168,7 +168,7 @@ iptables 的根本瓶颈不在规则本身，而在组织形式：规则链是�
 
 ### 4.3 控制面解剖：agent、operator 与身份分配器
 
-把 Map 当作"写入点"反推上去，Cilium 的控制面分层就清晰了。每节点 DaemonSet 的 **cilium-agent** 是控制面与数据面的缝合者：它 Watch Kubernetes API 获取 Pod/Service/Endpoint/Policy 事件，把"世界应该是什么样"翻译成 Map 元素的增删改，负责 eBPF 程序的编译、加载与挂载，并接待本节点 CNI 的 ADD/DEL 调用——CNI ADD 时由它创建 veth、注入 eBPF 程序、登记 Endpoint。集群级单副本的 **cilium-operator** 则处理需要全局视角的事务：IPAM 的地址池协调（Cluster Pool 模式）、Identity 的分配仲裁、EndpointSlice 等的同步与若干 GC。
+把 Map 当作"写入点"反推上去，Cilium 的控制面分层就清晰了。每节点 DaemonSet 的 **cilium-agent** 是控制面与数据面的缝合者：它 Watch Kubernetes API 获取 Pod/Service/Endpoint/Policy 事件，把"世界应该是什么样"翻译成 Map 元素的增删改，负责 eBPF 程序的编译、加载与挂载，并接待本节点 CNI 的 ADD/DEL 调用——CNI ADD 时由它创建 veth、注入 eBPF 程序、登记 Endpoint。集群级单副本的 cilium-operator 则处理需要全局视角的事务：IPAM 的地址池协调（Cluster Pool 模式）、Identity 的分配仲裁、EndpointSlice 等的同步与若干 GC。
 
 Identity 的分配模式值得单独看：默认基于 **CRD** 把 Identity 分配记录存进 apiserver，简单但与 apiserver 共呼吸；大规模或隔离要求高的场景可切到 **kvstore**（独立 etcd）承载身份与集群状态——这与 Calico"KDD 还是独立 etcd"的分叉在精神上一致：共享存储省心，独立存储隔离爆炸半径。
 
@@ -182,7 +182,7 @@ Identity 的分配模式值得单独看：默认基于 **CRD** 把 Identity 分�
 
 ### 5.2 Identity：以标签为锚的稳定身份
 
-Cilium 的破局点是把策略主语从 IP 换成 **Security Identity**：每个 Endpoint（Pod）按其标签集合算出一个集群内唯一的 32 位整数身份，标签相同即身份相同——`app=frontend` 的 Pod 无论重建多少次、换到哪个节点，身份恒定。`1-255` 为保留段，宿主（host）、外部世界（world）、集群实体等基础设施角色各占固定编号，用户工作负载从更高位段分配。
+Cilium 的破局点是把策略主语从 IP 换成 Security Identity：每个 Endpoint（Pod）按其标签集合算出一个集群内唯一的 32 位整数身份，标签相同即身份相同——`app=frontend` 的 Pod 无论重建多少次、换到哪个节点，身份恒定。`1-255` 为保留段，宿主（host）、外部世界（world）、集群实体等基础设施角色各占固定编号，用户工作负载从更高位段分配。
 
 身份分配本身是控制面的一次性动作：cilium-agent（及集群级 operator）在 Endpoint 创建时完成"标签集 → Identity"的计算与登记，Identity 一经分配即被写入该 Endpoint 的元数据与 ipcache，之后无论流量从哪个节点来、经由隧道还是直连，接收端拿到的都是同一个数字。这与 SPIFFE 等服务身份体系在概念上同构——用加密或元数据手段把"我是谁"从"我在哪"中解耦出来，只不过 Cilium 把它压进了 L3/L4 数据面的报文头字段里，做到逐包可验证。
 
@@ -195,7 +195,7 @@ Cilium 的破局点是把策略主语从 IP 换成 **Security Identity**：每�
 
 "判决在接收端"这一安排值得单独拆解，因为它与 iptables 时代的直觉相反。传统实现里策略多在源侧或转发路径中段执行，被攻破的节点理论上可以伪造豁免流量；Cilium 把终裁权放在目的 Endpoint 的 `lxc` 接口上，报文携带来的源 Identity 无法由发送方单方面改写——接收端根据本地权威的策略 Map 判卷，发送端被攻陷也只能送来一个正确的"出身证明"，无法篡改判卷标准。这是把零信任模型中"永不信任、始终验证"原则落到了数据面报文级。
 
-Identity 的保留段还支撑起另一类能力：**Host Firewall**。宿主机的协议栈在 ipcache 中登记为 `host` 身份，节点自身的入向/出向流量因此可以被 CiliumClusterwideNetworkPolicy 纳管——"节点只允许堡垒机 SSH"、"节点出网仅放行必要端口"这类诉求不再需要 iptables 手工规则兜底，与工作负载策略共用同一套声明语义。
+Identity 的保留段还支撑起另一类能力：Host Firewall。宿主机的协议栈在 ipcache 中登记为 `host` 身份，节点自身的入向/出向流量因此可以被 CiliumClusterwideNetworkPolicy 纳管——"节点只允许堡垒机 SSH"、"节点出网仅放行必要端口"这类诉求不再需要 iptables 手工规则兜底，与工作负载策略共用同一套声明语义。
 
 ### 5.4 Endpoint 与 Identity：一对多，以及身份数量的账单
 
@@ -252,7 +252,7 @@ sequenceDiagram
 
 ### 6.2 不止 ClusterIP：NodePort、DSR 与回源保真
 
-外部流量进入集群的 NodePort 路径被压得更深：XDP 程序在驱动层直接完成 DNAT 并可选 `XDP_TX` 弹回，报文连协议栈都不必进。**DSR（Direct Server Return）** 模式让后端 Pod 所在节点将回包直发客户端、不再折返入口节点，配合 `externalTrafficPolicy: Local` 同时保住真实客户端 IP——这在 iptables 体系里是无法组合的"既要又要"：传统模式下要么 Cluster 级转发再跳一跳、源 IP 被 SNAT 掉，要么 Local 模式保住源 IP 但回包仍要绕入口节点。DSR 把入口节点从回程路径上摘除，东向带宽与尾延迟同时受益，代价是外层需要封装（Geneve 或 IPIP）把真实客户端 IP 捎给后端节点——路径优化的账永远有得算。
+外部流量进入集群的 NodePort 路径被压得更深：XDP 程序在驱动层直接完成 DNAT 并可选 `XDP_TX` 弹回，报文连协议栈都不必进。DSR（Direct Server Return） 模式让后端 Pod 所在节点将回包直发客户端、不再折返入口节点，配合 `externalTrafficPolicy: Local` 同时保住真实客户端 IP——这在 iptables 体系里是无法组合的"既要又要"：传统模式下要么 Cluster 级转发再跳一跳、源 IP 被 SNAT 掉，要么 Local 模式保住源 IP 但回包仍要绕入口节点。DSR 把入口节点从回程路径上摘除，东向带宽与尾延迟同时受益，代价是外层需要封装（Geneve 或 IPIP）把真实客户端 IP 捎给后端节点——路径优化的账永远有得算。
 
 ### 6.3 平滑取代：kubeProxyReplacement 的工程姿势
 
@@ -275,11 +275,11 @@ L3/L4 策略的判词只有五元组，这决定了它分辨不出同一端口�
 
 ### 7.2 透明代理：eBPF 做不到的部分交给 Envoy
 
-诚实地说，L7 解析做不了纯 eBPF——HTTP 头部变长、Kafka 协议有状态，都超出 Verifier 的程序上限。Cilium 的姿态是把这层复杂性显式外包：命中 L7 规则的连接被 TPROXY 透明重定向到**每节点一个的共享 Envoy**，由后者解析协议、按 CiliumNetworkPolicy 下发下来的 L7 规则放行或返回 403，再放行回原路径。Pod 与服务端都感知不到这次借道——原始目的地址经 `SO_ORIGINAL_DST` 取回，四元组在两端的视角里保持原样。
+诚实地说，L7 解析做不了纯 eBPF——HTTP 头部变长、Kafka 协议有状态，都超出 Verifier 的程序上限。Cilium 的姿态是把这层复杂性显式外包：命中 L7 规则的连接被 TPROXY 透明重定向到每节点一个的共享 Envoy，由后者解析协议、按 CiliumNetworkPolicy 下发下来的 L7 规则放行或返回 403，再放行回原路径。Pod 与服务端都感知不到这次借道——原始目的地址经 `SO_ORIGINAL_DST` 取回，四元组在两端的视角里保持原样。
 
 这条流水线的控制面同样值得看一眼：CiliumNetworkPolicy 中的 L7 段由 agent 编译为 Envoy 的监听器与路由配置，经节点内 xDS 通道下发；数据面上 eBPF 负责"哪些连接需要过 Envoy"的初筛，Envoy 负责"过的时候怎么判"的终裁。两个可编程层各守其位——内核里跑不动的活，就交给一个被内核精确投喂的代理。
 
-L7 的协议覆盖不止 HTTP：Kafka 可按 Topic 与 produce/consume 角色授权，DNS 可限定"只允许解析某域名的应答"，还有 gRPC、MySQL 等协议族渐次支持。另有一个容易被低估的运行态能力——**Policy Audit Mode**（策略审计模式）：把策略标记为审计态后，数据面照常放行但会记录"若该策略正式生效，哪些流量将被拒绝"，配合 Hubble 的 verdict 流可以在不改断任何连接的前提下完成策略灰度验证——网络策略终于也能像代码变更一样先观察再上线。
+L7 的协议覆盖不止 HTTP：Kafka 可按 Topic 与 produce/consume 角色授权，DNS 可限定"只允许解析某域名的应答"，还有 gRPC、MySQL 等协议族渐次支持。另有一个容易被低估的运行态能力——Policy Audit Mode（策略审计模式）：把策略标记为审计态后，数据面照常放行但会记录"若该策略正式生效，哪些流量将被拒绝"，配合 Hubble 的 verdict 流可以在不改断任何连接的前提下完成策略灰度验证——网络策略终于也能像代码变更一样先观察再上线。
 
 > [!note] 这里埋着后文的争议点
 > "每节点一个共享 Envoy"意味着 Cilium 的 L7 路径并非"零代理"，只是用节点级代理替代了 Sidecar 级代理。这个细节在评估"eBPF 消灭 Sidecar"的叙事时至关重要，第 10 章会回到这里。
@@ -325,7 +325,7 @@ spec:
 
 `toFQDNs` 一项值得单独停留：Cilium 的 DNS 代理旁路监听 Pod 的 DNS 应答，把域名到 IP 的映射实时记入 ipcache，使"只允许访问 `api.stripe.com`"这类以域名为主语的策略成为可能——在出口管控场景里，这是把"放行一个永远变化的 IP 列表"收敛为"放行一个名字"的质变。
 
-此外还有两类原生 API 没有的语义：**`CiliumDenyPolicy`/`deny` 规则**提供显式拒绝（在白名单模型里开口例外，譬如"放通前端整个段，但拒绝其中 `role=debug` 的 Pod"）；`CiliumClusterwideNetworkPolicy` 则把选择器作用域从单 Namespace 扩到全集群——与 Calico 的 GlobalNetworkPolicy 对同一诉求的两种拼写。
+此外还有两类原生 API 没有的语义：`CiliumDenyPolicy`/`deny` 规则提供显式拒绝（在白名单模型里开口例外，譬如"放通前端整个段，但拒绝其中 `role=debug` 的 Pod"）；`CiliumClusterwideNetworkPolicy` 则把选择器作用域从单 Namespace 扩到全集群——与 Calico 的 GlobalNetworkPolicy 对同一诉求的两种拼写。
 
 ### 7.4 Identity 与 L7 的合流
 
@@ -388,7 +388,7 @@ hubble observe --protocol http -A            # L7 层细节
 
 ### 9.1 数据面拓扑的自由度
 
-与流行的误解相反，Cilium 并非绑定 Overlay：它支持 VXLAN/Geneve 隧道模式（默认，跨子网无门槛、顺带承载 Identity），也支持 **Native Routing**——Pod CIDR 直接路由，配 `auto-direct-node-routes` 或 BGP Control Plane 向物理网络通告，在支持的 Underlay 上拿到与 Calico 等价的零封包路径。隧道与路由不是阵营，是同一数据面上的两个旋钮。需要留意的是 Native Routing 的前提与 Calico 同源：节点间要么同二层域，要么物理网络能学到 Pod 路由；且直连模式下报文头里不再携带隧道字段，源 Identity 要靠对端节点用源 IP 反查 ipcache——身份保真与 Underlay 的关系又绕回了那个老问题：底层愿意为你做什么。
+与流行的误解相反，Cilium 并非绑定 Overlay：它支持 VXLAN/Geneve 隧道模式（默认，跨子网无门槛、顺带承载 Identity），也支持 Native Routing——Pod CIDR 直接路由，配 `auto-direct-node-routes` 或 BGP Control Plane 向物理网络通告，在支持的 Underlay 上拿到与 Calico 等价的零封包路径。隧道与路由不是阵营，是同一数据面上的两个旋钮。需要留意的是 Native Routing 的前提与 Calico 同源：节点间要么同二层域，要么物理网络能学到 Pod 路由；且直连模式下报文头里不再携带隧道字段，源 Identity 要靠对端节点用源 IP 反查 ipcache——身份保真与 Underlay 的关系又绕回了那个老问题：底层愿意为你做什么。
 
 IPAM 一侧的选择同样自由：既可以用 Kubernetes 分配的 `spec.podCIDR`（每节点一段，最贴合 kubeadm 默认），也可以用 Cilium 自己的 Cluster Pool IPAM 从 CRD 定义的地址池统一分配，甚至在云上直接对接 ENI/IPAM（把云厂商 VPC 的弹性网卡地址分发给 Pod，实现 Pod IP 即 VPC 内可路由地址——EKS 上的常见生产形态）。选哪种，取决于你的 Underlay 到底愿意为你路由什么。
 
@@ -396,7 +396,7 @@ IPAM 一侧的选择同样自由：既可以用 Kubernetes 分配的 `spec.podCI
 
 节点间加密提供 WireGuard（内核 5.6+）与 IPsec 两条路径，对应用透明；加密与隧道、路由模式均可正交组合。**带宽管理器**则利用内核 5.1+ 的 EDT（Earliest Departure Time，最早出队时间）机制在 FQ 调度器上给每个 Pod 做精确限速——传统 HTB/令牌桶以丢包为反馈信号，EDT 改为给每个报文盖"最早允许发出"的时间戳，把节流从丢包惩罚换成了延迟整形，配合 BBR 这类基于速率的拥塞控制算法效果尤佳：业务侧感受到的是平滑排队而非突发丢包，TCP 也不必在丢包后才后知后觉地降窗。
 
-出向治理上还有一个常被问到的拼图——**Egress Gateway**：可以把指定 Pod 的集群外访问统一收拢到某个出口节点、以固定 SNAT IP 出网，让企业防火墙的"源地址白名单"不必追着一个会漂移的 Pod IP 集合。这个功能对"K8s 内的服务要访问 IDC 里带 ACL 的老系统"这种混合云常见叙事几乎是刚需，而它的实现同样不过是路由与 NAT 规则在数据面的一次确定性下发。
+出向治理上还有一个常被问到的拼图——Egress Gateway：可以把指定 Pod 的集群外访问统一收拢到某个出口节点、以固定 SNAT IP 出网，让企业防火墙的"源地址白名单"不必追着一个会漂移的 Pod IP 集合。这个功能对"K8s 内的服务要访问 IDC 里带 ACL 的老系统"这种混合云常见叙事几乎是刚需，而它的实现同样不过是路由与 NAT 规则在数据面的一次确定性下发。
 
 ### 9.3 Cluster Mesh：身份模型的跨集群兑现
 
@@ -462,7 +462,7 @@ Node B eth0 → TC ingress
 - **排障知识换代**：问题域从"看 iptables 规则"变成"看 Map、prog、tail call 链"，`cilium status`、`cilium bpf lb list`、`bpftool prog list`、`cilium monitor --type drop` 是新工具箱，团队需要一轮技能重置——`cilium connectivity test` 这类自带回归测试能兜底一部分，但深层问题仍要求读懂 eBPF 的物件；
 - **升级的天花板效应**：Verifier 的程序上限使某些极端复杂策略需要拆分下发；跨版本升级涉及 Map schema 迁移与程序重载，官方虽有 migration 机制，大版本跳跃仍需在测试环境预演——升级窗口中旧 Map 与新程序的短暂错配是真实存在的风险敞口；
 - **生态共存的边界**：eBPF 接管路径后，主机上依赖 iptables 的第三方工具（审计、IDS、旧式探针）需要重新评估；
-- **Windows 与异构节点**：Windows 节点支持长期在路上，混合集群仍需 Calico 或 Flannel 顶位。
+- Windows 与异构节点：Windows 节点支持长期在路上，混合集群仍需 Calico 或 Flannel 顶位。
 
 与之对称的是"何时可以不选 Cilium"的清单：五十节点以内、无 NetworkPolicy 诉求的教学级集群，Flannel 的极简更划算；内核无法升级的旧资产池，Calico 的 iptables 数据面更现实；而多团队共用、需要给应用团队下放 L7 自治权的组织，则要认真评估节点级 Envoy 的租户边界是否够用。
 
@@ -502,7 +502,7 @@ Cilium 阵营的论点很直接：既然 eBPF 能在内核完成转发、观测�
 1. **经典论文与协议**：
    - McCanne, S., Jacobson, V. *The BSD Packet Filter: A New Architecture for User-level Packet Capture*. USENIX Winter 1993.
    - Eisenbud, D. E. et al. *Maglev: A Fast and Reliable Software Network Load Balancer*. NSDI 2016.
-2. **Cilium 官方文档与代码库**：
+2. Cilium 官方文档与代码库：
    - [Cilium Documentation](https://docs.cilium.io/)
    - [cilium/cilium GitHub Repository](https://github.com/cilium/cilium)
    - [eBPF.io — eBPF 社区官网站点](https://ebpf.io/)

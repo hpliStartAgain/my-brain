@@ -7,7 +7,7 @@ aliases: []
 
 # 2 编程管理 Apache Kafka
 
-> **Early Release 读者请注意**
+> Early Release 读者请注意
 >
 > Early Release 电子书让你在书籍正式发布之前就能接触到作者原始、未经编辑的内容，以便你能尽早利用这些技术。本章将是最终版书籍的第 5 章。
 >
@@ -19,7 +19,7 @@ Apache Kafka 在 0.11 版本中添加了 **AdminClient**，为以前通过命令
 
 举个例子：你的应用要向一个特定主题生产事件。这意味着在生产第一条事件之前，主题必须存在。在 Apache Kafka 添加 AdminClient 之前，选项很少，而且都不太友好：你可以从 `producer.send()` 方法中捕获 `UNKNOWN_TOPIC_OR_PARTITION` 异常，并让用户知道需要创建主题；或者寄希望于你正在写入的 Kafka 集群启用了自动主题创建；或者尝试依赖内部 API，并承担无兼容性保证的后果。现在 Apache Kafka 提供了 AdminClient，有了一个好得多的解决方案：使用 AdminClient **检查主题是否存在**，如果不存在，就当场创建它。
 
-在本章中，我们将先对 AdminClient 进行概述，然后深入了解如何在应用程序中使用它的细节。我们将重点关注最常用的功能——**主题管理、消费者组管理和实体配置**。
+在本章中，我们将先对 AdminClient 进行概述，然后深入了解如何在应用程序中使用它的细节。我们将重点关注最常用的功能——主题管理、消费者组管理和实体配置。
 
 ## AdminClient 概述
 
@@ -29,7 +29,7 @@ Apache Kafka 在 0.11 版本中添加了 **AdminClient**，为以前通过命令
 
 关于 Kafka AdminClient 需要理解的最重要的一点可能是：**它是异步的**。每个方法在向集群 Controller 交付请求后立即返回，每个方法返回一个或多个 **Future 对象**。Future 对象是异步操作的结果，它们提供检查异步操作状态、取消操作、等待完成以及在完成后执行函数的方法。Kafka 的 AdminClient 将 Future 对象包装成 **Result 对象**，提供了等待操作完成的方法和常见后续操作的辅助方法。例如，`KafkaAdminClient.createTopics` 返回 `CreateTopicsResult` 对象，它让你可以等待所有主题创建完成，单独检查每个主题的状态，还可以在创建后检索特定主题的配置。
 
-由于 Kafka 将元数据从 Controller 传播到 Broker 的过程是异步的，AdminClient API 返回的 Future 被认为是**在 Controller 状态完全更新后完成**的。此时可能并非每个 Broker 都知道新状态，因此 `listTopics` 请求可能被一个尚未更新的 Broker 处理，因而可能不会包含刚刚创建的主题。这种属性也被称为**最终一致性**——最终每个 Broker 都会知道每个主题，但我们无法精确保证这何时发生。
+由于 Kafka 将元数据从 Controller 传播到 Broker 的过程是异步的，AdminClient API 返回的 Future 被认为是在 Controller 状态完全更新后完成的。此时可能并非每个 Broker 都知道新状态，因此 `listTopics` 请求可能被一个尚未更新的 Broker 处理，因而可能不会包含刚刚创建的主题。这种属性也被称为**最终一致性**——最终每个 Broker 都会知道每个主题，但我们无法精确保证这何时发生。
 
 ### Options
 
@@ -48,7 +48,7 @@ Apache Kafka 协议支持的所有管理操作都直接在 `KafkaAdminClient` �
 - 所有修改集群状态的操作——`create`、`delete` 和 `alter`——都由 **Controller** 处理。
 - 读取集群状态的操作——`list` 和 `describe`——可以由**任意 Broker** 处理，并定向到负载最低的 Broker（基于客户端所知道的信息）。
 - 这不应该影响你作为 API 用户的使用体验，但了解这些是有好处的——以防你看到意外行为，注意到某些操作成功而其他操作失败，或者在试图弄清楚为什么某个操作耗时过长。
-- 在撰写本章时（Apache Kafka 2.5 即将发布），大多数管理操作可以通过 AdminClient 执行，也可以直接通过修改 Zookeeper 中的集群元数据来执行。我们**强烈建议你永远不要直接使用 Zookeeper**，如果你绝对必须这样做，请将此报告为 Apache Kafka 的一个 bug。原因是，在不久的将来，Apache Kafka 社区将**移除 Zookeeper 依赖**，每个直接使用 Zookeeper 进行管理操作的应用程序都将不得不被修改。而 AdminClient API 将保持完全不变，只是在 Kafka 集群内部有不同的实现。
+- 在撰写本章时（Apache Kafka 2.5 即将发布），大多数管理操作可以通过 AdminClient 执行，也可以直接通过修改 Zookeeper 中的集群元数据来执行。我们强烈建议你永远不要直接使用 Zookeeper，如果你绝对必须这样做，请将此报告为 Apache Kafka 的一个 bug。原因是，在不久的将来，Apache Kafka 社区将移除 Zookeeper 依赖，每个直接使用 Zookeeper 进行管理操作的应用程序都将不得不被修改。而 AdminClient API 将保持完全不变，只是在 Kafka 集群内部有不同的实现。
 
 ## AdminClient 生命周期：创建、配置和关闭
 
@@ -72,11 +72,11 @@ admin.close(Duration.ofSeconds(30));
 
 此配置在 Apache Kafka 2.1.0 版本中引入。
 
-默认情况下，Kafka 基于引导服务器配置中提供的主机名（以及后续 Broker 在 `advertised.listeners` 配置中指定的名称）来验证、解析和创建连接。这种简单模型在大多数情况下都有效，但无法覆盖两个重要的用例——**DNS 别名的使用**（特别是在引导配置中）和**使用映射到多个 IP 地址的单个 DNS**。这些听起来相似，但略有不同。让我们更详细地看看这两种互斥的场景。
+默认情况下，Kafka 基于引导服务器配置中提供的主机名（以及后续 Broker 在 `advertised.listeners` 配置中指定的名称）来验证、解析和创建连接。这种简单模型在大多数情况下都有效，但无法覆盖两个重要的用例——**DNS 别名的使用**（特别是在引导配置中）和使用映射到多个 IP 地址的单个 DNS。这些听起来相似，但略有不同。让我们更详细地看看这两种互斥的场景。
 
 #### DNS 别名使用
 
-假设你有多个 Broker，采用以下命名约定：`broker1.hostname.com`、`broker2.hostname.com` 等。你可能不想在引导服务器配置中指定所有这些——这很容易变得难以维护——而是希望创建一个单一的 DNS 别名来映射到所有这些 Broker。你将使用 `all-brokers.hostname.com` 进行引导连接，因为你并不关心哪个 Broker 处理来自客户端的初始连接。这非常方便，**除非你使用 SASL 进行认证**。如果你使用 SASL，客户端将尝试认证 `all-brokers.hostname.com`，但服务器主体将是 `broker2.hostname.com`，如果名称不匹配，SASL 将拒绝认证（因为 Broker 证书可能是中间人攻击），连接将失败。
+假设你有多个 Broker，采用以下命名约定：`broker1.hostname.com`、`broker2.hostname.com` 等。你可能不想在引导服务器配置中指定所有这些——这很容易变得难以维护——而是希望创建一个单一的 DNS 别名来映射到所有这些 Broker。你将使用 `all-brokers.hostname.com` 进行引导连接，因为你并不关心哪个 Broker 处理来自客户端的初始连接。这非常方便，除非你使用 SASL 进行认证。如果你使用 SASL，客户端将尝试认证 `all-brokers.hostname.com`，但服务器主体将是 `broker2.hostname.com`，如果名称不匹配，SASL 将拒绝认证（因为 Broker 证书可能是中间人攻击），连接将失败。
 
 在这种情况下，你需要使用 `client.dns.lookup=resolve_canonical_bootstrap_servers_only`。使用此配置，客户端将"展开" DNS 别名，结果将与你将 DNS 别名连接的所有 Broker 名称作为原始引导列表中的 Broker 包含在内一样。
 
@@ -101,7 +101,7 @@ topics.names().get().forEach(System.out::println);
 
 注意，`admin.listTopics()` 返回 `ListTopicsResult` 对象，它是对一组 Future 的薄封装。`topics.names()` 返回一个 Future 名称集合。当我们在这个 Future 上调用 `get()` 时，执行线程将等待直到服务器响应主题名称集合，或者我们收到超时异常。一旦我们获得列表，我们就迭代它以打印所有主题名称。
 
-现在让我们尝试一些更有野心的事情：检查一个主题是否存在，如果不存在就创建它。检查特定主题是否存在的一种方法是获取所有主题的列表并检查你需要的主题是否在列表中。但在大型集群上，这可能效率低下。此外，有时你需要检查的不仅仅是主题是否存在——你需要确保主题具有正确数量的分区和副本。例如，Apache Kafka Connect 和 Confluent Schema Registry 使用 Kafka 主题来存储配置。当它们启动时，它们会检查配置主题是否存在，是否**只有一个分区**以保证配置更改严格按照顺序到达，是否**有三个副本**以保证可用性，以及主题是否**被配置为 compacted**，以便旧配置可以无限期保留。
+现在让我们尝试一些更有野心的事情：检查一个主题是否存在，如果不存在就创建它。检查特定主题是否存在的一种方法是获取所有主题的列表并检查你需要的主题是否在列表中。但在大型集群上，这可能效率低下。此外，有时你需要检查的不仅仅是主题是否存在——你需要确保主题具有正确数量的分区和副本。例如，Apache Kafka Connect 和 Confluent Schema Registry 使用 Kafka 主题来存储配置。当它们启动时，它们会检查配置主题是否存在，是否**只有一个分区**以保证配置更改严格按照顺序到达，是否**有三个副本**以保证可用性，以及主题是否被配置为 compacted，以便旧配置可以无限期保留。
 
 ```java
 DescribeTopicsResult demoTopic = admin.describeTopics(TOPIC_LIST);
@@ -137,7 +137,7 @@ try {
 }
 ```
 
-为了检查主题是否存在且具有正确的配置，我们**调用 `describeTopics()`** 并传入我们想要验证的主题名称列表。这返回一个 `DescribeTopicResult` 对象，它包装了从主题名称到 Future 描述的映射。
+为了检查主题是否存在且具有正确的配置，我们调用 `describeTopics()` 并传入我们想要验证的主题名称列表。这返回一个 `DescribeTopicResult` 对象，它包装了从主题名称到 Future 描述的映射。
 
 我们已经看到，如果我们通过 `get()` 等待 Future 完成，我们可以获得我们想要的结果——在本例中是一个 `TopicDescription`。但也存在服务器无法正确完成请求的可能性——如果主题不存在，服务器就无法返回其描述。在这种情况下，服务器将返回一个错误，Future 将通过抛出 `ExecutionException` 来完成。服务器发送的实际错误将是异常的原因。由于我们想要处理主题不存在的情况，我们就处理这些异常。
 
@@ -215,7 +215,7 @@ vertx.createHttpServer().requestHandler(request -> {
 
 ## 配置管理
 
-配置管理通过描述和更新 **ConfigResource** 的集合来完成。Config 资源可以是 Broker、Broker 日志器和主题。检查和修改 Broker 及 Broker 日志配置通常通过 `kafka-config.sh` 或其他 Kafka 管理工具来完成，但从使用它们的应用程序中检查和更新主题配置是相当常见的做法。
+配置管理通过描述和更新 ConfigResource 的集合来完成。Config 资源可以是 Broker、Broker 日志器和主题。检查和修改 Broker 及 Broker 日志配置通常通过 `kafka-config.sh` 或其他 Kafka 管理工具来完成，但从使用它们的应用程序中检查和更新主题配置是相当常见的做法。
 
 例如，许多应用程序依赖 compacted 主题来保证其正确运行。这些应用程序应定期（比默认保留期更频繁，只是为了安全起见）检查主题是否确实被配置为 compacted，并在情况不符时采取行动纠正主题配置。
 
@@ -247,7 +247,7 @@ if (! configs.entries().contains(compaction)) {
 }
 ```
 
-如上所述，有**多种类型的 ConfigResource**，这里我们正在检查特定主题的配置。你可以在同一个请求中指定多个不同类型的不同资源。
+如上所述，有多种类型的 ConfigResource，这里我们正在检查特定主题的配置。你可以在同一个请求中指定多个不同类型的不同资源。
 
 `describeConfigs` 的结果是从每个 ConfigResource 到配置集合的映射。每个配置条目都有 `isDefault()` 方法，让我们知道哪些配置被修改过。如果用户将主题配置为非默认值，或者 Broker 级别的配置被修改并且创建的主题从 Broker 继承了此非默认值，则主题配置被视为非默认。
 
@@ -257,11 +257,11 @@ if (! configs.entries().contains(compaction)) {
 
 ## 消费者组管理
 
-我们之前提到过，与大多数消息队列不同，Kafka 允许你以与之前消费和处理完全相同的顺序**重新处理数据**。在第 4 章中，当我们讨论消费者组时，我们解释了如何使用 Consumer API 返回并重新读取主题中的旧消息。但是，使用这些 API 意味着你**提前将重新处理数据的能力编程到了你的应用程序中**。你的应用程序本身必须暴露"重新处理"的功能。
+我们之前提到过，与大多数消息队列不同，Kafka 允许你以与之前消费和处理完全相同的顺序**重新处理数据**。在第 4 章中，当我们讨论消费者组时，我们解释了如何使用 Consumer API 返回并重新读取主题中的旧消息。但是，使用这些 API 意味着你提前将重新处理数据的能力编程到了你的应用程序中。你的应用程序本身必须暴露"重新处理"的功能。
 
 在一些场景中，即使这种能力没有事先内置到应用程序中，你也会希望让应用程序重新处理消息。在事故中对故障应用程序进行故障排查就是这样的场景之一。另一种场景是在灾难恢复故障切换场景中，准备让应用程序开始在新集群上运行（我们将在第 9 章中讨论灾难恢复技术时更详细地讨论这一点）。
 
-在本节中，我们将介绍如何使用 AdminClient **以编程方式探索和修改消费者组**以及这些组提交的偏移量。在第 10 章中，我们将介绍可用的外部工具来执行相同的操作。
+在本节中，我们将介绍如何使用 AdminClient 以编程方式探索和修改消费者组以及这些组提交的偏移量。在第 10 章中，我们将介绍可用的外部工具来执行相同的操作。
 
 ### 探索消费者组
 
@@ -326,7 +326,7 @@ for (Map.Entry<TopicPartition, OffsetAndMetadata> e: offsets.entrySet()) {
 
 到目前为止，我们只是探索了可用的信息。AdminClient 也有修改消费者组的方法——删除组、移除成员、删除已提交的偏移量以及修改偏移量。这些通常被 SRE 用于构建临时的工具来从紧急情况中恢复。
 
-在所有方法中，**修改偏移量**是最有用的。删除偏移量可能看起来是让消费者"从头开始"的简单方法，但这实际上取决于消费者的配置——如果消费者启动时没有找到偏移量，它会从开头开始吗？还是跳到最新的消息？除非我们有消费者的代码，否则我们无法知道。**显式地将已提交的偏移量修改为最早可用的偏移量**将强制消费者从主题的开头开始处理，本质上就是让消费者"重置"。
+在所有方法中，**修改偏移量**是最有用的。删除偏移量可能看起来是让消费者"从头开始"的简单方法，但这实际上取决于消费者的配置——如果消费者启动时没有找到偏移量，它会从开头开始吗？还是跳到最新的消息？除非我们有消费者的代码，否则我们无法知道。显式地将已提交的偏移量修改为最早可用的偏移量将强制消费者从主题的开头开始处理，本质上就是让消费者"重置"。
 
 这对无状态消费者非常有用，但请记住，如果消费者应用程序维护状态（而大多数流处理应用程序确实维护状态），重置偏移量并让消费者组从主题开头开始处理可能会对存储的状态产生奇怪的影响。例如，假设你有一个流应用程序，持续计算你商店中售出的鞋子数量，并假设在早上 8:00 你发现输入中有错误，你想要从凌晨 3:00 开始完全重新计算计数。如果你在没有适当修改存储聚合的情况下将偏移量重置为凌晨 3:00，你将对今天售出的每双鞋**计数两次**（你还会处理凌晨 3:00 到早上 8:00 之间的所有数据，但我们假设这是纠正错误所必需的）。你需要注意相应地更新存储的状态。在开发环境中，我们通常在将偏移重置到输入主题开头之前**完全删除状态存储**。
 
@@ -404,7 +404,7 @@ admin.createPartitions(newPartitions).all().get();
 
 当前的隐私法律要求对数据实施特定的保留策略。不幸的是，虽然 Kafka 有主题的保留策略，但它们的实现方式并不能保证合规性。保留策略为 30 天的主题如果所有数据都适合放入每个分区的单个段（segment）中，则可能存在更旧的数据。
 
-`deleteRecords` 方法将**删除所有偏移量早于调用该方法时指定偏移量的记录**。记住，`listOffsets` 方法可用于获取在特定时间或之后写入的记录的偏移量。这两种方法一起使用，可以**删除早于任何特定时间点的记录**：
+`deleteRecords` 方法将删除所有偏移量早于调用该方法时指定偏移量的记录。记住，`listOffsets` 方法可用于获取在特定时间或之后写入的记录的偏移量。这两种方法一起使用，可以删除早于任何特定时间点的记录：
 
 ```java
 Map<TopicPartition, ListOffsetsResult.ListOffsetsResultInfo> olderOffsets =
@@ -420,8 +420,8 @@ admin.deleteRecords(recordsToDelete).all().get();
 
 此方法允许你触发两种不同类型的 Leader 选举：
 
-- **Preferred Leader（首选 Leader）选举**：每个分区都有一个被指定为"首选 Leader"的副本。它之所以是"首选"的，是因为如果所有分区都使用其首选 Leader 副本作为 Leader，则每个 Broker 上的 Leader 数量应该是平衡的。默认情况下，Kafka 将每 5 分钟检查一次首选 Leader 副本是否确实是 Leader，如果不是但它有资格成为 Leader，它就会选举首选 Leader 副本作为 Leader。如果此选项被关闭，或者你希望更快地完成这一过程，`electLeader()` 方法可以触发此过程。
-- **Unclean Leader（不干净 Leader）选举**：如果一个分区的 Leader 副本变得不可用，而其他副本没有资格成为 Leader（通常是因为它们缺少数据），该分区将没有 Leader，因此不可用。解决此问题的一种方法是触发 "unclean" Leader 选举——这意味着将一个本来没有资格成为 Leader 的副本选举为 Leader。这将导致**数据丢失**——所有写入旧 Leader 但未复制到新 Leader 的事件都将丢失。`electLeader()` 方法也可以用于触发 unclean Leader 选举。
+- Preferred Leader（首选 Leader）选举：每个分区都有一个被指定为"首选 Leader"的副本。它之所以是"首选"的，是因为如果所有分区都使用其首选 Leader 副本作为 Leader，则每个 Broker 上的 Leader 数量应该是平衡的。默认情况下，Kafka 将每 5 分钟检查一次首选 Leader 副本是否确实是 Leader，如果不是但它有资格成为 Leader，它就会选举首选 Leader 副本作为 Leader。如果此选项被关闭，或者你希望更快地完成这一过程，`electLeader()` 方法可以触发此过程。
+- Unclean Leader（不干净 Leader）选举：如果一个分区的 Leader 副本变得不可用，而其他副本没有资格成为 Leader（通常是因为它们缺少数据），该分区将没有 Leader，因此不可用。解决此问题的一种方法是触发 "unclean" Leader 选举——这意味着将一个本来没有资格成为 Leader 的副本选举为 Leader。这将导致**数据丢失**——所有写入旧 Leader 但未复制到新 Leader 的事件都将丢失。`electLeader()` 方法也可以用于触发 unclean Leader 选举。
 
 ```java
 Set<TopicPartition> electableTopics = new HashSet<>();
@@ -479,7 +479,7 @@ System.out.println("Description of demo topic:" + topicDescription);
 
 ## 测试
 
-Apache Kafka 提供了一个测试类 **MockAdminClient**，你可以用它初始化任意数量的 Broker，并用于测试你的应用程序在没有实际运行 Kafka 集群、也没有实际在上面执行管理操作的情况下是否能正确行为。一些方法有非常全面的模拟——你可以用 MockAdminClient 创建主题，后续的 `listTopics()` 调用将列出你"创建"的主题。
+Apache Kafka 提供了一个测试类 MockAdminClient，你可以用它初始化任意数量的 Broker，并用于测试你的应用程序在没有实际运行 Kafka 集群、也没有实际在上面执行管理操作的情况下是否能正确行为。一些方法有非常全面的模拟——你可以用 MockAdminClient 创建主题，后续的 `listTopics()` 调用将列出你"创建"的主题。
 
 然而，并非所有方法都被模拟了——如果你在 2.5 或更早版本中使用 AdminClient 并调用 MockAdminClient 的 `incrementalAlterConfigs()`，你将收到一个 `UnsupportedOperationException`，但你可以通过**注入你自己的实现**来处理这种情况。
 
@@ -586,31 +586,31 @@ AdminClient 是你 Kafka 开发工具箱中的一个**有用工具**。对于想
 
 ## 本章选择题
 
-1. **AdminClient 的 API 特性是什么？**
+1. AdminClient 的 API 特性是什么？
    - A. 同步阻塞式
    - B. 异步最终一致性
    - C. 同步强一致性
    - D. 纯事件驱动
 
-2. **在 AdminClient 中，`createPartitions` 方法的参数是以下哪个？**
+2. 在 AdminClient 中，`createPartitions` 方法的参数是以下哪个？
    - A. 新增的分区数
    - B. 扩展后的分区总数
    - C. 要删除的分区数
    - D. 每个 Broker 上的分区数
 
-3. **`alterConsumerGroupOffsets` 操作失败的最常见原因是什么？**
+3. `alterConsumerGroupOffsets` 操作失败的最常见原因是什么？
    - A. 网络超时
    - B. Topic 不存在
    - C. 消费者组仍然活跃
    - D. Broker 磁盘空间不足
 
-4. **Kafka 中"Unclean Leader 选举"指的是什么？**
+4. Kafka 中"Unclean Leader 选举"指的是什么？
    - A. 选举数据最完整的副本作为 Leader
    - B. 选举一个原本无资格成为 Leader 的副本作为 Leader（可能导致数据丢失）
    - C. 重启失败的 Broker
    - D. 删除所有副本后重新创建
 
-5. **关于 AdminClient 配置中的 `client.dns.lookup`，以下哪个说法是正确的？**
+5. 关于 AdminClient 配置中的 `client.dns.lookup`，以下哪个说法是正确的？
    - A. 默认值 `use_all_dns_ips` 适合大多数场景
    - B. `resolve_canonical_bootstrap_servers_only` 适用于使用 SASL 认证 + DNS 别名的场景
    - C. 此配置在任何版本中都不存在
@@ -619,10 +619,10 @@ AdminClient 是你 Kafka 开发工具箱中的一个**有用工具**。对于想
 <details>
 <summary>查看答案</summary>
 
-1. **B. 异步最终一致性** — AdminClient 每个方法返回 Future/Result 对象，Controller 状态更新后 Future 完成，但所有 Broker 知晓新状态需要时间。
-2. **B. 扩展后的分区总数** — `createPartitions` 接受 `NewPartitions.increaseTo(totalCount)`，指定添加后的总分区数，而非新增数。
-3. **C. 消费者组仍然活跃** — 活跃的消费者组会阻止偏移量修改，Kafka 会抛出 `UnknownMemberIdException`。
-4. **B. 选举一个原本无资格成为 Leader 的副本作为 Leader（可能导致数据丢失）** — Unclean Leader 选举会丢失未复制到新 Leader 的数据。
-5. **B. `resolve_canonical_bootstrap_servers_only` 适用于使用 SASL 认证 + DNS 别名的场景** — 此配置会展开 DNS 别名，使 SASL 认证时主机名匹配。
+1. B. 异步最终一致性 — AdminClient 每个方法返回 Future/Result 对象，Controller 状态更新后 Future 完成，但所有 Broker 知晓新状态需要时间。
+2. B. 扩展后的分区总数 — `createPartitions` 接受 `NewPartitions.increaseTo(totalCount)`，指定添加后的总分区数，而非新增数。
+3. C. 消费者组仍然活跃 — 活跃的消费者组会阻止偏移量修改，Kafka 会抛出 `UnknownMemberIdException`。
+4. B. 选举一个原本无资格成为 Leader 的副本作为 Leader（可能导致数据丢失） — Unclean Leader 选举会丢失未复制到新 Leader 的数据。
+5. B. `resolve_canonical_bootstrap_servers_only` 适用于使用 SASL 认证 + DNS 别名的场景 — 此配置会展开 DNS 别名，使 SASL 认证时主机名匹配。
 
 </details>

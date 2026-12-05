@@ -52,6 +52,16 @@ const childFolders = folder
   : []
 const introNote = folder?.introNoteSlug ? graph.bySlug.get(folder.introNoteSlug) : null
 
+
+function collectSlugs(folder: VaultFolder): string[] {
+  const slugs = folder.notes.map((n) => n.slug)
+  for (const childPath of folder.childFolders) {
+    const child = graph.folders.get(childPath)
+    if (child) slugs.push(...collectSlugs(child))
+  }
+  return slugs
+}
+
 const folderCrumbs = folder
   ? folder.folderPath.split("/").map((part, idx, arr) => {
       const fPath = arr.slice(0, idx + 1).join("/")
@@ -65,7 +75,7 @@ const folderCrumbs = folder
 
 {
   props.kind === "note" && rendered ? (
-    <ArticleLayout note={props.note} graph={graph} html={rendered.html} toc={rendered.toc} />
+    <ArticleLayout note={props.note} graph={graph} html={rendered.html} toc={rendered.toc} hasMath={rendered.hasMath} />
   ) : (
     folder && (
       <BaseLayout
@@ -106,9 +116,10 @@ const folderCrumbs = folder
               </h2>
               <div class="subfolder-grid">
                 {childFolders.map((cf) => (
-                  <a href={cf.href} class="subfolder-card">
+                  <a href={cf.href} class="subfolder-card" data-folder-slugs={JSON.stringify(collectSlugs(cf))}>
                     <span class="subfolder-name">{cf.name}</span>
                     <span class="subfolder-meta">{cf.totalNotes} 篇文章</span>
+                    <span class="subfolder-read-progress" data-folder-read-progress></span>
                   </a>
                 ))}
               </div>
@@ -123,9 +134,10 @@ const folderCrumbs = folder
               <ul class="chapter-list">
                 {folder.notes.map((item) => (
                   <li class="chapter-row">
-                    <a href={item.href}>
+                    <a href={item.href} data-listing-slug={item.slug}>
                       <div class="chapter-row-top">
                         <span class="chapter-row-title">{item.title}</span>
+                        <span class="chapter-read-badge" data-read-badge hidden>✓ 已读</span>
                         <span class="chapter-row-meta">
                           {item.readingMinutes} 分钟 · {item.date}
                         </span>

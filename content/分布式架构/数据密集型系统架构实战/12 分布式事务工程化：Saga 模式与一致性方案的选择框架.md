@@ -225,11 +225,11 @@ Saga 将跨服务的"全局事务"分解为一系列"局部事务"，每个局�
 | Saga 变体 | 通信方式 | 协调方式 | 原子性 | 耦合 |
 |-----------|---------|---------|-------|------|
 | **Epic Saga** | 同步 | 编排 | 高 | 高 |
-| **Phone Tag Saga** | 同步 | 编舞 | 高 | 中高 |
-| **Fairy Tale Saga** | 异步 | 编排 | 中 | 中 |
-| **Time Travel Saga** | 异步 | 编舞 | 中 | 低中 |
-| **Fantasy Fiction Saga** | 同步 | 编排（并行） | 高 | 高 |
-| **Horror Story Saga** | 异步 | 编舞（无策略） | 低 | 低 |
+| Phone Tag Saga | 同步 | 编舞 | 高 | 中高 |
+| Fairy Tale Saga | 异步 | 编排 | 中 | 中 |
+| Time Travel Saga | 异步 | 编舞 | 中 | 低中 |
+| Fantasy Fiction Saga | 同步 | 编排（并行） | 高 | 高 |
+| Horror Story Saga | 异步 | 编舞（无策略） | 低 | 低 |
 
 ### 6.3 Epic Saga：同步编排
 
@@ -454,7 +454,16 @@ Accepted
 所以选择框架的入口不是模式清单，而是两个问题：不一致的窗口对用户和账目可见吗，它持续多久会变成实质错误。答案决定了要不要为强一致付 2PC 的阻塞，还是用补偿把账记平。先回答业务问题，才不会把 Saga 当万能药，也不会在关键路径上省掉幂等。
 
 > [!info] 专栏导航
-> 本文是 [[00 专栏导览|数据密集型系统架构实战专栏]] 的第 12 篇，深入分布式事务的工程化方案。上一篇 [[11 数据拆分之困：运营数据的分离策略与四大权衡]] 讨论了数据分离的策略和权衡，本文在此基础上讨论数据分离后最核心的挑战——分布式事务如何工程化。下一篇 13 一致性与共识工程实践 将从 DDIA 的视角深入一致性和共识的底层机制——线性一致性、因果一致性、Raft/Paxos 共识协议的工程实现。
+> 本文是 [[分布式架构/数据密集型系统架构实战/00 专栏导览|数据密集型系统架构实战专栏]] 的第 12 篇，深入分布式事务的工程化方案。上一篇 [[11 数据拆分之困：运营数据的分离策略与四大权衡]] 讨论了数据分离的策略和权衡，本文在此基础上讨论数据分离后最核心的挑战——分布式事务如何工程化。下一篇 13 一致性与共识工程实践 将从 DDIA 的视角深入一致性和共识的底层机制——线性一致性、因果一致性、Raft/Paxos 共识协议的工程实现。
+
+---
+
+## 参考资料
+
+1. Mark Richards、Neal Ford, *Software Architecture: The Hard Parts*, O'Reilly, 2021，分布式事务与 Saga 相关章节
+2. Hector Garcia-Molina, Kenneth Salem, *Sagas*, SIGMOD 1987
+3. Pat Helland, *Life beyond Distributed Transactions: an Apostate's Opinion*, CIDR 2007
+4. Apache Seata Documentation, https://seata.apache.org/docs/overview/what-is-seata
 
 ---
 

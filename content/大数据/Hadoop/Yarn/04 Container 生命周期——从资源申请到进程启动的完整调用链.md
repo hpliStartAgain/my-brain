@@ -224,7 +224,7 @@ sequenceDiagram
 
 ### 3.5 共享缓存的容量与淘汰
 
-本地缓存不是无限的。`yarn.nodemanager.localizer.cache.target-size-mb` 默认 10240，即每个 NM 十吉字节。配置注释里有一句关键限定：这个目标容量**只算 PUBLIC 与 PRIVATE**，不含 `APPLICATION`。原因是应用级资源由应用生命周期兜底，容器结束、应用结束时它们自然被删，不需要缓存线程操心。
+本地缓存不是无限的。`yarn.nodemanager.localizer.cache.target-size-mb` 默认 10240，即每个 NM 十吉字节。配置注释里有一句关键限定：这个目标容量只算 PUBLIC 与 PRIVATE，不含 `APPLICATION`。原因是应用级资源由应用生命周期兜底，容器结束、应用结束时它们自然被删，不需要缓存线程操心。
 
 淘汰由 `LocalCacheCleaner` 执行，触发周期是 `yarn.nodemanager.localizer.cache.cleanup.interval-ms`（默认 600000，十分钟）。判定条件两条：引用计数为零（没有容器在用）、加入淘汰集合后按最近使用时间排序取超出目标容量的部分。这里用了一个 `LRUCacheHashMap` 做近期清理记录，避免同一批资源被反复选中。两点推论：其一，正在运行的容器不会因为缓存超限而丢资源，因为引用计数不为零；其二，缓存的实际峰值可以显著超过目标容量，因为清理是周期性的、不是实时的——把一个 300MB 归档在十分钟内分发到二十个不同应用（且都声明为 `PUBLIC`），峰值就是 6GB，目标容量拦不住。
 
@@ -296,7 +296,7 @@ flowchart TD
     J --> K["状态转 RUNNING，ContainersMonitor 开始周期采样"]
 ```
 
-图里 `D` 与 `G` 两个节点容易混：脚本**先写在 nmPrivate 私有区**，校验通过后才被拷到用户可见的工作目录。私有区里的路径是 `nmPrivate/<appId>/<containerId>/launch_container.sh`，权限模式在代码里写死为 `0700`；拷贝动作由 `ContainerExecutor.prepareContainer` 完成，拷贝后的属主是容器所属用户。这样容器用户只能看到属于自己那一份可执行脚本，既看不到别的容器脚本，也无法在脚本被创建之后篡改内容——`LinuxContainerExecutor` 会校验脚本所有者必须是 NM 用户，否则拒绝执行。审计与防注入这两件事，靠的就是"先写私有区、后拷工作目录"这个顺序。
+图里 `D` 与 `G` 两个节点容易混：脚本先写在 nmPrivate 私有区，校验通过后才被拷到用户可见的工作目录。私有区里的路径是 `nmPrivate/<appId>/<containerId>/launch_container.sh`，权限模式在代码里写死为 `0700`；拷贝动作由 `ContainerExecutor.prepareContainer` 完成，拷贝后的属主是容器所属用户。这样容器用户只能看到属于自己那一份可执行脚本，既看不到别的容器脚本，也无法在脚本被创建之后篡改内容——`LinuxContainerExecutor` 会校验脚本所有者必须是 NM 用户，否则拒绝执行。审计与防注入这两件事，靠的就是"先写私有区、后拷工作目录"这个顺序。
 
 ### 4.2 脚本里到底有什么
 
@@ -343,7 +343,7 @@ PID 落在 `nmPrivate/<appId>/<containerId>.pid`，进程退出后退出码落�
 
 `CONTAINER_LAUNCHED` 之后状态进 `RUNNING`，NM 的活并没有结束。`ContainersMonitor` 开始按 `yarn.nodemanager.container-monitor.interval-ms` 周期采样每个容器进程树的物理内存与虚拟内存，与容器申请的资源量比对；超限则投递 `KILL_CONTAINER`，并在诊断信息里写下那句标志性的 `is running beyond physical memory limits`。物理内存检查由 `yarn.nodemanager.pmem-check-enabled`（默认 `true`）控制，虚拟内存检查由 `yarn.nodemanager.vmem-check-enabled`（默认 `true`）与 `yarn.nodemanager.vmem-pmem-ratio`（默认 2.1）共同控制。
 
-这一段属于监控范畴，但在本篇的状态机语境里有一个必须点出的后果：**超限走 `KILLING` 分支**，不是 `EXITED_WITH_FAILURE`。所以一个因为 OOM 被杀的容器，在 NM 侧的状态序列是 `RUNNING` → `KILLING` → `CONTAINER_CLEANEDUP_AFTER_KILL` → `DONE`，而不是很多人以为的直接退出。由此产生的诊断信息落在 `KILLING` 那一步，`diagnostics` 里写的是 `running beyond physical memory limits` 加当时的使用量，这是判断"是不是内存超限"最直接的证据。
+这一段属于监控范畴，但在本篇的状态机语境里有一个必须点出的后果：超限走 `KILLING` 分支，不是 `EXITED_WITH_FAILURE`。所以一个因为 OOM 被杀的容器，在 NM 侧的状态序列是 `RUNNING` → `KILLING` → `CONTAINER_CLEANEDUP_AFTER_KILL` → `DONE`，而不是很多人以为的直接退出。由此产生的诊断信息落在 `KILLING` 那一步，`diagnostics` 里写的是 `running beyond physical memory limits` 加当时的使用量，这是判断"是不是内存超限"最直接的证据。
 
 ---
 
@@ -403,7 +403,7 @@ flowchart LR
 
 ### 5.4 137 到底是不是 OOM
 
-137 只是一个事实：进程收到了 `SIGKILL`。谁发的、为什么发，它一个字都没说。可能是 NM 因为超出物理内存杀它，可能是 NM 因为超出虚拟内存杀它，可能是 AM 主动 `stopContainer` 时先 `SIGTERM` 再补一刀，也可能是**宿主机内核的 OOM killer** 看容器不顺眼把它干掉——最后这种与 YARN 完全无关，YARN 只是被动地看到一个 137。
+137 只是一个事实：进程收到了 `SIGKILL`。谁发的、为什么发，它一个字都没说。可能是 NM 因为超出物理内存杀它，可能是 NM 因为超出虚拟内存杀它，可能是 AM 主动 `stopContainer` 时先 `SIGTERM` 再补一刀，也可能是宿主机内核的 OOM killer 看容器不顺眼把它干掉——最后这种与 YARN 完全无关，YARN 只是被动地看到一个 137。
 
 四步判定，按顺序做，每一步都能排除一类原因：
 

@@ -93,17 +93,17 @@ kthread+0x10b/0x130
 ret_from_fork+0x1f/0x40
 ```
 
-Linux rwsem（读写信号量）在 RHEL8 内核中采用**写优先（writer-biased）**策略：一旦有 writer 进入等待队列，所有后续的新 reader 均被阻塞（通过将 reader 加入等待队列而非直接累加读者计数），目的是防止 writer 无限饥饿。
+Linux rwsem（读写信号量）在 RHEL8 内核中采用写优先（writer-biased）策略：一旦有 writer 进入等待队列，所有后续的新 reader 均被阻塞（通过将 reader 加入等待队列而非直接累加读者计数），目的是防止 writer 无限饥饿。
 
 因此，任何进程（zabbix_agentd、ps、top、w 等）只要尝试通过 `access_process_vm` 读取 alloy 的内存映射，都会在 `rwsem_down_read_slowpath` 处阻塞，立即进入 D 状态。
 
-这也解释了 **load average 在 ~100 处停止增长**的现象：等于当时所有积压的 D 状态进程数，新进程一旦创建并尝试执行 ps/w/top 就立刻进入 D 态，最终达到饱和。
+这也解释了 load average 在 ~100 处停止增长的现象：等于当时所有积压的 D 状态进程数，新进程一旦创建并尝试执行 ps/w/top 就立刻进入 D 态，最终达到饱和。
 
 ---
 
 ### Q3：为什么 khugepaged 拿不到 mmap\_sem 写锁？
 
-因为 alloy 的某个 goroutine（**PID 879756**）**持有 mmap\_sem 读锁**，但该 goroutine 自身阻塞在 **swap IO + cgroup 内存申请**路径上，无法运行、无法释放锁。
+因为 alloy 的某个 goroutine（**PID 879756**）持有 mmap\_sem 读锁，但该 goroutine 自身阻塞在 swap IO + cgroup 内存申请路径上，无法运行、无法释放锁。
 
 PID 879756 的 kernel stack（来自 `/var/log/messages` hung_task 输出）：
 
@@ -133,9 +133,9 @@ page_fault+0x1e/0x30
 
 解读：该 goroutine 触发缺页中断，发现目标页在 swap 分区（`do_swap_page`），尝试换入（`swapin_readahead`）。换入时需向 cgroup 申请内存配额（`mem_cgroup_swapin_charge_page → try_charge`），但 alloy cgroup 已满（MemoryLimit=512M），内核被迫执行 cgroup 内存回收（`try_to_free_mem_cgroup_pages`），回收过程中需等待页 IO（`wait_on_page_bit → io_schedule`）。
 
-**此时该 goroutine 持有 mmap\_sem 读锁**（`do_user_addr_fault` 在获取读锁后、释放之前卡住），形成**锁持有者阻塞（lock holder blocking）**。CPU20 99% iowait 即为此处的磁盘等待。
+此时该 goroutine 持有 mmap\_sem 读锁（`do_user_addr_fault` 在获取读锁后、释放之前卡住），形成锁持有者阻塞（lock holder blocking）。CPU20 99% iowait 即为此处的磁盘等待。
 
-> ⚠️ 注意：**系统 swap 并未耗尽**（`mem_swap_free` 监控显示全程保持 ~3.25G 以上可用）。真正耗尽的是 **alloy cgroup 的 512MB 内存配额**。阻塞发生在 cgroup 内存控制器层面，而非系统 swap 物理满。
+> ⚠️ 注意：**系统 swap 并未耗尽**（`mem_swap_free` 监控显示全程保持 ~3.25G 以上可用）。真正耗尽的是 alloy cgroup 的 512MB 内存配额。阻塞发生在 cgroup 内存控制器层面，而非系统 swap 物理满。
 
 alloy 其他 goroutine（879791、879798、879829、879987、880169、880170、880240）的 stack 均为：
 
@@ -169,17 +169,17 @@ alloy 进程正在被终止（`do_exit`，可能是 cgroup OOM kill），退出�
 
 因为 alloy 的内存使用量超过了 systemd cgroup MemoryLimit（512M），内核将 alloy 的匿名页换出到 swap 分区。
 
-**alloy 内存为什么超过 512M？**
+alloy 内存为什么超过 512M？
 
 alloy 在内存中持有一个约 **93MB** 大小的、等待重试发送到 Loki 的 batch buffer（无 WAL，无磁盘持久化，全部驻留内存）。加上 Go runtime 的堆内存（goroutine 栈、filepoller、pipeline 缓冲等），总内存轻松超过 512M。
 
-**这个 93MB 的 batch 来自哪里？**
+这个 93MB 的 batch 来自哪里？
 
-来自 `hiveserver2-gc.log.0.current`（89MB）。alloy 采集该文件时，每次检测到文件被循环截断（`Re-opening truncated file`），就从 position 0 重新读取整个文件内容。由于 `offline_hs2_gc` job 没有配置 multiline，alloy 将整个文件内容合并为**一条 93MB 的超大日志条目**送入 pipeline。
+来自 `hiveserver2-gc.log.0.current`（89MB）。alloy 采集该文件时，每次检测到文件被循环截断（`Re-opening truncated file`），就从 position 0 重新读取整个文件内容。由于 `offline_hs2_gc` job 没有配置 multiline，alloy 将整个文件内容合并为一条 93MB 的超大日志条目送入 pipeline。
 
-**为什么 batch 一直留在内存中不释放？**
+为什么 batch 一直留在内存中不释放？
 
-Loki 有速率限制（约 9MB/s），93MB 单批次远超限制，Loki 持续返回 429 Too Many Requests。alloy 配置中未设置 `max_backoff_retries`（无重试上限），按指数退避无限重试，**retry buffer 长期占用 ~93MB 内存不释放**。
+Loki 有速率限制（约 9MB/s），93MB 单批次远超限制，Loki 持续返回 429 Too Many Requests。alloy 配置中未设置 `max_backoff_retries`（无重试上限），按指数退避无限重试，retry buffer 长期占用 ~93MB 内存不释放。
 
 ---
 
@@ -251,7 +251,7 @@ flowchart TD
 
 ## 六、错误排查操作：swapoff 为何加重死锁
 
-排查过程中执行了 `swapoff /dev/sda3`，**该操作是 mmap\_sem 死锁场景下的禁忌操作**。
+排查过程中执行了 `swapoff /dev/sda3`，该操作是 mmap\_sem 死锁场景下的禁忌操作。
 
 `swapoff` 的语义是将 swap 分区上的所有页面（约 960MB）全部迁移回 RAM。内核对每个 swap 页调用 `try_to_unmap`，该函数需通过反向映射（RMAP）找到所有引用该物理页的进程并更新页表，这个过程需要持有对应 mm 的 mmap\_sem（读锁或写锁）以及页表锁。
 
@@ -316,7 +316,7 @@ May  6 19:34:xx kernel: INFO: task alloy:879791 blocked for more than 120 second
 
 ## 八、根本原因（一句话）
 
-> hiveserver2 GC 日志文件被循环截断后，alloy 每次重读整个 89MB 文件形成 93MB 超大 batch，Loki 429 限速叠加无重试上限导致 batch 永久驻留内存，alloy cgroup 512MB 内存配额耗尽，某个 Go goroutine 在**持有 mmap\_sem 读锁**的状态下阻塞于 cgroup 内存换入 IO；THP（khugepaged）此时竞争同一 mm 的 mmap\_sem 写锁，Linux rwsem 写优先语义屏蔽了所有后续读锁请求，导致系统上所有读取 `/proc/[alloy-pid]/cmdline` 的进程全部进入 D 状态，引发内核级联死锁，系统表面可用（SSH 正常）但所有进程管理功能失效。
+> hiveserver2 GC 日志文件被循环截断后，alloy 每次重读整个 89MB 文件形成 93MB 超大 batch，Loki 429 限速叠加无重试上限导致 batch 永久驻留内存，alloy cgroup 512MB 内存配额耗尽，某个 Go goroutine 在持有 mmap\_sem 读锁的状态下阻塞于 cgroup 内存换入 IO；THP（khugepaged）此时竞争同一 mm 的 mmap\_sem 写锁，Linux rwsem 写优先语义屏蔽了所有后续读锁请求，导致系统上所有读取 `/proc/[alloy-pid]/cmdline` 的进程全部进入 D 状态，引发内核级联死锁，系统表面可用（SSH 正常）但所有进程管理功能失效。
 
 ---
 
@@ -430,11 +430,11 @@ sysctl -p
 
 ## 十、经验教训
 
-1. **cgroup 内存限制 ≠ 系统内存充裕就没问题**：物理内存 251GB、swap 3.25G 充裕，但 alloy 的 512MB cgroup 配额仍然可以触发内核级死锁。
-2. **THP 是 Go 进程的隐患**：Go runtime 主动调用 `madvise(MADV_HUGEPAGE)`，使 heap 成为 khugepaged 扫描目标。在大内存节点上，**所有运行 Go 进程的主机都应关闭 THP**。
-3. **swapoff 在 mmap\_sem 死锁场景是禁忌**：直觉上"清空 swap 能缓解"，实际上 `try_to_unmap` 会增加更多 mmap\_sem 竞争者，加重死锁。
-4. **hung\_task watchdog 是黄金线索**：`/var/log/messages` 中的 120s 超时报告精确定位了死锁起点（19:34）和具体的锁持有者 goroutine（PID 879756）。
-5. **日志采集器的内存隔离必须严格**：alloy 作为基础设施组件运行在每台节点上，其内存失控会通过内核路径影响整机稳定性，需要严格的 batch\_size + WAL 配置。
+1. cgroup 内存限制 ≠ 系统内存充裕就没问题：物理内存 251GB、swap 3.25G 充裕，但 alloy 的 512MB cgroup 配额仍然可以触发内核级死锁。
+2. THP 是 Go 进程的隐患：Go runtime 主动调用 `madvise(MADV_HUGEPAGE)`，使 heap 成为 khugepaged 扫描目标。在大内存节点上，所有运行 Go 进程的主机都应关闭 THP。
+3. swapoff 在 mmap\_sem 死锁场景是禁忌：直觉上"清空 swap 能缓解"，实际上 `try_to_unmap` 会增加更多 mmap\_sem 竞争者，加重死锁。
+4. hung\_task watchdog 是黄金线索：`/var/log/messages` 中的 120s 超时报告精确定位了死锁起点（19:34）和具体的锁持有者 goroutine（PID 879756）。
+5. 日志采集器的内存隔离必须严格：alloy 作为基础设施组件运行在每台节点上，其内存失控会通过内核路径影响整机稳定性，需要严格的 batch\_size + WAL 配置。
 
 ---
 

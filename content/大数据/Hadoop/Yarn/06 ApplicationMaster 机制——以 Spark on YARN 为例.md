@@ -184,7 +184,7 @@ java \
 
 命令拉起来之后，`CoarseGrainedExecutorBackend` 要先连上 driver（`spark://CoarseGrainedScheduler@...`）才算注册成功；注册成功后 driver 才把它纳入调度池，才开始往上派 task。这条从 executor 到 driver 的握手是**反向注册**，方向与申请链路正好相反，也是 client 模式对网络要求苛刻的根源。在这之前，YARN 的视角里容器已经 RUNNING，Spark 的视角里 executor 数量还是零。
 
-**容器起来不等于 executor 可用**，这个中间态是所有"申请到了却卡住"类问题的藏身处。判据很简单：看 driver 日志里 executor 数量是否增长，看 AM 日志里 `Launching container ...` 之后有没有对应的注册回执，再看 YARN 里该容器的状态是不是 RUNNING 且退出码为空。三者对不上，就是注册链路断了，而不是资源没给。
+容器起来不等于 executor 可用，这个中间态是所有"申请到了却卡住"类问题的藏身处。判据很简单：看 driver 日志里 executor 数量是否增长，看 AM 日志里 `Launching container ...` 之后有没有对应的注册回执，再看 YARN 里该容器的状态是不是 RUNNING 且退出码为空。三者对不上，就是注册链路断了，而不是资源没给。
 
 ### 3.5 内存换算：executor.memory 为什么变成更大的容器
 
@@ -411,7 +411,7 @@ graph TD
 
 ### 5.5 AM 内存不足的表现
 
-**AM 内存不足时先死的是 driver**，所以它的形态与 executor 失败完全不同，有三种表现。
+AM 内存不足时先死的是 driver，所以它的形态与 executor 失败完全不同，有三种表现。
 
 第一种是堆内 OOM。堆里装不下 DAG 或结果汇总，抛 `java.lang.OutOfMemoryError: Java heap space`，AM 容器以非零退出码结束，RM 记为 attempt 失败。这种最好判，日志里有一行明确的异常。
 
@@ -558,7 +558,7 @@ graph TD
 
 这类调整的动机通常是"executor 老被杀，加内存就好了"。加完之后，容器申请量按 1.1 倍的速度涨，很快就撞上 `yarn.scheduler.maximum-allocation-mb`（默认 8192 MiB）或者某个节点的剩余资源上限，于是从"被杀"变成"申请不出来"，而症状换了一个，人还在原来的方向上找。
 
-正确的动作顺序是先算容器账，再决定加哪里：容器申请量 = 堆 + 非堆 + 堆外 + Python 额度，规整到 `yarn.scheduler.minimum-allocation-mb` 的整数倍；确认这个数没有超过集群的单容器上限；确认节点剩余资源能装下这个规格；最后才决定是加堆还是加非堆。**先算容器账，再加内存**，顺序反了就是拿一次故障换一次更贵的故障。
+正确的动作顺序是先算容器账，再决定加哪里：容器申请量 = 堆 + 非堆 + 堆外 + Python 额度，规整到 `yarn.scheduler.minimum-allocation-mb` 的整数倍；确认这个数没有超过集群的单容器上限；确认节点剩余资源能装下这个规格；最后才决定是加堆还是加非堆。先算容器账，再加内存，顺序反了就是拿一次故障换一次更贵的故障。
 
 ---
 

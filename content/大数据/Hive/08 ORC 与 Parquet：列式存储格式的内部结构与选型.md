@@ -349,7 +349,7 @@ ORC 的整型列用 RLE v2，按数据形态在四种模式间自动选择：短
 
 字典编码不是永远划算。唯一值数量接近行数时，字典表本身就和原始数据一样大，下标还多占空间，压缩比反而下降。ORC 用三个阀判断退化和退出：
 
-- `orc.dictionary.key.threshold`，默认 **0.8**。唯一键数超过非空行数的这个比例，关闭字典编码。
+- `orc.dictionary.key.threshold`，默认 0.8。唯一键数超过非空行数的这个比例，关闭字典编码。
 - `orc.dictionary.max.size.bytes`，默认 0，即不按字节数限制；设成正数后字典总量超过阈值就关闭。
 - `orc.dictionary.early.check`，默认 true。判定发生在写完第一个行组索引跨度（默认一万行）之后，不是写完整个 stripe 再回头改，判定结果此后不再变化。
 
@@ -672,7 +672,7 @@ TBLPROPERTIES (
 11. [parquet-format PageIndex.md](https://github.com/apache/parquet-format/blob/master/PageIndex.md)：ColumnIndex 与 OffsetIndex 的设计动机与布局
 12. [parquet-java ParquetOutputFormat.java](https://github.com/apache/parquet-java/blob/master/parquet-hadoop/src/main/java/org/apache/parquet/hadoop/ParquetOutputFormat.java) 与 [ParquetProperties.java](https://github.com/apache/parquet-java/blob/master/parquet-column/src/main/java/org/apache/parquet/column/ParquetProperties.java)：`parquet.block.size`、`parquet.page.size`、写者版本与压缩默认值
 13. [Dremel: Interactive Analysis of Web-Scale Datasets](https://research.google/pubs/pub36632/)：重复层次与定义层次的原始论文
-14. [[00 专栏导览]]（本知识库）：Hive 专栏的阅读顺序与本篇定位
+14. [[大数据/Hive/00 专栏导览|00 专栏导览]]（本知识库）：Hive 专栏的阅读顺序与本篇定位
 
 ---
 

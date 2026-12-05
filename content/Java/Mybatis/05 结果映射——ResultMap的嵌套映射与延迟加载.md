@@ -575,7 +575,7 @@ private CacheKey createRowKey(ResultMap resultMap, ResultSetWrapper rsw, String 
 }
 ```
 
-`createRowKeyForMappedProperties` 只处理 `isSimple()` 的映射，逐列取出值，非 null 时把列名和值各 `update` 一次。两处细节决定了行键的强弱：**列值为 null 时这一组不进入键**，所以复合主键里有 null 列时行键会变窄；`updateCount` 小于 2 时直接返回 `CacheKey.NULL_CACHE_KEY`，而 `getRowValue` 里对空键的登记是**跳过**的，于是空键等价于"这一行永远不复用"。
+`createRowKeyForMappedProperties` 只处理 `isSimple()` 的映射，逐列取出值，非 null 时把列名和值各 `update` 一次。两处细节决定了行键的强弱：列值为 null 时这一组不进入键，所以复合主键里有 null 列时行键会变窄；`updateCount` 小于 2 时直接返回 `CacheKey.NULL_CACHE_KEY`，而 `getRowValue` 里对空键的登记是**跳过**的，于是空键等价于"这一行永远不复用"。
 
 ### 6.2 回退链：没有 `<id>` 时按什么合并
 
@@ -884,7 +884,7 @@ if (queryStack == 0) {
 }
 ```
 
-嵌套查询发生在父查询的 `ResultSetHandler` 阶段，此时父查询还没返回，`queryStack` 大于 0，所以**父语句执行期间的嵌套查询共享同一份一级缓存**，即便配的是 `STATEMENT`。如果一批订单里有多条指向同一个用户，第二条之后的嵌套查询会命中缓存，实际 SQL 数小于 N 加 1。`STATEMENT` 切掉的是跨语句复用：两次调用同一个查询方法之间不再命中。
+嵌套查询发生在父查询的 `ResultSetHandler` 阶段，此时父查询还没返回，`queryStack` 大于 0，所以父语句执行期间的嵌套查询共享同一份一级缓存，即便配的是 `STATEMENT`。如果一批订单里有多条指向同一个用户，第二条之后的嵌套查询会命中缓存，实际 SQL 数小于 N 加 1。`STATEMENT` 切掉的是跨语句复用：两次调用同一个查询方法之间不再命中。
 
 再说清另一半：Spring 无事务场景下每次 Mapper 调用都会新建 `SqlSession`，会话级缓存本来就无从跨调用生效，把 `SESSION` 改成 `STATEMENT` 影响不到这类 N+1。一级缓存与二级缓存的命中条件、失效场景，见 [[06 一级缓存与二级缓存——命中条件、失效场景与生产陷阱]]。指望用缓存作用域解决 N+1，方向上就错了一层。
 

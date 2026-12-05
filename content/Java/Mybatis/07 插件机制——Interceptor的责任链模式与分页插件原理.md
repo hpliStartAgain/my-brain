@@ -301,7 +301,7 @@ flowchart TD
 
 在 Spring 里注册插件时，顺序不是由 `@Bean` 方法的书写位置决定的，而是由 Spring 注入 `Interceptor[]` 时的排序决定的。Spring 自 4.0 起支持在集合注入时按 `@Order`/`Ordered`/`@Priority` 排序，值小的排在前面；`MybatisAutoConfiguration` 把这个数组原样传给 `SqlSessionFactoryBean.setPlugins`，随后逐个 `addInterceptor`，于是数组下标越大、入链越晚、越靠外层。
 
-结论是：**`@Order` 值小的在内层**，值大的在外层；这与 Spring AOP 切面的直觉正好相反——切面里 `@Order` 值小意味着优先级高、更靠外。同一个工程里两种代理顺序语义反向，是"插件顺序混乱"最隐蔽的来源之一。稳妥的写法是给每个插件的 `@Order` 加注释写明它要的是"外层"还是"内层"，并把顺序断言写进测试。
+结论是：`@Order` 值小的在内层，值大的在外层；这与 Spring AOP 切面的直觉正好相反——切面里 `@Order` 值小意味着优先级高、更靠外。同一个工程里两种代理顺序语义反向，是"插件顺序混乱"最隐蔽的来源之一。稳妥的写法是给每个插件的 `@Order` 加注释写明它要的是"外层"还是"内层"，并把顺序断言写进测试。
 
 ```java
 @Bean

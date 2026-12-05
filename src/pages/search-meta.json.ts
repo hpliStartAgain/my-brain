@@ -13,6 +13,7 @@ export function GET() {
       tags: n.tags.slice(0, 5),
       summary: n.summary,
       date: n.date,
+      readingMinutes: n.readingMinutes,
     }))
 
   return new Response(JSON.stringify(searchMeta), {

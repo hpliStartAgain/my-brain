@@ -43,7 +43,7 @@ aliases: []
 
 ### 1.3 展示层再叠一层推导
 
-`kubectl get pods` 的 STATUS 与 READY 两列**由客户端函数计算，不是服务端字段**。STATUS 的推导优先级大致是：`deletionTimestamp` 非空则显示 `Terminating`；`status.reason` 非空则显示该 reason（`Evicted`、`Shutdown`、`UnexpectedAdmissionError` 都从这里来）；有容器处于 Waiting 则显示该容器的 reason，init 阶段加 `Init:` 前缀；都不满足才回落到 `phase`。READY 列则是「`ready` 为 true 的容器数 / `spec.containers` 总数」，临时容器不计入，readinessGate 也不计入。
+`kubectl get pods` 的 STATUS 与 READY 两列由客户端函数计算，不是服务端字段。STATUS 的推导优先级大致是：`deletionTimestamp` 非空则显示 `Terminating`；`status.reason` 非空则显示该 reason（`Evicted`、`Shutdown`、`UnexpectedAdmissionError` 都从这里来）；有容器处于 Waiting 则显示该容器的 reason，init 阶段加 `Init:` 前缀；都不满足才回落到 `phase`。READY 列则是「`ready` 为 true 的容器数 / `spec.containers` 总数」，临时容器不计入，readinessGate 也不计入。
 
 由此带来三个实际后果。其一，不同版本的 kubectl 对同一个 Pod 可能显示不同状态，拿两张不同版本的截图做对比，很容易得出「状态变了」的错误结论。其二，`-o json` 里根本没有 STATUS 这一项，脚本若用 `kubectl get pod` 的第三列做判定，等于把一个随时可能调整的渲染结果固化成逻辑。其三，READY 列只数 `spec.containers`，与 `Ready` Condition 并不等价，这一分歧在第 3 章会展开。
 
@@ -327,7 +327,7 @@ stateDiagram-v2
 
 kubelet 为每个容器维护独立的退避计时器。大致规律是：第一次失败后等待约 10 秒重启，之后每次失败把等待翻倍——10 秒、20 秒、40 秒、80 秒、160 秒、300 秒，封顶 5 分钟。容器若持续运行超过一个阈值（社区实现长期以 10 分钟为界，具体以对应版本源码为准）后退避计数归零，下一次崩溃重新从 10 秒起算。
 
-三个容易漏掉的细节。其一，退避是每个容器的，不是每个 Pod 的：双容器 Pod 里只有崩溃的那个进入 `CrashLoopBackOff`，边车容器完全不受影响，这也是为什么 `restartCount` 必须按容器分别看。其二，退避状态**保存在 kubelet 内存中**，kubelet 重启后计时器清零，崩溃容器会被立即重启一次——「重启 kubelet 之后退避消失了几秒又回来了」不是灵异现象，是内存态丢了。其三，拉镜像走的是另一套退避，两套计时器都封顶在 5 分钟量级，互不干扰。
+三个容易漏掉的细节。其一，退避是每个容器的，不是每个 Pod 的：双容器 Pod 里只有崩溃的那个进入 `CrashLoopBackOff`，边车容器完全不受影响，这也是为什么 `restartCount` 必须按容器分别看。其二，退避状态保存在 kubelet 内存中，kubelet 重启后计时器清零，崩溃容器会被立即重启一次——「重启 kubelet 之后退避消失了几秒又回来了」不是灵异现象，是内存态丢了。其三，拉镜像走的是另一套退避，两套计时器都封顶在 5 分钟量级，互不干扰。
 
 ### 5.3 怎么读 CrashLoopBackOff 的时间序列
 

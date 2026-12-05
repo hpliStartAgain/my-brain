@@ -69,6 +69,7 @@ aliases: ["Design Flickr", "设计 Flickr"]
 图 12.1 展示了我们的初始高层架构。分享者和查看者都通过后端发起请求，以上传或下载图片文件。后端与 SQL 服务通信。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     User["用户"] --> Backend["Backend"]
     User --> CDN["CDN"]
@@ -180,6 +181,7 @@ $ tree ~ | head -n 8
 4. 在 CDN 上，按需创建目录，解压缩文件，并把文件写入磁盘。然后将其复制到其他数据中心（参见下一个问题）。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     A["生成缩略图"] --> B["打包并压缩"]
     B --> C["上传到 CDN"]
@@ -216,6 +218,7 @@ flowchart LR
 由于客户端侧处理具有更高的 bug 概率和更高的修复成本，我们在每次部署前都需要投入相当多的资源和时间去测试每一次软件迭代，这会减慢开发速度。我们无法像开发服务那样利用 CI/CD（continuous integration/continuous deployment，持续集成/持续部署）。我们需要采用如图 12.3 所示的软件发布生命周期。每个新版本都先由内部用户手工测试，然后逐步发布给越来越大比例的用户。我们无法快速发布和回滚小改动。由于发布缓慢而繁琐，每次发布通常会包含很多代码变更。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     A["Alpha：内部用户手工测试"] --> B["小比例用户发布"]
     B --> C["更大比例用户发布"]
@@ -233,6 +236,7 @@ flowchart LR
 4. 当我们确信新函数已经足够成熟（我们永远无法确定它绝对没有 bug）时，从代码中移除旧函数。这样清理是为了代码可读性和可维护性。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TD
     A["加入新函数，但继续使用旧函数"] --> B{"发现 bug？"}
     B -- "是" --> C["调试并重新发布"]
@@ -298,6 +302,7 @@ flowchart TD
 19. 取决于 CDN 多快能提供这些（高分辨率和缩略图）图片文件，我们可以立即从文件存储服务中删除这些文件，或者实现一个周期性批处理 ETL 作业，删除一小时前创建的文件。这样的作业也可以向 CDN 查询，以确认文件已复制到多个数据中心，然后再从文件存储服务中删除，但这可能属于过度设计。文件存储服务可以保留文件哈希，以便响应“该文件是否之前已上传”的检查请求。我们还可以实现一个批处理 ETL 作业，删除一小时前创建的哈希。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Backend["Backend Service"] -->|5a / 5b| FS["File Storage Service"]
     FS -->|6 / 14| Obj["Object Storage Service"]
@@ -342,6 +347,7 @@ flowchart LR
 12. 文件存储服务从文件存储 topic 消费该事件，并把缩略图上传到 CDN。第 4 步中关于 orchestration 与网络流量之间的同样讨论，在这里也同样适用。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Backend["Backend / Orchestrator"] -->|2| FS["File Storage Service"]
     FS -->|File Storage Response Topic| Backend

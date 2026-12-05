@@ -156,7 +156,7 @@ flowchart TD
 
 打个比方，三个截获点像给同一条流水线装了三处不同的录像机：一处在原料入库口（`input`），一处在分拣台前（`lookup`），一处在月底盘库时（`full-compaction`）。录下的内容不同，共同点是都得等这一批货验收完才允许调阅。
 
-这张图里最容易被跳过的是"谁在等谁"：三条 changelog 分支最终都要汇到 commit 上，而 commit 在流写下与 Flink checkpoint 对齐。也就是说，无论 changelog 在哪一步产生，下游最早看到它的时刻都是同一个——下一次提交成功之后。producer 的选择改变的是**commit 之前要额外干多少活**，而不是"能不能跳过提交"。
+这张图里最容易被跳过的是"谁在等谁"：三条 changelog 分支最终都要汇到 commit 上，而 commit 在流写下与 Flink checkpoint 对齐。也就是说，无论 changelog 在哪一步产生，下游最早看到它的时刻都是同一个——下一次提交成功之后。producer 的选择改变的是commit 之前要额外干多少活，而不是"能不能跳过提交"。
 
 ### 2.3 四个取值的对照
 
@@ -235,7 +235,7 @@ Flink CDC 的 MySQL 连接器在这一点上是合格的，但它的输出分两
 
 真正决定"下游多快看到"的，是 `lookup-wait` 这个选项。默认值为 `true`，含义是"需要 lookup 时，提交会等待合并完成"。也就是说，一次 checkpoint 到来时，写入端先把内存表刷盘，等 lookup compaction 生成 changelog，然后才提交；提交完成，changelog 才随快照对下游可见。
 
-这条等待链把 changelog 的延迟压到了一个 checkpoint 之内，同时把成本推到了 **checkpoint 时长** 上。运维上最直观的表现是：开了 `lookup` 之后，作业的 checkpoint 从几秒涨到几十秒，而端到端延迟仍是一个 checkpoint 量级——延迟没有变差，是因为它本来就被 checkpoint 卡在这个量级上，而不是因为合并不花时间。同一时间，Checkpoint Alignment 与超时告警开始变多。官方文档在 lookup 一节专门提醒要把 `execution.checkpointing.max-concurrent-checkpoints` 调大，原因就在这里——一次提交在等合并，后面的 checkpoint 不应该跟着排队。
+这条等待链把 changelog 的延迟压到了一个 checkpoint 之内，同时把成本推到了 checkpoint 时长 上。运维上最直观的表现是：开了 `lookup` 之后，作业的 checkpoint 从几秒涨到几十秒，而端到端延迟仍是一个 checkpoint 量级——延迟没有变差，是因为它本来就被 checkpoint 卡在这个量级上，而不是因为合并不花时间。同一时间，Checkpoint Alignment 与超时告警开始变多。官方文档在 lookup 一节专门提醒要把 `execution.checkpointing.max-concurrent-checkpoints` 调大，原因就在这里——一次提交在等合并，后面的 checkpoint 不应该跟着排队。
 
 把 `lookup-wait` 设为 `false`（或用 `write-only` 关掉写入端的合并）可以彻底异步化：写入端不再等合并，吞吐上去了，但 changelog 的产出时间取决于后台合并的进度，延迟从"一个 checkpoint"变成"一次合并周期"，且不再有上限保证。
 
@@ -394,7 +394,7 @@ sequenceDiagram
 
 `none` 之所以"能用"，是因为 Flink 的 Paimon source 内建了一个 normalize 算子。它的职责是给更新流补旧值：按主键缓存上一次的值，收到新值时先发 `-U`（旧），再发 `+U`（新）。从下游算子的视角看，这是一条完整的更新流。
 
-账单在这里：normalize 的**状态大小等于"主键基数 × 行宽"**，而且只增不减（除非配置了状态 TTL）。一张两千万行、行宽几百字节的主键表，normalize 状态在 GB 量级；这份状态要参与 checkpoint，于是 checkpoint 体积、恢复时间、作业内存全被它拖住。文档对此的判断很直接：这个算子非常昂贵，应当避免；同时提供了一个危险的开关 `scan.remove-normalize`，强制摘掉它。
+账单在这里：normalize 的状态大小等于"主键基数 × 行宽"，而且只增不减（除非配置了状态 TTL）。一张两千万行、行宽几百字节的主键表，normalize 状态在 GB 量级；这份状态要参与 checkpoint，于是 checkpoint 体积、恢复时间、作业内存全被它拖住。文档对此的判断很直接：这个算子非常昂贵，应当避免；同时提供了一个危险的开关 `scan.remove-normalize`，强制摘掉它。
 
 `scan.remove-normalize` 的语义是"我确信下游不需要旧值"。它对只做覆盖写的下游是成立的，对聚合类下游是灾难：没有 `-U`，聚合只能累加，结果单调偏差。把它当成"性能优化"来用，是这一章最典型的误用。
 
@@ -414,7 +414,7 @@ changelog 不只能被流读消费，它还能以表的形式被查询，入口�
 
 changelog 文件与数据文件格式相同，这意味着它可以被任何 parquet 读取器打开。实践中确实有人这么干：用 Spark 直接扫表目录，把 `changelog-` 前缀的文件当成一张"变更表"读出来。
 
-这条路**物理上走得通，语义上走不通**，具体是三个陷阱。
+这条路物理上走得通，语义上走不通，具体是三个陷阱。
 
 一是混读。表目录里同一个桶下同时有 `data-` 与 `changelog-` 两类文件，直接扫目录会把两者一起读进来，得到一份既包含状态又包含变更的混合结果，行数对不上任何口径。
 

@@ -20,23 +20,23 @@ aliases:
 - 磁盘 I/O 的模式是什么？
 
 接下来的章节旨在介绍 `perf(1)`，展示事件源，然后展示使用它们的子命令。各节内容包括：
-- **13.1 子命令概览 (Subcommands Overview)**
-- **13.2 一行命令示例 (Example One-Liners)**
-- **事件相关 (Events)**：
-    - **13.3 事件概览 (Events Overview)**
-    - **13.4 硬件事件 (Hardware Events)**
-    - **13.5 软件事件 (Software Events)**
-    - **13.6 追踪点 (Tracepoints)**
-    - **13.7 探针事件 (Probe Events)**
-- **命令相关 (Commands)**：
-    - **13.8 perf stat**
-    - **13.9 perf record**
-    - **13.10 perf report**
-    - **13.11 perf script**
-    - **13.12 perf trace**
-    - **13.13 其他命令 (Other Commands)**
-- **13.14 文档 (Documentation)**
-- **13.15 参考文献 (References)**
+- 13.1 子命令概览 (Subcommands Overview)
+- 13.2 一行命令示例 (Example One-Liners)
+- 事件相关 (Events)：
+    - 13.3 事件概览 (Events Overview)
+    - 13.4 硬件事件 (Hardware Events)
+    - 13.5 软件事件 (Software Events)
+    - 13.6 追踪点 (Tracepoints)
+    - 13.7 探针事件 (Probe Events)
+- 命令相关 (Commands)：
+    - 13.8 perf stat
+    - 13.9 perf record
+    - 13.10 perf report
+    - 13.11 perf script
+    - 13.12 perf trace
+    - 13.13 其他命令 (Other Commands)
+- 13.14 文档 (Documentation)
+- 13.15 参考文献 (References)
 
 前面的章节已经展示了如何使用 `perf(1)` 进行特定目标的分析。本章将重点关注 `perf(1)` 本身。
 
@@ -64,7 +64,7 @@ aliases:
 
 表 13.1 列出了近期 `perf(1)` 版本（来自 Linux 5.6）中的精选子命令。
 
-**表 13.1 精选 perf 子命令**
+表 13.1 精选 perf 子命令
 
 | 章节 | 命令 | 描述 |
 | :--- | :--- | :--- |
@@ -95,7 +95,7 @@ aliases:
 图 13.1 展示了常用的 `perf` 子命令及其数据源 and 输出类型。
 
 ![图 13.1 常用的 perf 子命令](images/chapter-013/page0713_img001.jpeg)
-**图 13.1 常用的 perf 子命令**
+图 13.1 常用的 perf 子命令
 
 其中许多子命令及其他命令将在接下来的章节中解释。如表 13.1 所示，部分子命令已在前面的章节中涵盖。
 
@@ -456,14 +456,14 @@ running (not halted)]
 
 由于这台测试系统的完整输出共有 4,402 行，上述输出在许多地方都被大量删减了。事件类型包括：
 
-- **Hardware event**：主要是处理器事件（使用 PMC 实现）。
-- **Software event**：内核计数器事件。
-- **Hardware cache event**：处理器缓存事件（PMC）。
-- **Kernel PMU event**：性能监控单元（PMU）事件（PMC）。
-- **cache, floating point...**：处理器厂商特定的事件（PMC）及其简短描述。
-- **Raw hardware event descriptor**：使用原始代码指定的 PMC。
-- **Hardware breakpoint**：处理器断点事件。
-- **Tracepoint event**：内核静态插桩事件。
+- Hardware event：主要是处理器事件（使用 PMC 实现）。
+- Software event：内核计数器事件。
+- Hardware cache event：处理器缓存事件（PMC）。
+- Kernel PMU event：性能监控单元（PMU）事件（PMC）。
+- cache, floating point...：处理器厂商特定的事件（PMC）及其简短描述。
+- Raw hardware event descriptor：使用原始代码指定的 PMC。
+- Hardware breakpoint：处理器断点事件。
+- Tracepoint event：内核静态插桩事件。
 - **SDT event**：用户级静态插桩事件（USDT）。
 - **pfm-events**：libpfm 事件（Linux 5.8 中新增）。
 
@@ -929,12 +929,12 @@ perf probe --add 'sdt_node:http__server__request address=+0(arg3):string'
 `stat` 子命令支持许多选项，包括：
 - **-a**：在所有 CPU 上记录（这在 Linux 4.11 中成为默认设置）。
 - **-e event**：记录此事件（或多个事件）。
-- **--filter filter**：为事件设置布尔过滤表达式。
+- --filter filter：为事件设置布尔过滤表达式。
 - **-p PID**：仅记录此 PID。
 - **-t TID**：仅记录此线程 ID。
 - **-G cgroup**：仅记录此 cgroup（用于容器）。
 - **-A**：显示每个 CPU 的计数。
-- **-I interval_ms**：每隔一定间隔（毫秒）打印一次输出。
+- -I interval_ms：每隔一定间隔（毫秒）打印一次输出。
 - **-v**：显示详细消息；使用 `-vv` 显示更多消息。
 
 事件可以是追踪点、软件事件、硬件事件、kprobes、uprobes 和 USDT 探针（参见第 13.3 至 13.7 节）。可以使用通配符以文件通配符风格匹配多个事件（“*” 匹配任何内容，“?” 匹配任何单个字符）。例如，以下命令匹配所有 `sched` 类型的追踪点：
@@ -1051,12 +1051,12 @@ perf record -e tracepoint -a -- sleep 1
 `record` 子命令支持许多选项，包括：
 - **-a**：在所有 CPU 上记录（这在 Linux 4.11 中成为默认设置）。
 - **-e event**：记录此事件（或多个事件）。
-- **--filter filter**：为事件设置布尔过滤表达式。
+- --filter filter：为事件设置布尔过滤表达式。
 - **-p PID**：仅记录此 PID。
 - **-t TID**：仅记录此线程 ID。
 - **-G cgroup**：仅记录此 cgroup（用于容器）。
 - **-g**：记录堆栈轨迹（stack traces）。
-- **--call-graph mode**：使用给定的方法（fp, dwarf 或 lbr）记录堆栈轨迹。
+- --call-graph mode：使用给定的方法（fp, dwarf 或 lbr）记录堆栈轨迹。
 - **-o file**：设置输出文件。
 - **-v**：显示详细消息；使用 `-vv` 显示更多消息。
 
@@ -1091,9 +1091,9 @@ perf record -F 99 -a -g -- sleep 30
 这记录了带有 5 帧堆栈的 `sched_switch` 事件，以及仅带有 1 帧堆栈的 `sched_wakeup` 事件。
 
 请注意，如果堆栈轨迹看起来是断裂的，可能是由于软件未遵循帧指针（frame pointer）寄存器。这在第 5 章《应用程序》第 5.6.2 节“缺失堆栈”中讨论过。除了使用帧指针重新编译软件（例如 `gcc(1) -fno-omit-frame-pointer`）外，不同的堆栈行走方法也可能奏效，可通过 `--call-graph` 选择。选项包括：
-- **--call-graph dwarf**：选择基于调试信息的堆栈行走，这要求可执行文件的调试信息可用（对于某些软件，通过安装名称以 “-dbgsym” 或 “-dbg” 结尾的包来提供）。
-- **--call-graph lbr**：选择 Intel 最后分支记录 (LBR) 堆栈行走，这是一种处理器提供的方法（尽管它通常受限于仅 16 帧的堆栈深度 [^7]，因此其用途也受限）。
-- **--call-graph fp**：选择基于帧指针的堆栈行走（默认值）。
+- --call-graph dwarf：选择基于调试信息的堆栈行走，这要求可执行文件的调试信息可用（对于某些软件，通过安装名称以 “-dbgsym” 或 “-dbg” 结尾的包来提供）。
+- --call-graph lbr：选择 Intel 最后分支记录 (LBR) 堆栈行走，这是一种处理器提供的方法（尽管它通常受限于仅 16 帧的堆栈深度 [^7]，因此其用途也受限）。
+- --call-graph fp：选择基于帧指针的堆栈行走（默认值）。
 
 基于帧指针的堆栈行走在第 3 章《操作系统》第 3.2.7 节“堆栈”中描述。其他类型（dwarf, LBR 和 ORC）在《BPF Performance Tools》 [Gregg 19] 第 2 章“技术”第 2.4 节“堆栈轨迹行走”中描述。
 
@@ -1318,7 +1318,7 @@ perf trace -e block:block_rq_issue,block:block_rq_complete --no-syscalls
 
 进阶的其他能力包括在事件上启动 BPF 程序，以及使用硬件追踪（如 Intel 处理器追踪 (PT) 或 ARM CoreSight）进行逐条指令分析 [Hunter 20]。
 
-以下是 **Intel 处理器追踪 (PT)** 的基本示例。这记录了 `date(1)` 命令的用户态周期：
+以下是 Intel 处理器追踪 (PT) 的基本示例。这记录了 `date(1)` 命令的用户态周期：
 
 ```text
 # perf record -e intel_pt/cyc/u date
@@ -1336,7 +1336,7 @@ Sat Jul 11 05:52:40 PDT 2020
 [...]
 ```
 
-此输出包含了作为机器码的指令。安装并使用 **Intel X86 编码解码器 (XED)** 会将指令打印为汇编代码 [Intelxed 19]：
+此输出包含了作为机器码的指令。安装并使用 Intel X86 编码解码器 (XED) 会将指令打印为汇编代码 [Intelxed 19]：
 
 ```text
 # perf script --insn-trace --xed

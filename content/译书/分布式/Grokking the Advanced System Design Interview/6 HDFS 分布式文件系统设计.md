@@ -17,7 +17,7 @@ aliases: []
 
 HDFS（Hadoop Distributed File System）是一个分布式文件系统，专为存储非结构化数据而构建。它被设计为可靠地存储海量文件，并以高带宽将这些文件流式传输到用户应用程序。
 
-HDFS 是 GFS（Google File System）的一种变体和简化版本。HDFS 的许多架构决策都受到 GFS 设计的启发。HDFS 构建在这样一个核心理念之上：**最高效的数据处理模式是一次写入、多次读取**（write-once, read-many-times）的模式。
+HDFS 是 GFS（Google File System）的一种变体和简化版本。HDFS 的许多架构决策都受到 GFS 设计的启发。HDFS 构建在这样一个核心理念之上：最高效的数据处理模式是一次写入、多次读取（write-once, read-many-times）的模式。
 
 ![HDFS 简介](images/chapter-006/page245.png)
 
@@ -35,7 +35,7 @@ HDFS 和 GFS 都是为了存储超大文件并扩展到 PB 级存储而构建的
 
 2. **大量小文件**：HDFS 有一个称为 NameNode 的中央服务器，它在内存中保存所有文件系统元数据。这通过 NameNode 的内存容量限制了文件系统中的文件数量。虽然存储数百万个文件是可行的，但数十亿个文件超出了当前硬件的能力
 
-3. **无并发写入者和任意文件修改**：与 GFS 相反，多个写入者不能并发写入 HDFS 文件。此外，写入总是在文件末尾以仅追加的方式进行；不支持在文件中的任意偏移量进行修改
+3. 无并发写入者和任意文件修改：与 GFS 相反，多个写入者不能并发写入 HDFS 文件。此外，写入总是在文件末尾以仅追加的方式进行；不支持在文件中的任意偏移量进行修改
 
 ### APIs
 
@@ -123,7 +123,7 @@ HDFS 架构类似于 GFS，尽管术语存在差异。以下是两个文件系�
 
 副本的放置对 HDFS 的可靠性和性能至关重要。HDFS 采用**机架感知副本放置策略**，以提高数据可靠性、可用性和网络带宽利用率。
 
-如果复制因子为 3，HDFS 尝试将第一个副本放置在**与写入块的客户端相同的节点**上。如果客户端进程不在 HDFS 集群中运行，则随机选择一个节点。第二个副本写入**与第一个副本不同的机架**上的节点（即跨机架副本）。块的第三个副本然后写入**与第二个副本相同机架**上的另一个随机节点。额外的副本写入集群中的随机节点，但系统尽量避免在同一机架上放置过多副本。
+如果复制因子为 3，HDFS 尝试将第一个副本放置在与写入块的客户端相同的节点上。如果客户端进程不在 HDFS 集群中运行，则随机选择一个节点。第二个副本写入**与第一个副本不同的机架**上的节点（即跨机架副本）。块的第三个副本然后写入**与第二个副本相同机架**上的另一个随机节点。额外的副本写入集群中的随机节点，但系统尽量避免在同一机架上放置过多副本。
 
 ![机架感知复制](images/chapter-006/page256.png)
 
@@ -156,7 +156,7 @@ HDFS 读取过程概述如下：
 
 1. 当文件被打开读取时，HDFS 客户端通过调用 `DistributedFileSystem` 对象的 `open()` 方法发起读取请求。客户端指定文件名、起始偏移量和读取范围长度
 2. `DistributedFileSystem` 对象根据给定的偏移量和范围长度计算需要读取哪些块，并向 NameNode 请求这些块的位置
-3. **NameNode 拥有所有块位置的元数据**。它向客户端提供块列表以及每个块副本的位置。由于块是复制的，NameNode 在提供特定块位置时会找到离客户端最近的副本。最近位置的确定顺序如下：
+3. NameNode 拥有所有块位置的元数据。它向客户端提供块列表以及每个块副本的位置。由于块是复制的，NameNode 在提供特定块位置时会找到离客户端最近的副本。最近位置的确定顺序如下：
    - 如果所需块与客户端在同一节点上，则首选
    - 然后，首选与客户端在同一机架中的块
    - 最后，读取跨机架块
@@ -183,13 +183,13 @@ HDFS 写入过程概述如下：
 
 1. HDFS 客户端通过调用 `DistributedFileSystem` 对象的 `create()` 方法发起写入请求
 2. `DistributedFileSystem` 对象向 NameNode 发送文件创建请求
-3. **NameNode 验证文件不存在且客户端有权创建文件**。如果两个条件都满足，NameNode 创建新文件记录并发送确认
+3. NameNode 验证文件不存在且客户端有权创建文件。如果两个条件都满足，NameNode 创建新文件记录并发送确认
 4. 客户端然后使用 `FSDataOutputStream` 继续写入文件
 5. `FSDataOutputStream` 将数据写入称为 **Data Queue** 的本地队列。数据在队列中保留，直到累积了完整块的数据
 6. 队列中有完整块后，通知另一个称为 **DataStreamer** 的组件管理到 DataNode 的数据传输
 7. DataStreamer 首先要求 NameNode 在 DataNode 上分配新块，从而选择适合复制的 DataNode
 8. NameNode 提供块列表以及每个块副本的位置
-9. 从 NameNode 接收到块位置后，**DataStreamer 开始将内部队列中的块传输到最近的 DataNode**
+9. 从 NameNode 接收到块位置后，DataStreamer 开始将内部队列中的块传输到最近的 DataNode
 10. 每个块写入第一个 DataNode，然后该 DataNode 将块流水线传输到其他 DataNode 以写入块的副本。这样，**块在文件写入期间就被复制**。重要的是要注意，HDFS 直到所有副本都已由 DataNode 成功写入后才向客户端确认写入
 11. DataStreamer 写完所有块后，等待来自所有 DataNode 的确认
 12. 收到所有确认后，客户端调用 `OutputStream` 的 `close()` 方法
@@ -215,16 +215,16 @@ HDFS 客户端使用**校验和**验证文件内容。当客户端在 HDFS 中�
 
 ### 缓存
 
-通常块从磁盘读取，但对于频繁访问的文件，块可以显式缓存在 DataNode 内存中的**堆外块缓存**中。HDFS 提供**集中式缓存管理**方案，允许其用户指定要缓存的路径。
+通常块从磁盘读取，但对于频繁访问的文件，块可以显式缓存在 DataNode 内存中的堆外块缓存中。HDFS 提供集中式缓存管理方案，允许其用户指定要缓存的路径。
 
 客户端可以告诉 NameNode 要缓存哪些文件。NameNode 与具有所需块的 DataNode 通信，并指示它们在堆外缓存中缓存块。
 
 集中式缓存管理在 HDFS 中有几个显著优势：
 
 1. **显式指定要缓存的块**可防止频繁访问的数据从内存中驱逐。这在大多数 HDFS 工作负载大于 DataNode 主内存的情况下尤为重要
-2. 由于 **NameNode 管理 DataNode 缓存**，应用程序在做出 MapReduce 任务放置决策时可以查询缓存块位置的集合。将任务与缓存块副本放在同一位置可提高读取性能
+2. 由于 NameNode 管理 DataNode 缓存，应用程序在做出 MapReduce 任务放置决策时可以查询缓存块位置的集合。将任务与缓存块副本放在同一位置可提高读取性能
 3. 当 DataNode 缓存了块时，客户端可以使用新的、更高效的**零拷贝读取 API**。由于块已在内存中且 DataNode 已完成校验和验证，客户端在使用此新 API 时几乎可以零开销
-4. **集中式缓存可以提高整体集群内存利用率**。当依赖每个 DataNode 上的 OS 缓冲区缓存时，重复读取一个块会导致该块的所有"n"个副本被拉入缓冲区缓存。使用集中式缓存管理，用户可以显式只指定"n"个副本中的"m"个，从而节省"n-m"的内存
+4. 集中式缓存可以提高整体集群内存利用率。当依赖每个 DataNode 上的 OS 缓冲区缓存时，重复读取一个块会导致该块的所有"n"个副本被拉入缓冲区缓存。使用集中式缓存管理，用户可以显式只指定"n"个副本中的"m"个，从而节省"n-m"的内存
 
 ![HDFS 缓存](images/chapter-006/page267.png)
 
@@ -236,7 +236,7 @@ HDFS 客户端使用**校验和**验证文件内容。当客户端在 HDFS 中�
 
 #### 复制
 
-当 DataNode 宕机时，其所有数据变得不可用。HDFS 通过**复制**处理这种数据不可用性。如前所述，写入 HDFS 的每个块都会复制到多个（默认三个）DataNode。因此，如果一个 DataNode 变得不可访问，可以从其他副本读取其数据。
+当 DataNode 宕机时，其所有数据变得不可用。HDFS 通过复制处理这种数据不可用性。如前所述，写入 HDFS 的每个块都会复制到多个（默认三个）DataNode。因此，如果一个 DataNode 变得不可访问，可以从其他副本读取其数据。
 
 #### 心跳
 
@@ -248,7 +248,7 @@ NameNode 通过心跳机制跟踪 DataNode。每个 DataNode 定期（每隔几�
 
 #### FsImage 和 EditLog
 
-**NameNode 是单点故障**。NameNode 故障将导致整个文件系统宕机。内部上，NameNode 维护两个磁盘上的数据结构来存储文件系统状态：
+NameNode 是单点故障。NameNode 故障将导致整个文件系统宕机。内部上，NameNode 维护两个磁盘上的数据结构来存储文件系统状态：
 
 - **FsImage**：文件系统元数据在某个时间点的检查点（或映像）
 - **EditLog**：自上次创建映像文件以来所有文件系统元数据事务的日志
@@ -280,20 +280,20 @@ NameNode 故障时，元数据将不可用，NameNode 上的磁盘故障将是�
 
 在具有许多文件和块的大型集群上，执行 NameNode 冷启动可能需要半小时或更长时间。此外，这种较长的恢复时间对常规维护来说是个问题。实际上，由于 NameNode 意外故障很少见，计划内停机的情况在实践中更为重要。
 
-为解决此问题，Hadoop 在其 2.0 版本中增加了对 **HDFS 高可用性（HA）** 的支持。在这种实现中，有两个（或更多）NameNode 处于**主动-待命**配置中。在任何时间点，恰好有一个 NameNode 处于**Active**状态，其他处于**Standby**状态。Active NameNode 负责集群中的所有客户端操作，而 Standby 只是作为 Active 的追随者，维护足够的状态以在需要时提供快速故障转移。
+为解决此问题，Hadoop 在其 2.0 版本中增加了对 HDFS 高可用性（HA） 的支持。在这种实现中，有两个（或更多）NameNode 处于主动-待命配置中。在任何时间点，恰好有一个 NameNode 处于Active状态，其他处于Standby状态。Active NameNode 负责集群中的所有客户端操作，而 Standby 只是作为 Active 的追随者，维护足够的状态以在需要时提供快速故障转移。
 
 ![HDFS HA 架构](images/chapter-006/page275.png)
 
 为使 Standby 节点与 Active 节点保持状态同步，HDFS 做了以下架构更改：
 
-- NameNode 必须使用**高可用共享存储**来共享 EditLog（例如，来自网络附加存储（NAS）的网络文件系统（NFS）挂载）
+- NameNode 必须使用高可用共享存储来共享 EditLog（例如，来自网络附加存储（NAS）的网络文件系统（NFS）挂载）
 - 当 Standby NameNode 启动时，它会读取到共享 EditLog 的末尾以与 Active NameNode 同步其状态，然后继续在 Active NameNode 写入新条目时读取它们
 - DataNode 必须向所有 NameNode 发送块报告，因为块映射存储在 NameNode 的内存中，而不是磁盘上
 - 客户端必须配置为处理 NameNode 故障转移，使用对用户透明的机制。客户端故障转移由客户端库透明处理。最简单的实现使用客户端配置来控制故障转移。HDFS URI 使用映射到多个 NameNode 地址的逻辑主机名，客户端库尝试每个 NameNode 地址直到操作成功
 
 ### QJM（Quorum Journal Manager）
 
-QJM 的唯一目的是提供**高可用的 EditLog**。QJM 作为一组日志节点运行，每个编辑必须写入日志节点的**仲裁**（多数）。通常有三个日志节点，因此系统可以容忍其中一个的故障。这种安排类似于 ZooKeeper 的工作方式，但重要的是要意识到 QJM 的实现**不使用 ZooKeeper**。
+QJM 的唯一目的是提供高可用的 EditLog。QJM 作为一组日志节点运行，每个编辑必须写入日志节点的仲裁（多数）。通常有三个日志节点，因此系统可以容忍其中一个的故障。这种安排类似于 ZooKeeper 的工作方式，但重要的是要意识到 QJM 的实现不使用 ZooKeeper。
 
 注意：HDFS 高可用性确实使用 ZooKeeper 进行 Active NameNode 选举。更多细节如下。QJM 进程在所有 NameNode 上运行，并使用 RPC 将所有 EditLog 更改传递给日志节点。
 
@@ -303,18 +303,18 @@ QJM 的唯一目的是提供**高可用的 EditLog**。QJM 作为一组日志节
 
 ### ZooKeeper
 
-**ZKFailoverController（ZKFC）** 是一个 ZooKeeper 客户端，运行在每个 NameNode 上，负责与 ZooKeeper 协调以及监控和管理 NameNode 的状态。
+ZKFailoverController（ZKFC） 是一个 ZooKeeper 客户端，运行在每个 NameNode 上，负责与 ZooKeeper 协调以及监控和管理 NameNode 的状态。
 
 ### 故障转移与 Fencing
 
-**故障转移控制器**管理从 Active NameNode 到 Standby 的转换。故障转移控制器的默认实现使用 ZooKeeper 确保只有一个 NameNode 处于 Active 状态。故障转移控制器作为轻量级进程在每个 NameNode 上运行，监控 NameNode 的故障（使用 Heartbeat），并在 Active NameNode 故障时触发故障转移。
+故障转移控制器管理从 Active NameNode 到 Standby 的转换。故障转移控制器的默认实现使用 ZooKeeper 确保只有一个 NameNode 处于 Active 状态。故障转移控制器作为轻量级进程在每个 NameNode 上运行，监控 NameNode 的故障（使用 Heartbeat），并在 Active NameNode 故障时触发故障转移。
 
 - **优雅故障转移**：对于常规维护，管理员可以手动发起故障转移。这称为优雅故障转移，因为故障转移控制器安排从 Active NameNode 到 Standby 的有序过渡
 - **非优雅故障转移**：在非优雅故障转移的情况下，无法确定故障的 NameNode 是否已停止运行。例如，慢速网络或网络分区可能触发故障转移，即使之前 Active 的 NameNode 仍在运行并认为它仍然是 Active NameNode
 
-HA 实现使用 **Fencing** 机制来防止这种"脑裂"场景，并确保之前 Active 的 NameNode 被阻止造成任何损害和导致损坏。
+HA 实现使用 Fencing 机制来防止这种"脑裂"场景，并确保之前 Active 的 NameNode 被阻止造成任何损害和导致损坏。
 
-**Fencing** 是在先前 Active 的 NameNode 周围设置围栏，使其无法访问集群资源，从而停止服务任何读/写请求。使用两种技术：
+Fencing 是在先前 Active 的 NameNode 周围设置围栏，使其无法访问集群资源，从而停止服务任何读/写请求。使用两种技术：
 
 1. **资源 fencing**：阻止先前 Active 的 NameNode 访问执行基本任务所需的资源。例如，撤销其对共享存储目录的访问（通常使用供应商特定的 NFS 命令），或通过远程管理命令禁用其网络端口
 2. **节点 fencing**：阻止先前 Active 的 NameNode 访问所有资源。常见的方法是关闭或重置节点。这是一个有效的方法，使其无法访问任何内容。此技术也称为 **STONIT**（Shoot The Other Node In The Head）
@@ -339,23 +339,23 @@ HDFS 还可选支持 POSIX ACL（访问控制列表），以通过针对特定�
 
 NameNode 将整个命名空间的元数据保存在内存中，这意味着在具有许多文件的超大集群上，内存成为扩展的限制因素。更严重的问题是，单个 NameNode 服务所有元数据请求可能成为性能瓶颈。
 
-为帮助解决这些问题，HDFS 2.x 版本引入了 **HDFS Federation**，允许集群通过添加 NameNode 来扩展，每个 NameNode 管理文件系统命名空间的一部分。例如，一个 NameNode 可能管理所有根目录在 `/user` 下的文件，第二个 NameNode 处理 `/share` 下的文件。
+为帮助解决这些问题，HDFS 2.x 版本引入了 HDFS Federation，允许集群通过添加 NameNode 来扩展，每个 NameNode 管理文件系统命名空间的一部分。例如，一个 NameNode 可能管理所有根目录在 `/user` 下的文件，第二个 NameNode 处理 `/share` 下的文件。
 
 在 Federation 下：
-- 所有 NameNode **独立工作**。NameNode 之间无需协调
-- DataNode 被所有 NameNode 用作**公共存储**
-- NameNode 故障**不影响其他 NameNode 管理的命名空间的可用性**
-- 要访问 Federated HDFS 集群，客户端使用**客户端挂载表**将文件路径映射到 NameNode
+- 所有 NameNode 独立工作。NameNode 之间无需协调
+- DataNode 被所有 NameNode 用作公共存储
+- NameNode 故障不影响其他 NameNode 管理的命名空间的可用性
+- 要访问 Federated HDFS 集群，客户端使用客户端挂载表将文件路径映射到 NameNode
 
-多个独立运行的 NameNode 可能最终为其块生成相同的 64 位 Block ID。为避免此问题，命名空间使用一个或多个**块池**（Block Pool），其中唯一 ID 标识集群中的每个块池。块池属于单个命名空间，不跨命名空间边界。扩展块 ID 是（Block Pool ID, Block ID）的元组，用于 HDFS Federation 中的块标识。
+多个独立运行的 NameNode 可能最终为其块生成相同的 64 位 Block ID。为避免此问题，命名空间使用一个或多个块池（Block Pool），其中唯一 ID 标识集群中的每个块池。块池属于单个命名空间，不跨命名空间边界。扩展块 ID 是（Block Pool ID, Block ID）的元组，用于 HDFS Federation 中的块标识。
 
 ![HDFS Federation](images/chapter-006/page279.png)
 
 ### 纠删码
 
-默认情况下，HDFS 存储每个块的三个副本，导致存储空间和网络带宽等资源的 **200% 开销**（存储两个额外副本）。与此默认复制方案相比，**纠删码**（Erasure Coding，EC）可能是近年来 HDFS 中最大的变化。
+默认情况下，HDFS 存储每个块的三个副本，导致存储空间和网络带宽等资源的 200% 开销（存储两个额外副本）。与此默认复制方案相比，纠删码（Erasure Coding，EC）可能是近年来 HDFS 中最大的变化。
 
-EC 以**更少的存储空间提供相同级别的容错**。在典型的 EC 设置中，存储开销不超过 50%。这通过将复制因子从 3 倍降低到 1.5 倍，从根本上使存储空间容量翻倍。
+EC 以更少的存储空间提供相同级别的容错。在典型的 EC 设置中，存储开销不超过 50%。这通过将复制因子从 3 倍降低到 1.5 倍，从根本上使存储空间容量翻倍。
 
 在 EC 下，数据被分解为片段、扩展、用冗余数据片段编码，并存储在不同的 DataNode 上。如果在某个时刻数据因损坏等原因在 DataNode 上丢失，则可以使用存储在其他 DataNode 上的其他片段重建数据。虽然 EC 更消耗 CPU，但它大大减少了可靠存储大数据集所需的存储空间。
 
@@ -367,14 +367,14 @@ EC 以**更少的存储空间提供相同级别的容错**。在典型的 EC 设
 
 HDFS 用于构建在 Hadoop 框架之上的多个 Apache 项目中，包括 Pig、Hive、HBase 和 Giraph。其他项目如 GraphLab 也包含 HDFS 支持。
 
-**主要优势**：
+主要优势：
 
-1. **MapReduce 工作负载的高带宽**：已知大型 Hadoop 集群（数千台机器）使用 HDFS 持续写入高达每秒 1 TB 的数据
+1. MapReduce 工作负载的高带宽：已知大型 Hadoop 集群（数千台机器）使用 HDFS 持续写入高达每秒 1 TB 的数据
 2. **高可靠性**：容错是 HDFS 的主要设计目标。HDFS 复制提供了高可靠性和可用性，特别是在大型集群中，磁盘和服务器故障的概率显著增加
 3. **低字节成本**：与专用的共享磁盘解决方案（如 SAN）相比，HDFS 每 GB 成本更低，因为存储与计算服务器位于同一位置。使用 SAN，我们需要为管理基础设施支付额外成本，如磁盘阵列外壳和更高级别的企业磁盘，以管理硬件故障。HDFS 设计为在通用硬件上运行，冗余通过软件管理以容忍故障
 4. **可扩展性**：HDFS 允许向运行中的集群添加 DataNode，并提供工具在添加集群节点时手动再平衡数据块，而无需关闭文件系统
 
-**主要劣势**：
+主要劣势：
 
 1. **小文件效率低**：HDFS 设计为使用大块大小（128 MB 及以上）。它用于处理大文件（数百 MB、GB 或 TB）并将其分块，然后输入到 MapReduce 作业进行并行处理。当实际文件大小很小（KB 级别）时，HDFS 效率低下。拥有大量小文件会给 NameNode 带来额外压力，因为它必须维护文件系统中所有文件的元数据。通常，HDFS 用户使用序列文件（Sequence File）等技术将许多小文件合并为较大的文件。序列文件可以理解为二进制键值对的容器，其中文件名是键，文件内容是值
 2. **非 POSIX 兼容**：HDFS 不设计为 POSIX 兼容的可挂载文件系统；应用程序必须从头编写或修改以使用 HDFS 客户端。存在使用 FUSE 驱动挂载 HDFS 的解决方案，但文件系统语义不允许在文件关闭后进行写入
@@ -462,7 +462,7 @@ HDFS 用于构建在 Hadoop 框架之上的多个 Apache 项目中，包括 Pig�
    c. 写入一次模型限制并发写入
    d. 不支持数据校验和
 
-**答案**
+答案
 1. b
 2. b
 3. b

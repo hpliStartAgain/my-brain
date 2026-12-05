@@ -907,7 +907,7 @@ Cassandra 需要访问进程间通信（IPC），容器通过安全上下文的 
           storage: 1Gi
 ```
 
-![图 7.2: StatefulSet 时序图](images/ch07-fig02.png)
+![图 7.2: StatefulSet 时序图](images/ch07-fig02.jpg)
 
 部署 StatefulSet 时，Kubernetes 按照 Pod 的索引编号按顺序创建它们。在扩缩容时，它也按顺序进行。对于 Cassandra 来说，这并不重要，因为它可以处理任何顺序加入或离开集群的节点。当一个 Cassandra Pod 被销毁（非优雅地）时，持久卷会保留。如果之后创建了具有相同索引的 Pod，原始的持久卷将被挂载到该 Pod 中。这种特定 Pod 与其存储之间的稳定连接使得 Cassandra 能够正确地管理状态。
 

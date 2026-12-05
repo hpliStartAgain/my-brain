@@ -52,7 +52,7 @@ BigTable 可用于存储以下类型的数据：
 
 ## BigTable 数据模型
 
-简单来说，BigTable 可以描述为一个**稀疏的、分布式的、持久的、多维的排序映射**。传统数据库具有数据的二维布局，其中每个单元格值由"行 ID"和"列名"标识。
+简单来说，BigTable 可以描述为一个稀疏的、分布式的、持久的、多维的排序映射。传统数据库具有数据的二维布局，其中每个单元格值由"行 ID"和"列名"标识。
 
 ![传统数据库二维布局](images/chapter-007/page291.png)
 
@@ -77,7 +77,7 @@ BigTable 拥有一个**四维数据模型**。四个维度是：
 
 - 每个行由"行键"唯一标识
 - 每个"行键"在内部表示为字符串
-- **单行下的每次数据读写操作是原子的**。这意味着不保证跨行的原子性，例如更新两行时，一个可能成功，另一个可能失败
+- 单行下的每次数据读写操作是原子的。这意味着不保证跨行的原子性，例如更新两行时，一个可能成功，另一个可能失败
 - 每个表的数据仅按行键、列键和时间戳索引。没有二级索引
 - 列是键值对，其中键表示为"列键"，值表示为"列值"
 
@@ -159,7 +159,7 @@ BigTable 实现的单个实例称为**集群**。每个集群可以存储多个�
 - Tablet 持有**连续的行范围**
 - 表在行边界处被分割成 Tablet
 - 最初，每个表只由一个 Tablet 组成。随着表的增长，会创建多个 Tablet。默认情况下，表在约 100 到 200 MB 时分割
-- **Tablet 是分布和负载均衡的单位**（稍后详细讨论）
+- Tablet 是分布和负载均衡的单位（稍后详细讨论）
 - 由于表按行排序，短行范围的读取总是高效的，即只需要与少量 Tablet 通信
 - 这也意味着选择具有高度局部性的行键非常重要
 - 每个 Tablet 被分配给一个 **Tablet 服务器**（稍后讨论），该服务器管理该 Tablet 的所有读/写请求
@@ -172,7 +172,7 @@ BigTable 集群的架构由三个主要组件组成：
 
 1. **客户端库**：链接到每个客户端的库组件。客户端通过此库与 BigTable 通信
 2. **一个主服务器**：负责执行元数据操作，并将 Tablet 分配给 Tablet 服务器并进行管理
-3. **多个 Tablet 服务器**：每个 Tablet 服务器为其分配的 Tablet 提供数据读写服务
+3. 多个 Tablet 服务器：每个 Tablet 服务器为其分配的 Tablet 提供数据读写服务
 
 BigTable 构建在 Google 基础设施的几个其他组件之上：
 
@@ -261,11 +261,11 @@ Chubby 是一个高可用、持久的分布式锁服务，允许数千节点的 
 
 在 BigTable 中，Chubby 用于：
 
-- **确保只有一个 Active 的主服务器**。主服务器与 Chubby 维护会话租约并定期续约以保持主服务器状态
-- **存储 BigTable 数据的引导位置**（稍后讨论）
-- **发现新的 Tablet 服务器**以及现有服务器的故障
-- **存储 BigTable 模式信息**（每个表的列族信息）
-- **存储访问控制列表（ACL）**
+- 确保只有一个 Active 的主服务器。主服务器与 Chubby 维护会话租约并定期续约以保持主服务器状态
+- 存储 BigTable 数据的引导位置（稍后讨论）
+- 发现新的 Tablet 服务器以及现有服务器的故障
+- 存储 BigTable 模式信息（每个表的列族信息）
+- 存储访问控制列表（ACL）
 
 ---
 
@@ -282,11 +282,11 @@ BigTable 集群中只有一个主服务器，负责：
 
 ![BigTable 主服务器](images/chapter-007/page311.png)
 
-BigTable 主服务器**不参与将 Tablet 映射到 GFS 底层文件的核心任务**（Tablet 服务器处理此任务）。这意味着 BigTable 客户端根本不需要与主服务器通信。这一设计决策显著减少了主服务器的负载以及主服务器成为瓶颈的可能性。
+BigTable 主服务器不参与将 Tablet 映射到 GFS 底层文件的核心任务（Tablet 服务器处理此任务）。这意味着 BigTable 客户端根本不需要与主服务器通信。这一设计决策显著减少了主服务器的负载以及主服务器成为瓶颈的可能性。
 
 ### Tablet 服务器
 
-- 每个 Tablet 服务器由主服务器分配一定数量的 Tablet（通常每个服务器 **10-1,000 个 Tablet**）
+- 每个 Tablet 服务器由主服务器分配一定数量的 Tablet（通常每个服务器 10-1,000 个 Tablet）
 - 每个 Tablet 服务器服务其分配到的 Tablet 的数据读写请求。客户端直接与 Tablet 服务器通信以进行读/写
 - 可以从集群中动态添加或移除 Tablet 服务器以适应工作负载变化
 - Tablet 的创建、删除或合并由主服务器发起，而 Tablet 的分割由 Tablet 服务器处理，并通知主服务器
@@ -312,8 +312,8 @@ METADATA: Key: table id + end row
 
 BigTable 将元数据表的信息分为两部分存储：
 
-1. **Meta-1 Tablet**：每个 Meta-1 Tablet 包含每个数据 Tablet（或非元数据 Tablet）的一行。由于 Meta-1 Tablet 可能很大，它会被分割成多个元数据 Tablet 并分布到多个 Tablet 服务器
-2. **Meta-0 Tablet**：每个 Meta-0 Tablet 包含每个 Meta-1 Tablet 的一行。**Meta-0 表从不分割**。BigTable 将 Meta-0 Tablet 的位置存储在 **Chubby 文件**中
+1. Meta-1 Tablet：每个 Meta-1 Tablet 包含每个数据 Tablet（或非元数据 Tablet）的一行。由于 Meta-1 Tablet 可能很大，它会被分割成多个元数据 Tablet 并分布到多个 Tablet 服务器
+2. Meta-0 Tablet：每个 Meta-0 Tablet 包含每个 Meta-1 Tablet 的一行。**Meta-0 表从不分割**。BigTable 将 Meta-0 Tablet 的位置存储在 **Chubby 文件**中
 
 BigTable 客户端要查找 Tablet 的位置，首先查找 Chubby 中已知保存 Meta-0 Tablet 位置的特定文件。此 Meta-0 Tablet 包含其他元数据 Tablet 的信息，而这些元数据 Tablet 又包含实际数据 Tablet 的位置。通过这种方案，树的深度限制为**三级**。为了提高效率，客户端库缓存 Tablet 位置，并在每次读取 METADATA 表时预取与其他 Tablet 关联的元数据。
 
@@ -336,7 +336,7 @@ BigTable 客户端要查找 Tablet 的位置，首先查找 Chubby 中已知保�
 
 BigTable 在 Chubby 中维护一个"Servers"目录，其中包含每个活跃 Tablet 服务器的一个文件。每当新的 Tablet 服务器上线时，它在此目录中创建一个新文件以表明其可用性，并获取此文件的排他锁。只要 Tablet 服务器保留其 Chubby 文件的锁，它就被视为活跃的。
 
-BigTable 的主服务器持续监控"Servers"目录，当它看到此目录中有新文件时，它知道新的 Tablet 服务器已可用并准备好被分配 Tablet。除此之外，主服务器定期检查锁的状态。如果锁丢失，主服务器假设 Tablet 服务器或 Chubby 有问题。在这种情况下，主服务器尝试获取锁，如果成功，则断定 Chubby 工作正常，Tablet 服务器有问题。此时，主服务器删除该文件并**重新分配故障 Tablet 服务器的 Tablet**。文件的删除作为故障 Tablet 服务器终止自身并停止服务 Tablet 的信号。
+BigTable 的主服务器持续监控"Servers"目录，当它看到此目录中有新文件时，它知道新的 Tablet 服务器已可用并准备好被分配 Tablet。除此之外，主服务器定期检查锁的状态。如果锁丢失，主服务器假设 Tablet 服务器或 Chubby 有问题。在这种情况下，主服务器尝试获取锁，如果成功，则断定 Chubby 工作正常，Tablet 服务器有问题。此时，主服务器删除该文件并重新分配故障 Tablet 服务器的 Tablet。文件的删除作为故障 Tablet 服务器终止自身并停止服务 Tablet 的信号。
 
 当 Tablet 服务器丢失其在"servers"目录中创建的文件的锁时，它停止服务其 Tablet。它尝试再次获取锁，如果成功，则认为这是临时网络问题并重新开始服务其 Tablet。如果文件被删除，Tablet 服务器终止自身以重新开始。
 
@@ -367,7 +367,7 @@ BigTable 的主服务器持续监控"Servers"目录，当它看到此目录中�
 
 1. 检查请求格式是否正确以及发送者是否已授权
 2. 如果数据在缓存中可用，则返回行（稍后讨论缓存）
-3. 首先读取 **MemTable** 以找到所需行
+3. 首先读取 MemTable 以找到所需行
 4. 读取加载到内存中的 **SSTable 索引**以找到包含所需数据的 SSTable，然后从这些 SSTable 中读取行
 5. 合并从 MemTable 和 SSTable 读取的行，以找到数据的所需版本。由于 SSTable 和 MemTable 都已排序，可以有效率地形成合并视图
 
@@ -383,7 +383,7 @@ BigTable 使用两个独立的系统——Chubby 和 GFS。这两个系统都采
 
 ### Tablet 服务器的容错
 
-BigTable 的主服务器负责监控 Tablet 服务器。主服务器通过定期检查每个 Tablet 服务器的 Chubby 锁状态来实现。当主服务器发现 Tablet 服务器已宕机时，它**重新分配故障 Tablet 服务器的 Tablet**。
+BigTable 的主服务器负责监控 Tablet 服务器。主服务器通过定期检查每个 Tablet 服务器的 Chubby 锁状态来实现。当主服务器发现 Tablet 服务器已宕机时，它重新分配故障 Tablet 服务器的 Tablet。
 
 ### 主服务器的容错
 
@@ -393,13 +393,13 @@ BigTable 的主服务器负责监控 Tablet 服务器。主服务器通过定期
 
 BigTable 中的修改占用额外空间，直到执行压缩。BigTable 在后台管理压缩：
 
-1. **Minor Compaction（小压缩）**：随着写操作的执行，MemTable 增大。当 MemTable 达到某个阈值时，它被冻结，创建新的 MemTable。冻结的 MemTable 被转换为 SSTable 并写入 GFS。此过程称为小压缩。每次小压缩创建一个新的 SSTable，有两个好处：
+1. Minor Compaction（小压缩）：随着写操作的执行，MemTable 增大。当 MemTable 达到某个阈值时，它被冻结，创建新的 MemTable。冻结的 MemTable 被转换为 SSTable 并写入 GFS。此过程称为小压缩。每次小压缩创建一个新的 SSTable，有两个好处：
    - 减少 Tablet 服务器的内存使用，因为将 MemTable 刷新到 GFS。一旦 MemTable 写入 GFS，提交日志中的相应条目也被删除
    - 减少此服务器宕机时恢复期间必须从提交日志读取的数据量
 
-2. **Merging Compaction（合并压缩）**：小压缩不断增加 SSTable 的数量。这意味着读取操作可能需要合并来自任意数量 SSTable 的更新。为减少 SSTable 的数量，执行合并压缩——读取几个 SSTable 和 MemTable 的内容，并写出一个新的 SSTable。输入 SSTable 和 MemTable 在压缩完成后可以丢弃
+2. Merging Compaction（合并压缩）：小压缩不断增加 SSTable 的数量。这意味着读取操作可能需要合并来自任意数量 SSTable 的更新。为减少 SSTable 的数量，执行合并压缩——读取几个 SSTable 和 MemTable 的内容，并写出一个新的 SSTable。输入 SSTable 和 MemTable 在压缩完成后可以丢弃
 
-3. **Major Compaction（主压缩）**：在主压缩中，所有 SSTable 写入一个单一的 SSTable。主压缩产生的 SSTable **不包含任何删除信息或已删除数据**，而非主压缩产生的 SSTable 可能包含已删除条目。主压缩允许 BigTable **回收已删除数据使用的资源**，并确保已删除数据快速从系统中消失，这对存储敏感数据的服务很重要
+3. Major Compaction（主压缩）：在主压缩中，所有 SSTable 写入一个单一的 SSTable。主压缩产生的 SSTable 不包含任何删除信息或已删除数据，而非主压缩产生的 SSTable 可能包含已删除条目。主压缩允许 BigTable **回收已删除数据使用的资源**，并确保已删除数据快速从系统中消失，这对存储敏感数据的服务很重要
 
 ![三种压缩](images/chapter-007/page323.png)
 
@@ -413,7 +413,7 @@ BigTable 中的修改占用额外空间，直到执行压缩。BigTable 在后�
 
 - 将频繁一起访问的列分组到局部性组中可**提高读取性能**
 - 客户端可以显式声明任何局部性组为**常驻内存**以实现更快访问。这样，频繁访问的较小局部性组可以保留在内存中
-- 对一个局部性组的扫描是 **O(bytes_in_locality_group)**，而不是 O(bytes_in_table)
+- 对一个局部性组的扫描是 O(bytes_in_locality_group)，而不是 O(bytes_in_table)
 
 ![局部性组](images/chapter-007/page326.png)
 
@@ -425,8 +425,8 @@ BigTable 中的修改占用额外空间，直到执行压缩。BigTable 在后�
 
 为提高读取性能，Tablet 服务器采用两级缓存：
 
-- **扫描缓存（Scan Cache）**：缓存 SSTable 返回的（键，值）对，适用于多次读取相同数据的应用程序
-- **块缓存（Block Cache）**：缓存从 GFS 读取的 SSTable 块，适用于倾向于读取接近其最近读取数据的应用程序（例如，在频繁访问的行内的同一局部性组中对不同列的顺序或随机读取）
+- 扫描缓存（Scan Cache）：缓存 SSTable 返回的（键，值）对，适用于多次读取相同数据的应用程序
+- 块缓存（Block Cache）：缓存从 GFS 读取的 SSTable 块，适用于倾向于读取接近其最近读取数据的应用程序（例如，在频繁访问的行内的同一局部性组中对不同列的顺序或随机读取）
 
 ### 布隆过滤器
 

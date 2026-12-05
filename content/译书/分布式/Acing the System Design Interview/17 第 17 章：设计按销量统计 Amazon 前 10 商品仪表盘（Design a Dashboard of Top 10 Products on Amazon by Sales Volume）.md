@@ -89,6 +89,7 @@ Top K 问题既可能作为分析话题在面试中讨论，也可能是一个�
 2. 一个批处理层，或定期运行的批处理流水线（每小时、每天、每周、每年），用于计算准确的销量和排名。为了让用户在准确结果可用时看到这些结果，我们的批处理 ETL 作业可以包含一个任务，用批处理结果覆盖流式流水线的结果。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Source["source"] --> Stream["Streaming pipelines"]
     Source --> Batch["Batch pipelines"]
@@ -107,6 +108,7 @@ flowchart LR
 Lambda 架构的一个初始优化，是先对销售事件做一些聚合，再把这些聚合后的销售事件同时送入流式和批处理流水线。聚合可以缩小两条流水线的集群规模。图 17.2 展示了更详细的初始架构。流式和批处理流水线都写入 RDBMS（SQL），仪表盘可以低延迟查询。若只需要简单键值查找，也可以用 Redis，但我们的仪表盘及未来服务很可能还需要过滤和聚合操作。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Log["Shared Logging Service"] --> Agg["Aggregation Service"]
     Sales["Sales backend"] --> Log
@@ -194,6 +196,7 @@ flowchart LR
 3. 按天 rollup 会得到每周 700 万行或每年 3.64 亿行。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     A["Aggregated events (HDFS)"] --> H["Rollup by hour"]
     H --> AH["Rolled-up hourly (batch_table)"]
@@ -219,6 +222,7 @@ flowchart LR
 4. 使用这些新的 batch_table 行生成或重新生成适当的 Top K 列表。如 17.5 节后文所述，这些 Top K 列表大概率已经使用 batch_table 与不准确的 speed_table 生成过了，因此这里会用只有 batch_table 的数据重新生成。这个任务并不昂贵，但也应可独立重跑，因此将其作为独立任务实现。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     V["Verify dependent rollups have completed"] --> C["Counting / rollup and persist counts to SQL"]
     C --> D["Delete appropriate speed_table rows"]
@@ -294,6 +298,7 @@ func topK(events []String, int k) (HeavyHitter) {
 图 17.5 展示了水平扩展到多主机以及多层聚合。中间列的两台主机会汇总左列上游主机的 `(product, hour)` 计数，而右列中的最大堆会聚合中间列上游主机的 `(product, hour)` 计数。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     A1["events"] --> H1["(A,0)=1"]
     A2["events"] --> H2["(A,1)=3"]
@@ -332,6 +337,7 @@ flowchart LR
 为什么最大堆单独放在主机里？这是为了在扩容集群时简化新主机的供应。正如第 3.1 节所述，系统可扩展的标准是能容易地上下扩缩。我们可以为哈希表主机和最大堆主机分别准备不同 Docker 镜像，因为哈希表主机数量可能经常变化，而最大堆主机同时活跃的不会超过一台（及其副本）。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     E["events"] --> H1["Hash-table layer"]
     H1 --> H2["Hash-table layer"]
@@ -367,6 +373,7 @@ count-min sketch 的二维数组取代了前面方案中的哈希表。我们仍
 参见图 17.7，我们的仪表盘可以是一个浏览器应用，它向后端服务发出 GET 请求，而后者再执行 SQL 查询。到目前为止的讨论都围绕批处理流水线写入 batch_table、流式流水线写入 speed_table，而仪表盘应当从这两张表构造 Top K 列表。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Browser["browser app"] --> Backend["Backend"]
     Backend --> SQL["SQL"]
@@ -409,6 +416,7 @@ Kappa 相比 Lambda 的另一个优点是更简单，因为前者使用单一处
 > 在 Kafka 这类事件流平台中存储大量数据很昂贵，也难以扩展到几 PB 以上；而 HDFS 则是为大规模数据而设计。Kafka 通过 log compaction 提供“无限保留”，只保留每个消息 key 的最新值并删除更早的值。另一种做法是使用 S3 这类对象存储来保存很少访问的长期数据。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     L["Lambda"] --- K["Kappa"]
 ```
@@ -430,6 +438,7 @@ flowchart LR
 图 17.8 展示了高层架构。它只是把图 17.2 中的批处理流水线和聚合服务去掉后的 Lambda 架构。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Log["Shared Logging Service"] --> Stream["Streaming pipeline"]
     Sales["Sales backend"] --> Log

@@ -242,7 +242,7 @@ graph TD
 
 ### 3.3 每一个判据的确切条件
 
-**广播的体积判据。** 判定只有一行，但阈值的取值分两种情况：
+广播的体积判据。 判定只有一行，但阈值的取值分两种情况：
 
 ```scala
 def canBroadcastBySize(plan: LogicalPlan, conf: SQLConf): Boolean = {
@@ -258,7 +258,7 @@ def canBroadcastBySize(plan: LogicalPlan, conf: SQLConf): Boolean = {
 
 `stats.isRuntime` 为真，说明这份统计是 AQE 从已物化的 QueryStage 上量出来的，此时优先读 `spark.sql.adaptive.autoBroadcastJoinThreshold`，没有配置才回落到静态值。`sizeInBytes >= 0` 这个前置条件顺带解释了 `-1` 的禁用语义：阈值取 `-1` 时右侧的比较恒假，任何正数的估算都进不了广播。
 
-**连接类型的白名单。** 广播不是"小就能播"，还要看连接类型是否允许把某一侧做成 build 端：
+连接类型的白名单。 广播不是"小就能播"，还要看连接类型是否允许把某一侧做成 build 端：
 
 ```scala
 def canBuildBroadcastLeft(joinType: JoinType): Boolean = joinType match {
@@ -273,7 +273,7 @@ def canBuildBroadcastRight(joinType: JoinType): Boolean = joinType match {
 
 读这段白名单的正确方式是记住"哪一侧必须被完整保留"：`LeftOuter` 要保住左表所有行，所以只能广播右表（probe 端是左表，未匹配的行照常输出空值），`RightOuter` 反过来；`FullOuter` 两侧都不能广播，因为用哈希探测的模型无法在收尾阶段把两侧未匹配的行补出来。`LeftSingle` 出现在 3.x 之后（用于标量子查询消除），只允许广播右侧。
 
-**哈希键的可哈希性。** 这一条最容易被忽略：
+哈希键的可哈希性。 这一条最容易被忽略：
 
 ```scala
 protected def hashJoinSupported(leftKeys: Seq[Expression], rightKeys: Seq[Expression]): Boolean = {
@@ -283,9 +283,9 @@ protected def hashJoinSupported(leftKeys: Seq[Expression], rightKeys: Seq[Expres
 }
 ```
 
-`isBinaryStable` 的判定范围窄得惊人——它只在遇到**不支持二进制相等语义的字符串类型**时返回 `false`，也就是带非二进制排序规则（collation）的 `StringType`。4.x 引入 collation 之后，这类列做 join 键时 `BroadcastHashJoinExec` 与 `ShuffledHashJoinExec` 会被整体否决（否则哈希按字节比较、语义按排序规则比较，结果会错），于是即使小表只有 300KB，也会直接落到 `SortMergeJoinExec`。日志里那句 warning 是排查这类"明明很小却不广播"最直接的线索。
+`isBinaryStable` 的判定范围窄得惊人——它只在遇到不支持二进制相等语义的字符串类型时返回 `false`，也就是带非二进制排序规则（collation）的 `StringType`。4.x 引入 collation 之后，这类列做 join 键时 `BroadcastHashJoinExec` 与 `ShuffledHashJoinExec` 会被整体否决（否则哈希按字节比较、语义按排序规则比较，结果会错），于是即使小表只有 300KB，也会直接落到 `SortMergeJoinExec`。日志里那句 warning 是排查这类"明明很小却不广播"最直接的线索。
 
-**Shuffle 哈希的表大小判据。** `ShuffledHashJoinExec` 的入选要同时满足三件事：`preferSortMergeJoin = false`（默认 `true`）、build 侧总大小小于「广播阈值 × Shuffle 分区数」、并且 build 侧乘上 `spark.sql.shuffledHashJoinFactor`（默认 3）后仍不大于另一侧：
+Shuffle 哈希的表大小判据。 `ShuffledHashJoinExec` 的入选要同时满足三件事：`preferSortMergeJoin = false`（默认 `true`）、build 侧总大小小于「广播阈值 × Shuffle 分区数」、并且 build 侧乘上 `spark.sql.shuffledHashJoinFactor`（默认 3）后仍不大于另一侧：
 
 ```scala
 private def canBuildLocalHashMapBySize(plan: LogicalPlan, conf: SQLConf): Boolean =
@@ -296,7 +296,7 @@ private def muchSmaller(a: LogicalPlan, b: LogicalPlan, conf: SQLConf): Boolean 
 
 按默认值算，第一条给的上界是 10MB × 200 = 2GB（示例推算：阈值 10MB、`spark.sql.shuffle.partitions` 200），这个数字的含义是"整张 build 侧摊到每个 Shuffle 分区后，仍能装进一张本地哈希表"。第二条的 3 倍因子来自一个经验判断：建哈希表的单位代价高于排序，只有当 build 侧确实"小得多"时才值得，否则不如两侧排序归并。
 
-**排序归并的判据。** 只剩两个条件，键可排序、且连接类型不是 `LeftSingle`：
+排序归并的判据。 只剩两个条件，键可排序、且连接类型不是 `LeftSingle`：
 
 ```scala
 def canMerge(joinType: JoinType): Boolean = joinType match {
@@ -310,11 +310,11 @@ def createSortMergeJoin() = {
 
 `RowOrdering.isOrderable` 覆盖了绝大多数常见类型，`MapType`、`StructType` 的某些组合以及自定义类型会被判为不可排序，这类键一旦同时不满足广播与哈希条件，就会继续往 `CartesianProduct` 走。
 
-**笛卡尔积与嵌套循环。** 笛卡尔积只对 `InnerLike` 开放，还会被 `NO_BROADCAST_AND_REPLICATION` hint 否决；两侧都不可广播的等值 join 在键不可排序时才会落到它。`BroadcastNestedLoopJoinExec` 是最后的兜底，源码注释自己承认 "This join could be very slow or OOM"。
+笛卡尔积与嵌套循环。 笛卡尔积只对 `InnerLike` 开放，还会被 `NO_BROADCAST_AND_REPLICATION` hint 否决；两侧都不可广播的等值 join 在键不可排序时才会落到它。`BroadcastNestedLoopJoinExec` 是最后的兜底，源码注释自己承认 "This join could be very slow or OOM"。
 
 ### 3.4 顺序敏感的两个反事实
 
-第一个反事实关于"关掉 `preferSortMergeJoin` 到底能改变什么"。假设维表 800KB，远小于广播阈值：`createBroadcastHashJoin` 先命中，`createShuffleHashJoin` 的判据根本不会被评估。所以对"能广播的小表"调 `preferSortMergeJoin` 毫无作用，它只影响那些**大到不能广播、又确实小得多**的中间结果。
+第一个反事实关于"关掉 `preferSortMergeJoin` 到底能改变什么"。假设维表 800KB，远小于广播阈值：`createBroadcastHashJoin` 先命中，`createShuffleHashJoin` 的判据根本不会被评估。所以对"能广播的小表"调 `preferSortMergeJoin` 毫无作用，它只影响那些大到不能广播、又确实小得多的中间结果。
 
 第二个反事实关于"调大阈值能不能强制广播"。把 `spark.sql.autoBroadcastJoinThreshold` 调到 1GB，遇到 `FullOuter` join 依然不会广播，因为 `canBuildBroadcastLeft` 与 `canBuildBroadcastRight` 对它同时返回 `false`。结构性的否决在判据之上，阈值管不到。
 
@@ -677,11 +677,11 @@ children = children.map {
 
 ### 7.4 三个能省掉 Exchange 的例外条款
 
-**单分区捷径。** 两个孩子都是 `SinglePartition`、且逻辑上估算的大小都不超过 `spark.sql.maxSinglePartitionBytes`（默认 `128m`）时，`EnsureRequirements` 不再做分区数对齐，直接让两侧在单分区上 join。小表 join 小表的场景里，这条规则省掉的正是"为了对齐而引入的 Shuffle"。
+单分区捷径。 两个孩子都是 `SinglePartition`、且逻辑上估算的大小都不超过 `spark.sql.maxSinglePartitionBytes`（默认 `128m`）时，`EnsureRequirements` 不再做分区数对齐，直接让两侧在单分区上 join。小表 join 小表的场景里，这条规则省掉的正是"为了对齐而引入的 Shuffle"。
 
-**广播输出分区的展开。** 内连接的 `BroadcastHashJoinExec` 可以把 probe 端的分区方案展开成至多 `spark.sql.execution.broadcastHashJoin.outputPartitioningExpandLimit`（默认 8）个候选，供上层需求匹配。若把这个值设成 0，广播 join 的输出分区就退化成一个不可用的整体，上层聚合或 join 会立刻多出一次 Shuffle。这是一个"调小反而更贵"的配置。
+广播输出分区的展开。 内连接的 `BroadcastHashJoinExec` 可以把 probe 端的分区方案展开成至多 `spark.sql.execution.broadcastHashJoin.outputPartitioningExpandLimit`（默认 8）个候选，供上层需求匹配。若把这个值设成 0，广播 join 的输出分区就退化成一个不可用的整体，上层聚合或 join 会立刻多出一次 Shuffle。这是一个"调小反而更贵"的配置。
 
-**聚类键的宽松匹配。** `ClusteredDistribution` 的匹配有严格与宽松两种口径。严格口径要求分区表达式与聚类键完全一致（键的数量与顺序都对齐），宽松口径只要求分区表达式是聚类键的子集。控制前者的是 `spark.sql.requireAllClusterKeysForDistribution`（默认 `false`，即宽松）。宽松口径下，按 `store_id` 分区的数据可以满足 `ClusteredDistribution(dt, store_id)` 的聚合需求——分区表达式是聚类键的子集，同一个 `store_id` 的行必然同区，分组不会被打断；反过来则不成立，按 `(dt, store_id)` 分区的数据满足不了 `ClusteredDistribution(store_id)`，因为多出来的 `dt` 会把同一个门店拆到若干个分区里，聚合结果会碎掉。
+聚类键的宽松匹配。 `ClusteredDistribution` 的匹配有严格与宽松两种口径。严格口径要求分区表达式与聚类键完全一致（键的数量与顺序都对齐），宽松口径只要求分区表达式是聚类键的子集。控制前者的是 `spark.sql.requireAllClusterKeysForDistribution`（默认 `false`，即宽松）。宽松口径下，按 `store_id` 分区的数据可以满足 `ClusteredDistribution(dt, store_id)` 的聚合需求——分区表达式是聚类键的子集，同一个 `store_id` 的行必然同区，分组不会被打断；反过来则不成立，按 `(dt, store_id)` 分区的数据满足不了 `ClusteredDistribution(store_id)`，因为多出来的 `dt` 会把同一个门店拆到若干个分区里，聚合结果会碎掉。
 
 与之相邻的 `spark.sql.requireAllClusterKeysForCoPartition`（默认 `true`）管的是另一件事：当一侧已有的分区键不是完整的 join 键时，是否允许把它当作两侧共同的布局。默认不允许，理由写在注释里——用部分 join 键做分区会放大倾斜，宁可让两侧都按完整 join 键洗一遍。这条默认值解释了为什么"只按 join 键的一部分分区"的优化常常不生效。
 
@@ -779,11 +779,11 @@ graph TD
 
 ### 9.2 三个反例
 
-**反例一：只调大广播阈值，不提内存。** 症状是"调完阈值后查询从慢变成失败"，报错可能是 Driver 的 `OutOfMemoryError`、`notEnoughMemoryToBuildAndBroadcastTable`、或者 `broadcastTimeout` 超时。判据是 `EXPLAIN` 里出现了 `BroadcastExchange`，且广播侧的 `dataSize` 指标（`BroadcastExchangeExec` 有 `dataSize` 与 `buildTime` 指标）接近或超过阈值。根因是阈值只是准入条件，真正的内存开销由"解压后大小 × 每 Executor 一份"决定。处置是把静态与 AQE 两个阈值一起评估、按 Executor 内存配额反推安全上限，或者干脆用 `hint` 只对确知的小表广播。
+反例一：只调大广播阈值，不提内存。 症状是"调完阈值后查询从慢变成失败"，报错可能是 Driver 的 `OutOfMemoryError`、`notEnoughMemoryToBuildAndBroadcastTable`、或者 `broadcastTimeout` 超时。判据是 `EXPLAIN` 里出现了 `BroadcastExchange`，且广播侧的 `dataSize` 指标（`BroadcastExchangeExec` 有 `dataSize` 与 `buildTime` 指标）接近或超过阈值。根因是阈值只是准入条件，真正的内存开销由"解压后大小 × 每 Executor 一份"决定。处置是把静态与 AQE 两个阈值一起评估、按 Executor 内存配额反推安全上限，或者干脆用 `hint` 只对确知的小表广播。
 
-**反例二：用 `BROADCAST` hint 强行广播大表。** 症状是任务在广播阶段长时间挂住然后失败，Driver 日志里出现收集耗时以分钟计。判据是 `BroadcastExchange` 的 `collectTime` 与 `dataSize`；若 `dataSize` 超过 `spark.sql.maxBroadcastTableSize`（默认 8GB），会直接抛 `cannotBroadcastTableOverMaxTableBytesError`。这与阈值无关——hint 绕过了体积判据，绕不过执行期的硬闸。处置是撤掉 hint，改用 `MERGE` 或接受洗牌。
+反例二：用 `BROADCAST` hint 强行广播大表。 症状是任务在广播阶段长时间挂住然后失败，Driver 日志里出现收集耗时以分钟计。判据是 `BroadcastExchange` 的 `collectTime` 与 `dataSize`；若 `dataSize` 超过 `spark.sql.maxBroadcastTableSize`（默认 8GB），会直接抛 `cannotBroadcastTableOverMaxTableBytesError`。这与阈值无关——hint 绕过了体积判据，绕不过执行期的硬闸。处置是撤掉 hint，改用 `MERGE` 或接受洗牌。
 
-**反例三：期望 `preferSortMergeJoin=false` 一定更快。** 症状是关掉之后部分查询变快、部分查询 OOM。判据是 `EXPLAIN` 里 `ShuffledHashJoinExec` 出现且某个 task 的 spill 指标为 0、GC 时间很长。根因是这条闸门只管"要不要尝试 Shuffle 哈希"，不管 build 侧摊到单个分区后到底多大——判据用的是总大小除以分区数，倾斜时单分区可以是平均值的几十倍，而哈希表没有 spill 退路。处置是保持默认 `true`，把个别确知均匀且 build 侧小的查询用 `SHUFFLE_HASH` hint 定点开启。
+反例三：期望 `preferSortMergeJoin=false` 一定更快。 症状是关掉之后部分查询变快、部分查询 OOM。判据是 `EXPLAIN` 里 `ShuffledHashJoinExec` 出现且某个 task 的 spill 指标为 0、GC 时间很长。根因是这条闸门只管"要不要尝试 Shuffle 哈希"，不管 build 侧摊到单个分区后到底多大——判据用的是总大小除以分区数，倾斜时单分区可以是平均值的几十倍，而哈希表没有 spill 退路。处置是保持默认 `true`，把个别确知均匀且 build 侧小的查询用 `SHUFFLE_HASH` hint 定点开启。
 
 笔者把这三个反例放在一起，是因为它们共享同一个结构：配置或 hint 改变的是"判据"，而失败发生在"执行期资源"。判据与资源之间隔着一层估算误差，误差在统计陈旧、倾斜、序列化放大三种情况下最大。
 

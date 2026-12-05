@@ -82,7 +82,7 @@ SIG 多集群工作组意识到多集群问题比最初想象的要复杂得多�
 
 Cluster API（又称 CAPI）是集群生命周期 SIG 的一个项目。它的目标是让配置、升级和运维多个 Kubernetes 集群变得简单。它同时支持基于 kubeadm 的集群以及通过专用提供商管理的集群。它有一个很酷的标志，灵感来自著名的 "乌龟一路往下"（It's turtles all the way down）的故事。其理念是 Cluster API 使用 Kubernetes 来管理 Kubernetes 集群。
 
-![图 11.1: Cluster API 标志](images/ch11-fig01.png)
+![图 11.1: Cluster API 标志](images/ch11-fig01.jpg)
 
 ### Cluster API 架构
 
@@ -95,7 +95,7 @@ Cluster API 拥有非常清晰且可扩展的架构。主要组件包括：
 -   控制平面（Control plane）
 -   自定义资源（Custom resources）
 
-![图 11.2: Cluster API 架构](images/ch11-fig02.png)
+![图 11.2: Cluster API 架构](images/ch11-fig02.jpg)
 
 让我们了解每个组件的角色以及它们之间如何交互。
 
@@ -123,8 +123,8 @@ Cluster API 拥有非常清晰且可扩展的架构。主要组件包括：
 
 Kubernetes 集群的控制平面由 API 服务器、etcd 状态存储、调度器和运行控制循环以协调集群中资源的控制器组成。工作集群的控制平面可以通过多种方式进行配置。CAPI 支持以下模式：
 
--   **基于机器（Machine-based）** —— 控制平面组件作为静态 Pod 部署在专用机器上
--   **基于 Pod（Pod-based）** —— 控制平面组件通过 Deployment 和 StatefulSet 部署，API 服务器作为 Service 暴露
+-   基于机器（Machine-based） —— 控制平面组件作为静态 Pod 部署在专用机器上
+-   基于 Pod（Pod-based） —— 控制平面组件通过 Deployment 和 StatefulSet 部署，API 服务器作为 Service 暴露
 -   **外部（External）** —— 控制平面由外部提供商（通常是云提供商）配置和管理
 
 #### 自定义资源
@@ -209,10 +209,10 @@ spec:
 
 传播策略跨多个集群运行，但有时会存在例外情况。覆盖策略允许你应用细粒度规则来覆盖现有的传播策略。有几种类型的规则：
 
--   **ImageOverrider**：专门用于覆盖工作负载的镜像
--   **CommandOverrider**：专门用于覆盖工作负载的命令
--   **ArgsOverrider**：专门用于覆盖工作负载的参数
--   **PlaintextOverrider**：一个通用工具，用于覆盖任何类型的资源
+-   ImageOverrider：专门用于覆盖工作负载的镜像
+-   CommandOverrider：专门用于覆盖工作负载的命令
+-   ArgsOverrider：专门用于覆盖工作负载的参数
+-   PlaintextOverrider：一个通用工具，用于覆盖任何类型的资源
 
 #### 附加能力
 
@@ -298,7 +298,7 @@ Clusterpedia 是一个 CNCF 沙箱项目。它的核心隐喻是 "Kubernetes 集
 
 其架构与其他多集群项目类似。有一个控制平面元素，运行 Clusterpedia API 服务器和 ClusterSynchro 管理器组件。对于每个被观察的集群，有一个名为 cluster synchro 的专用组件，负责将集群的状态同步到 Clusterpedia 的存储层。该架构最有趣的方面之一是 Clusterpedia 聚合 API 服务器，它使所有集群看起来像一个单一的巨大的逻辑集群。请注意，Clusterpedia API 服务器和 ClusterSynchro 管理器是松散耦合的，不直接相互交互。它们只是从共享存储层读取和写入。
 
-![图 11.6: Clusterpedia 架构](images/ch11-fig06.png)
+![图 11.6: Clusterpedia 架构](images/ch11-fig06.jpg)
 
 让我们看看每个组件，了解它们的用途。
 
@@ -374,8 +374,8 @@ kubectl --cluster clusterpedia get deployments -l "search.clusterpedia.io/cluste
 另一个重要的概念是资源集合（CollectionResource）。标准 Kubernetes API 提供了一种直接的 REST API，你一次只能列出或获取一种资源。然而，用户通常希望同时获取多种类型的资源。例如，具有特定标签的 Deployment、Service 和 HorizontalPodAutoscaler。通过标准 Kubernetes API，即使所有这些资源都在一个集群上可用，也需要多次调用。Clusterpedia 定义了一个 CollectionResource，将属于以下类别的资源组合在一起：
 
 -   **any（全部）** —— 所有资源
--   **workloads（工作负载）** —— Deployments、StatefulSets 和 DaemonSets
--   **kuberesources（Kubernetes 资源）** —— 工作负载之外的所有其他资源
+-   workloads（工作负载） —— Deployments、StatefulSets 和 DaemonSets
+-   kuberesources（Kubernetes 资源） —— 工作负载之外的所有其他资源
 
 你可以通过传递 API 组和资源种类，在一次 API 调用中搜索任意资源组合：
 
@@ -405,7 +405,7 @@ OCM 的架构遵循中心（hub）和辐条（spokes）模型。它有一个中�
 
 下图说明了 OCM 不同组件之间的通信方式：
 
-![图 11.7: OCM 架构](images/ch11-fig07.png)
+![图 11.7: OCM 架构](images/ch11-fig07.jpg)
 
 让我们看看 OCM 的不同方面。
 
@@ -532,7 +532,7 @@ Tensile-kube 的术语中，包含 Virtual Kubelet 的集群称为上层集群�
 
 以下是 tensile-kube 的架构：
 
-![图 11.10: Tensile-kube 架构](images/ch11-fig10.png)
+![图 11.10: Tensile-kube 架构](images/ch11-fig10.jpg)
 
 更多详情请参见 https://github.com/virtual-kubelet/tensile-kube。
 
@@ -593,7 +593,24 @@ Gardener 背后的巧妙之处在于，Shoot 集群只包含工作节点。所�
 
 下图详细描述了 Gardener 的结构及其组件之间的关系：
 
-![图 11.13: Gardener 项目结构](images/ch11-fig13.png)
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart TB
+    Garden["Garden 集群<br/>管理 Seed 与 Shoot 自定义资源"] --> Seed1["Seed 集群 A"]
+    Garden --> Seed2["Seed 集群 B"]
+    subgraph SeedA["Seed 集群 A"]
+      CP1["Shoot 1 控制平面 Pod"]
+      CP2["Shoot 2 控制平面 Pod"]
+    end
+    Seed1 --> SeedA
+    CP1 --> W1["Shoot 1 工作节点"]
+    CP2 --> W2["Shoot 2 工作节点"]
+    Seed2 --> CP3["Shoot 3 控制平面 Pod"]
+    CP3 --> W3["Shoot 3 工作节点"]
+    W1 --> Apps["实际业务工作负载"]
+    W2 --> Apps
+    W3 --> Apps
+```
 
 不要慌张！所有这些复杂性之下是一个极其清晰的概念模型。
 
@@ -813,7 +830,22 @@ spec:
 
 但是，Gardener 的可扩展性目标远不止于与提供商无关。搭建一个 Kubernetes 集群的整个过程涉及许多步骤。Gardener 项目旨在让运维人员通过定义自定义资源和 Webhook 来自定义每一步。以下是包含 CRD、变更/验证准入控制器（admission controller）以及每个步骤相关联的 Webhook 的总体流程图示：
 
-![图 11.14: CRD 变更和验证准入控制器的流程图](images/ch11-fig14.png)
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart LR
+    Shoot["Shoot 资源变更"] --> Validating["验证准入 Webhook"]
+    Validating --> Mutating["变更准入 Webhook"]
+    Mutating --> Store["写入 API Server"]
+    Store --> Controller["Gardener Controller"]
+    Controller --> DNS["DNS Provider CRD"]
+    Controller --> Bucket["对象存储 Provider CRD"]
+    Controller --> Infra["基础设施 Provider CRD"]
+    Controller --> OS["操作系统扩展 CRD"]
+    DNS --> Reconcile["分步骤 Reconcile"]
+    Bucket --> Reconcile
+    Infra --> Reconcile
+    OS --> Reconcile
+```
 
 以下是构成 Gardener 可扩展性空间的 CRD 类别：
 

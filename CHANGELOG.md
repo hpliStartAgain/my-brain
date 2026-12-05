@@ -3,6 +3,72 @@
 本文件记录 my-brain 数字花园的重大内容变更。
 
 
+## 2026-12-05
+
+### 重构：全库专栏层级结构收敛与导航乱序修复
+
+按老板确认的范围对 `content/` 目录树与前端领域映射做结构性收敛：
+
+1. **合并 `可观测/` 与 `SRE/` 为统一一级目录 `content/SRE/`（82 篇 / 8 个子专栏）**
+   - 将原 `content/可观测/` 下的 `00 可观测性全景导览.md`、`指标/`（10 篇）、`日志/`（9 篇）、`链路追踪/`（9 篇）、`Profiler/`（5 篇）、`AIOps与可观测性实战/`（13 篇）整体迁入 `content/SRE/`，与既有 `AiOps/`（11 篇）、`CVM集群可靠性工程/`（9 篇）、`故障排查与复盘/`（15 篇）共同构成 `SRE` 一级域。
+   - 更新 `content/SRE/00 可观测性全景导览.md` 第 5 章，完整收录全部 8 个子专栏并将加粗占比从 21.1% 收敛至 4.2%。
+   - 同步更新 `src/lib/vault.ts`（`DOMAIN_ORDER` 12 → 11 个一级域）、`src/pages/index.astro`（首页「可观测性与 SRE」卡片绑定 `domain: "SRE"`，修复此前仅统计 `可观测` 47 篇而漏计 `SRE` 35 篇的问题）与 `src/pages/roadmap.astro`。
+
+2. **拍平 4 个含无编号模块子目录的连续编号专栏，修复侧边栏按拼音乱序 Bug**
+   - `content/Java/JVM/`：将 `运行时数据区/`、`对象生命周期与GC/`、`类加载器/`、`执行引擎/`、`JVM实战/` 下 `02`–`14` 共 13 篇上移至 `Java/JVM/` 根目录（修复原按子目录拼音排序导致 `01 → 13 → 04 → 11 → 10 → 02` 乱序的问题）。
+   - `content/Java/并发编程/`：将 `线程安全问题/`、`volatile与内置锁/`、`JUC工具/`、`线程池/` 下 `01`–`17` 共 17 篇上移至 `Java/并发编程/` 根目录。
+   - `content/LLM/Agent技术/`：将 `基础范式/`、`应用开发/`、`Coding-Agent解构/` 下 `01`–`21` 共 21 篇上移至 `LLM/Agent技术/` 根目录。
+   - `content/LLM/Agent沙箱技术/`：将 `隔离原语/`、`平台与协议/`、`工程实践/`、`生产化/` 下 `02`–`15` 共 14 篇上移至 `LLM/Agent沙箱技术/` 根目录。
+
+3. **消除冗余目录包装与归拢孤儿专栏**
+   - `content/中间件/Nginx/Nginx深度解析专栏/`（16 篇）拍平为 `content/中间件/Nginx/`，与其他中间件二级专栏层级一致。
+   - `content/大数据/大数据处理框架Apache Spark设计与实现/`（9 篇 + `image/`）归拢至 `content/大数据/Spark/Spark设计与实现/`，并新增 `content/大数据/Spark/Spark设计与实现/00 专栏导览.md`（建立体系讲义层与 7 个 Spark 专题专栏、47 篇内核源码专栏的分工路由）。
+
+4. **全库双链同步与验证**
+   - 批量更新 79 个 Markdown 文件中的站内 `[[wiki]]` 路径引用；全库 1,238 个 `.md` 文件死链扫描 **0 死链**。
+   - `scripts/verify_batch.py` 校验涉及的 6 篇导览全部 PASS；`scripts/converge_tags.py --apply` 校验 0 漂移。
+
+
+### 升级：站点视觉体验、移动端适配、资产瘦身与 SEO/AI 策略收口
+
+围绕 Astro 5 站点前端与构建管线完成系统升级：
+
+1. **视觉与交互修复**：抽出共享 `src/scripts/pan-zoom.ts`，修复普通图片灯箱缩放/平移失效并支持双指缩放；移除首页「随机碎片」首屏二次覆盖闪烁与冷启动 JSON 请求；修正首页多域卡片计数（Golang/Java/算法 261 篇、分布式/大数据 314 篇）并补充一级领域直达链接；暗黑模式下对正文截图增加柔和降亮与浅暖衬底。
+2. **移动端与长文阅读闭环**：补齐 `<= 1180px` 折叠式本页大纲、右下角大纲/回顶悬浮按钮、紧凑关联阅读卡片；`<= 880px` 顶栏下方新增横向滑动领域导航条与抽屉遮罩；宽表格增加左右可滚动阴影提示；首页接入基于 `ting-scroll-pos` 的「继续阅读」模块；专栏目录页接入已读 ✓ 徽标与完成度统计；阅读偏好扩展衬线/无衬线与行距选项；搜索弹窗增加领域过滤胶囊、空态快捷入口与阅读时长展示（修复 Pagefind percent-encoded URL 匹配）。
+3. **构建性能与 SEO/AI 自洽**：`scripts/sync-assets.mjs` 改为按 Markdown 实际引用同步并借助 `sharp` 生成 WebP（`public/_vault-assets/` 由约 214 MB 降至 56.4 MB，过滤 1,242 张孤儿图）；KaTeX CSS/字体改为仅在含公式页面按需加载；Shiki 补齐 `asm`/`perl`/`http`/`sparql`/`cypher`/`promql`/`bpftrace` 等语法支持；`/roadmap` 从 4 条扩展至 7 条全栈学习主线；新增原生 `/sitemap-index.xml` 与 `/sitemap-0.xml` 对齐 `robots.txt`；`vercel.json` 拆分 AI 训练爬虫屏蔽与主动检索爬虫放行，并为 `/_vault-assets/` 与 `/og/` 增加 30 天缓存；清理已合并的 `可观测` OG 残留。
+
+### 治理：全库内容基础硬伤批量清零（图片、双链、标签、摘要、参考资料、Mermaid 与加粗）
+
+承接前端体验改造，对 `content/` 执行基础硬伤批量治理（不含 `中间件/Dubbo` 重铸与领域总导览）：
+
+1. **图片断链清零**：修复 78 处未解析图片引用。Mastering-Kubernetes 55 处与性能之巅扩展名错配按真实文件改链；MySQL 内核、Acing the System Design Interview 等原书缺图按上下文改为 dracula Mermaid、文字说明或移除坏链；`npm run sync-assets` 最终 0 unresolved。
+2. **双链规范化**：将全库扫描到的裸 `[[00 专栏导览]]`（含别名与锚点变体）规范化为以 `content/` 为根的唯一全路径，并修复 `[[...#00 专栏导览]]` 锚点误写；同时补齐目录页 wikilink 解析，修复 Markdown 表格转义管道 `\|` 造成的伪死链。
+3. **元数据补齐**：4 篇零标签文章补齐受控标签；2 篇指定文章补摘要；24 篇指定标准专栏补齐 `## 参考资料`，并将 Linux 存储 IO 一篇的非标准 `## 参考` 归并到标准标题。
+4. **Mermaid 统一与语法修复**：全库 3,994 个 Mermaid 块统一为 `%%{init: {'theme': 'dracula'}}%%`；修复合并 init 时暴露的 116 处指令 brace 不配平、30 个既有 Mermaid 语法错误（保留语义，仅修正引用、箭头、subgraph/classDef 与 sequenceDiagram 语法），`mermaid.parse` 全量 3,994/3,994 通过；修复 MySQL 8.1 一处损坏的 C 代码围栏。
+5. **加粗零删字降噪**：除 `中间件/Dubbo/` 外逐篇剥离过度整句/长短语加粗，保留摘要与短术语标签；每轮修改均做“移除 `**` 后逐字符一致”校验，失败数 0。最终除 Dubbo 外加粗 >10% 篇数 0，>4.5% 篇数 0。
+6. **套话清理**：除 `中间件/Dubbo/` 外，正文中的「值得注意的是」与「生产中需要」残留清零。
+
+最终验证：图片断链 0、裸专栏导览歧义短链 0、零标签文章 0、指定文章缺摘要 0、指定文章缺参考资料 0、非 dracula Mermaid 0、围栏不配平 0、wiki 死链 0、`converge_tags.py` 预览 0 漂移。
+
+
+### 重铸：中间件/Dubbo 专栏破坏性重写（9 文件）
+
+承接全库基础硬伤治理，对 `content/中间件/Dubbo/` 执行整列重铸，清除整句加粗、模板化套话与空洞机制说明：
+
+1. **正文重铸**：01-08 按互斥分工重写为 Dubbo 2.7.x 到 3.2/3.3.x 口径，覆盖十层架构、SPI/ExtensionLoader、服务导出与引用、注册中心与应用级发现、Dubbo2 16 字节 Header/Netty/Exchange、负载均衡与集群容错、治理与优雅停机、Triple/HTTP2/Proxyless Mesh。8 篇正文均为约 13.1k-14.0k 纯中文字、542-605 行。
+2. **源码与工程细节补强**：补入 `ExtensionLoader` 双重检查与 wrapper 注入、`LoadingStrategy` 覆盖语义、`ServiceConfig`/`ReferenceConfig`/`RegistryProtocol`、应用级 metadata revision 与 `ServiceNameMapping`、`ExchangeCodec` 与 `DefaultFuture`/`HashedWheelTimer`、SWRR、`TpsLimitFilter`/`ExecuteLimitFilter`/`ActiveLimitFilter`、`DubboShutdownHook`/READONLY_EVENT/`shutdown.wait`、Triple `tri-service-version`/`tri-service-group`/`grpc-status`、xDS `providedBy` 等真实实现口径。
+3. **结构与格式修复**：00 专栏导览重写为学习路径与八篇导读；全部站内链接使用全路径；每篇补齐 frontmatter、摘要、4-5 张 dracula Mermaid、6-8 张 Markdown 表、参考资料与思考题；修复表格分隔线断裂、空标题、残留 `#`、重复分隔线与局部事实表述错误。
+4. **验证**：`scripts/verify_batch.py content/中间件/Dubbo/*.md` 9/9 PASS；Dubbo 专栏 34 张 Mermaid `mermaid.parse` 0 错误；wiki 链接缺失 0；禁用套话 0；`converge_tags.py --apply` 0 漂移。Spark Shuffle 6.0 与 InnoDB 文件组织 6.0 的摘要已与后续首段合并为同一 Markdown 段落。
+
+
+### 知识架构增强与全站收口（Spark/Kubernetes/MySQL 总导览、AIOps 改名、跨专栏链接编织）
+
+1. 新增 `大数据/Spark/00 领域总导览`、`云原生/Kubernetes/00 领域总导览`、`中间件/MySQL/00 领域总导览`，用四层/专题分工表与 dracula Mermaid 选读决策图厘清高密度领域阅读路径。
+2. `SRE/AiOps` 更名为 `SRE/大数据集群AIOps实践`，同步全库引用；两个 AIOps 专栏顶部补充定位边界 Callout，区分大数据集群 SRE/SCMDB/作业画像与通用可观测平台/OTel/eBPF/SLO。
+3. 对标准专栏执行零出链与孤岛治理：125 篇零出链文章补入主题相关的 `关联阅读` Callout，8 个专栏导览补充重点孤岛入口；按仓库 resolver 口径复扫，标准专栏零出链 0、完全孤岛 0。
+4. 更新 `AGENTS.md` 技术底座、四档篇幅口径、范文标杆、加粗/裸短链/资产断链硬约束；`content/index.md` 补充三篇领域总导览并同步 AIOps 新路径。
+
+
 ## 2026-11-19
 
 

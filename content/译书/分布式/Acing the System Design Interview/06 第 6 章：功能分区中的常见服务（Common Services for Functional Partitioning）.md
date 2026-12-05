@@ -73,6 +73,7 @@ API 网关提供的另一项常见功能是请求日志记录或使用数据收�
 图 6.1 是图 1.8 的重复，展示了一个 service mesh。这个设计有一个轻微的缺点：如果 sidecar 不可用，那么即使服务本身仍然运行，该服务所在主机也会不可用；这也是我们通常不会在一台主机上运行多个服务或容器的原因。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Admin["管理员"] --> CP["控制平面"]
     CP --> CA["证书颁发机构"]
@@ -108,6 +109,7 @@ Istio 的文档指出，service mesh 由控制平面和数据平面组成（http
 一个例子是 ETL 管道。设想一个用于给用户注册过的某些产品发送欢迎邮件的 ETL 管道。邮件内容可能是一份几 MB 的 HTML 文件，其中包含许多随产品而变化的文本和图片。参照图 6.2，当生产者向管道队列发送消息时，它不必把整份 HTML 文件都放进消息里，而只需包含该文件的 ID。文件可以存放在元数据服务中。当消费者消费消息时，它可以向元数据服务请求该 ID 对应的 HTML 文件。这样可以避免队列中包含大量重复数据。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Producer["生产者"] --> Queue["队列"]
     Queue --> Consumer["消费者"]
@@ -126,6 +128,7 @@ flowchart LR
 图 6.3 展示了引入 API 网关和元数据服务后的架构变化。客户端不再直接请求后端，而是请求 API 网关；API 网关会执行部分功能，并可能向元数据服务和/或后端发送请求。图 1.8 展示了 service mesh。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TB
     Client["客户端"] --> APIGW["API 网关"]
     APIGW --> Service1["服务 1"]
@@ -172,6 +175,7 @@ Web 服务器应用的作用包括：
 - 浏览器应用上的某些用户动作，例如填写并提交表单或点击按钮，可能需要后端请求。一次动作可能对应多个后端请求，因此 Node.js 应用会向浏览器应用暴露自己的 API。参照图 6.4，对于每个用户动作，浏览器应用都会向 Node.js 应用/服务器发起一个 API 请求，然后 Node.js 再发起一个或多个合适的后端请求，并把所需数据返回。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Browser["Browser"] --> Node["Node.js 服务器"]
     Node --> WS0["Web Service 0"]

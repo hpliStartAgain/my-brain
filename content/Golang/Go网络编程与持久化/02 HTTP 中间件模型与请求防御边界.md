@@ -112,7 +112,7 @@ handler2 := (A ∘ B) ∘ C (finalHandler)  // 伪代码，表示先组合 A 和
 
 这意味着我们可以灵活地组织中间件，不必担心括号的嵌套方式。在 Go 的标准库中，`http.ServeMux` 不直接支持中间件，但社区库（譬如 Chi、Gorilla Mux）提供了 `Use()` 方法，底层就是将中间件按顺序组合。
 
-**恒等元（Identity）**：存在一个"什么都不做"的中间件，它只是透传请求和响应。
+恒等元（Identity）：存在一个"什么都不做"的中间件，它只是透传请求和响应。
 
 ```go
 func IdentityMiddleware(next http.Handler) http.Handler {
@@ -124,7 +124,7 @@ func IdentityMiddleware(next http.Handler) http.Handler {
 
 插入或移除 IdentityMiddleware 不会改变行为。这个性质在测试和调试中很有用——可以用 IdentityMiddleware 临时替换某个中间件，而不破坏组合结构。
 
-**零元（Zero Element）**：在某些情况下，中间件可以"短路"请求，不再调用 `next.ServeHTTP`。这种中间件相当于代数中的"零元"——它吸收了后续的请求处理。
+零元（Zero Element）：在某些情况下，中间件可以"短路"请求，不再调用 `next.ServeHTTP`。这种中间件相当于代数中的"零元"——它吸收了后续的请求处理。
 
 ```go
 func AuthMiddleware(next http.Handler) http.Handler {
@@ -146,7 +146,7 @@ func AuthMiddleware(next http.Handler) http.Handler {
 
 Java 的 Servlet 规范（1997 年）引入了 Filter 的概念，这是现代中间件的雏形。Filter 通过 `doFilter(chain.doFilter)` 的模式实现了请求的链式处理，影响了后续几乎所有 Web 框架的设计。Python 的 WSGI（2003 年）通过 `__call__` 协议实现了类似的中间件模型。Ruby 的 Rack（2007 年）则通过 `call(env)` 返回 `[status, headers, body]` 的约定，提供了更灵活的中间件组合。
 
-Go 的 `net/http` 在 2009 年设计时，选择了最简洁的中间件形式——`func(http.Handler) http.Handler`。这个签名没有复杂的协议，没有状态管理，纯粹是函数的组合。这种设计体现了 Go 的哲学：**简单优于复杂，显式优于隐式**。它要求开发者理解函数组合的本质，但也避免了框架魔法（Framework Magic）带来的认知负担。
+Go 的 `net/http` 在 2009 年设计时，选择了最简洁的中间件形式——`func(http.Handler) http.Handler`。这个签名没有复杂的协议，没有状态管理，纯粹是函数的组合。这种设计体现了 Go 的哲学：简单优于复杂，显式优于隐式。它要求开发者理解函数组合的本质，但也避免了框架魔法（Framework Magic）带来的认知负担。
 
 ### 1.6 标准库与框架的中间件实现对比
 
@@ -170,7 +170,7 @@ r.Get("/api", finalHandler)
 
 Chi 的实现本质上是将中间件按顺序组合，与手动组合的效果相同，但语法更简洁。这种"约定优于配置"的做法，降低了中间件的使用门槛，但也引入了框架依赖。
 
-不同框架的中间件 API 看似不同，但底层都是 `func(http.Handler) http.Handler` 的组合。理解这个本质，就能在不同框架间无缝切换，而不必重新学习中间件的工作原理。这也是 Go 中间件模型的优雅之处——**底层统一，表层灵活**。
+不同框架的中间件 API 看似不同，但底层都是 `func(http.Handler) http.Handler` 的组合。理解这个本质，就能在不同框架间无缝切换，而不必重新学习中间件的工作原理。这也是 Go 中间件模型的优雅之处——底层统一，表层灵活。
 
 Gin 框架的中间件实现略有不同，它使用 `gin.HandlerFunc`（签名为 `func(*gin.Context)`）而非 `func(http.Handler) http.Handler`。这种设计提供了更丰富的 Context API，但也牺牲了与标准库的兼容性。开发者在选择框架时，需要权衡标准库兼容性与框架便利性之间的取舍。
 
@@ -288,7 +288,7 @@ func FlushingMiddleware(next http.Handler) http.Handler {
 }
 ```
 
-`http.ResponseController` 的工作原理是：它会**递归地解包（Unwrap）** 被装饰的 `ResponseWriter`，直到找到实现了目标接口的底层实现。
+`http.ResponseController` 的工作原理是：它会递归地解包（Unwrap） 被装饰的 `ResponseWriter`，直到找到实现了目标接口的底层实现。
 
 为了支持这种解包机制，装饰器必须实现一个特殊的方法：
 
@@ -308,7 +308,7 @@ func (r *statusRecorder) Unwrap() http.ResponseWriter {
 
 这种设计巧妙地解决了接口继承性问题：
 
-1. **装饰器无需显式实现所有可选接口**：只需实现 `Unwrap()`，将接口检测委托给 `ResponseController`。
+1. 装饰器无需显式实现所有可选接口：只需实现 `Unwrap()`，将接口检测委托给 `ResponseController`。
 2. 支持多层装饰：即使有多个中间件层层包装，`ResponseController` 也能穿透所有装饰器，找到底层实现。
 3. 向后兼容：旧的中间件如果没有实现 `Unwrap()`，`ResponseController` 会退化为普通的类型断言，不会崩溃。
 
@@ -568,7 +568,7 @@ func RecoveryMiddleware(next http.Handler) http.Handler {
 ```
 
 > [!info] http.ErrAbortHandler 的设计意图
-> `http.ErrAbortHandler` 的引入（Go 1.7，2016 年 8 月）解决了长期困扰 Go Web 开发者的"虚假 panic"问题。在 Go 1.7 之前，客户端断开连接会导致 `net/http` 内部 panic，recover 中间件会捕获并记录，产生大量噪音。`http.ErrAbortHandler` 提供了一种显式的信号机制，区分"真正的程序错误"和"正常的网络中断"。这种设计体现了 Go 的错误处理哲学：**用值而非控制流表示异常状态**。`http.ErrAbortHandler` 不是通过特殊的控制流（譬如 try-catch）来表示异常，而是通过一个普通的 panic 值，让 recover 中间件可以显式地识别和处理。
+> `http.ErrAbortHandler` 的引入（Go 1.7，2016 年 8 月）解决了长期困扰 Go Web 开发者的"虚假 panic"问题。在 Go 1.7 之前，客户端断开连接会导致 `net/http` 内部 panic，recover 中间件会捕获并记录，产生大量噪音。`http.ErrAbortHandler` 提供了一种显式的信号机制，区分"真正的程序错误"和"正常的网络中断"。这种设计体现了 Go 的错误处理哲学：用值而非控制流表示异常状态。`http.ErrAbortHandler` 不是通过特殊的控制流（譬如 try-catch）来表示异常，而是通过一个普通的 panic 值，让 recover 中间件可以显式地识别和处理。
 
 recover 中间件的位置：recover 中间件应该放在最外层（洋葱模型的最外圈），确保它能捕获所有内层中间件和 Handler 的 panic。如果放在内层，外层中间件的 panic 就无法被捕获。
 
@@ -833,7 +833,7 @@ ctx = context.WithValue(ctx, "session", session)
 // ... 更多数据
 ```
 
-Context 的值存储是**不可变的（Immutable）**——每次调用 `context.WithValue` 都会创建一个新的 Context，指向旧 Context 作为父节点。大量使用 `WithValue` 会导致 Context 链过长，增加内存占用和访问延迟。此外，Context 不是数据库，它应该只存储轻量级的元数据（譬如用户 ID、请求 ID），而非重量级的业务数据。
+Context 的值存储是不可变的（Immutable）——每次调用 `context.WithValue` 都会创建一个新的 Context，指向旧 Context 作为父节点。大量使用 `WithValue` 会导致 Context 链过长，增加内存占用和访问延迟。此外，Context 不是数据库，它应该只存储轻量级的元数据（譬如用户 ID、请求 ID），而非重量级的业务数据。
 
 最佳实践：Context 作为请求作用域的容器
 
@@ -1037,7 +1037,7 @@ func TestMiddlewareChain(t *testing.T) {
 
 ### 5.5 中间件的演进：从同步到异步
 
-传统的中间件模型是**同步的（Synchronous）**——请求从外层到内层逐层处理，响应从内层到外层逐层返回。这种模型简单直观，但在高并发场景中可能成为瓶颈——如果某个中间件执行耗时操作（譬如数据库查询），整个请求链都会被阻塞。
+传统的中间件模型是同步的（Synchronous）——请求从外层到内层逐层处理，响应从内层到外层逐层返回。这种模型简单直观，但在高并发场景中可能成为瓶颈——如果某个中间件执行耗时操作（譬如数据库查询），整个请求链都会被阻塞。
 
 Go 1.21（2023 年 8 月）引入了 `slog` 包，提供了结构化的日志 API。一些高级中间件开始探索异步处理（Asynchronous Processing） 的模式——将耗时操作（譬如日志写入、指标上报）放到后台 Goroutine，避免阻塞请求处理：
 

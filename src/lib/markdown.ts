@@ -25,6 +25,7 @@ export interface TocItem {
 export interface RenderedArticle {
   html: string
   toc: TocItem[]
+  hasMath: boolean
 }
 
 const NUMBER_PREFIX_RE =
@@ -209,6 +210,15 @@ const SUPPORTED_SHIKI_LANGS = [
   "php",
   "powershell",
   "hcl",
+  "asm",
+  "perl",
+  "http",
+  "sparql",
+  "r",
+  "gnuplot",
+  "prolog",
+  "turtle",
+  "cypher",
 ] as const
 
 const LANG_ALIASES: Record<string, string> = {
@@ -239,6 +249,17 @@ const LANG_ALIASES: Record<string, string> = {
   conf: "ini",
   cfg: "ini",
   properties: "ini",
+  promql: "yaml",
+  bpftrace: "c",
+  redis: "bash",
+  avdl: "json",
+  colang: "yaml",
+  asm64: "asm",
+  assembly: "asm",
+  nasm: "asm",
+  pl: "perl",
+  rq: "sparql",
+  ttl: "turtle",
 }
 
 const SUPPORTED_LANG_SET = new Set<string>(SUPPORTED_SHIKI_LANGS)
@@ -314,7 +335,7 @@ function remarkObsidianSyntax(graph: VaultGraph, note: VaultNote) {
         } else if (token.startsWith("[[") && token.endsWith("]]")) {
           const inner = token.slice(2, -2).trim()
           const pipeIdx = inner.indexOf("|")
-          const targetPart = pipeIdx >= 0 ? inner.slice(0, pipeIdx).trim() : inner
+          const targetPart = (pipeIdx >= 0 ? inner.slice(0, pipeIdx) : inner).replace(/\\+$/, "").trim()
           const aliasPart = pipeIdx >= 0 ? inner.slice(pipeIdx + 1).trim() : ""
 
           if (targetPart.startsWith("#")) {
@@ -732,8 +753,10 @@ export async function renderArticle(note: VaultNote, graph: VaultGraph): Promise
     .use(rehypeStringify, { allowDangerousHtml: true })
 
   const file = await processor.process(markdown)
+  const html = String(file)
   return {
-    html: String(file),
+    html,
     toc,
+    hasMath: html.includes('class="katex"'),
   }
 }

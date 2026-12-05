@@ -11,9 +11,10 @@ interface Props {
   graph: VaultGraph
   html: string
   toc: TocItem[]
+  hasMath?: boolean
 }
 
-const { note, graph, html, toc } = Astro.props
+const { note, graph, html, toc, hasMath = false } = Astro.props
 
 const currentFolder = graph.folders.get(note.folderPath)
 
@@ -73,6 +74,7 @@ const sidebarRootKey = sidebarRootFolder?.folderPath || note.folderPath || "root
   publishedIso={note.date}
   tags={note.tags}
   keywords={note.keywords}
+  hasMath={hasMath}
 >
   <div class="reading-progress-track" aria-hidden="true">
     <div id="reading-progress-bar" class="reading-progress-bar"></div>
@@ -196,7 +198,64 @@ const sidebarRootKey = sidebarRootFolder?.folderPath || note.folderPath || "root
         </div>
       </header>
 
+      {
+        toc.length > 0 && (
+          <details class="mobile-toc">
+            <summary>
+              <span>本页大纲</span>
+              <span class="mobile-toc-count">{toc.length} 节</span>
+            </summary>
+            <ul class="toc-list mobile-toc-list">
+              {toc.map((item) => (
+                <li>
+                  <a href={`#${item.id}`} class:list={["toc-link", `depth-${item.depth}`]}>
+                    {item.text}
+                  </a>
+                </li>
+              ))}
+            </ul>
+          </details>
+        )
+      }
+
       <article id="article-prose" class="prose" set:html={html} />
+
+      {
+        (outgoingNotes.length > 0 || backlinkNotes.length > 0) && (
+          <details class="mobile-relations">
+            <summary>
+              <span>关联笔记与引用</span>
+              <span class="mobile-toc-count">{outgoingNotes.length + backlinkNotes.length} 条</span>
+            </summary>
+            <div class="mobile-relations-grid">
+              {outgoingNotes.length > 0 && (
+                <section>
+                  <h2>本文引用</h2>
+                  <ul>
+                    {outgoingNotes.slice(0, 6).map((rn) => (
+                      <li>
+                        <a href={rn.href}>{rn.title}</a>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+              {backlinkNotes.length > 0 && (
+                <section>
+                  <h2>引用本文</h2>
+                  <ul>
+                    {backlinkNotes.slice(0, 6).map((bn) => (
+                      <li>
+                        <a href={bn.href}>{bn.title}</a>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+            </div>
+          </details>
+        )
+      }
 
       {
         backlinkNotes.length > 0 && (
@@ -256,5 +315,25 @@ const sidebarRootKey = sidebarRootFolder?.folderPath || note.folderPath || "root
 
       <LocalGraph centerTitle={note.title} outgoing={outgoingNotes} incoming={backlinkNotes} />
     </aside>
+  </div>
+
+  <div class="mobile-article-actions" aria-label="移动端阅读操作">
+    {toc.length > 0 && (
+      <button type="button" id="mobile-toc-fab" class="mobile-action-btn" aria-label="打开本页大纲" title="本页大纲">
+        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2">
+          <line x1="8" x2="21" y1="6" y2="6" />
+          <line x1="8" x2="21" y1="12" y2="12" />
+          <line x1="8" x2="21" y1="18" y2="18" />
+          <line x1="3" x2="3.01" y1="6" y2="6" />
+          <line x1="3" x2="3.01" y1="12" y2="12" />
+          <line x1="3" x2="3.01" y1="18" y2="18" />
+        </svg>
+      </button>
+    )}
+    <button type="button" id="back-to-top-btn" class="mobile-action-btn" aria-label="回到顶部" title="回到顶部">
+      <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="m18 15-6-6-6 6" />
+      </svg>
+    </button>
   </div>
 </BaseLayout>

@@ -19,9 +19,9 @@ aliases: [StatefulSet, 有序部署, 持久化身份, Headless Service, 状态�
 
 ### 1.1 Deployment 的无状态假设
 
-Deployment 的设计基于一个核心假设——**Pod 是无状态的，任何 Pod 可以替换任何 Pod**。这个假设体现在 Deployment 的方方面面：Pod 名是随机生成的（`web-abc123-def456`），Pod 创建是并发的，Pod 重建后可能调度到不同节点，Service 通过负载均衡把请求分散到随机 Pod。对于无状态应用（Web 服务器、API 网关、无状态微服务），这个假设完全成立——客户端不关心连的是哪个 Pod，任何一个 Pod 都能服务任何一个请求。
+Deployment 的设计基于一个核心假设——Pod 是无状态的，任何 Pod 可以替换任何 Pod。这个假设体现在 Deployment 的方方面面：Pod 名是随机生成的（`web-abc123-def456`），Pod 创建是并发的，Pod 重建后可能调度到不同节点，Service 通过负载均衡把请求分散到随机 Pod。对于无状态应用（Web 服务器、API 网关、无状态微服务），这个假设完全成立——客户端不关心连的是哪个 Pod，任何一个 Pod 都能服务任何一个请求。
 
-但有状态应用不满足这个假设。有状态应用的核心特征是——**每个实例有独特的身份与状态，实例之间不可互换**。譬如 MySQL 主从集群，主节点与从节点角色不同，从节点必须连接特定的主节点同步数据；譬如 Kafka 集群，每个 broker 有独特的 broker.id，分区的 leader 固定在特定 broker 上；譬如 Redis Cluster，slot 分配绑定特定节点，节点间通过稳定地址通信。这些应用如果用 Deployment 跑，会遇到一系列无法回避的问题。
+但有状态应用不满足这个假设。有状态应用的核心特征是——每个实例有独特的身份与状态，实例之间不可互换。譬如 MySQL 主从集群，主节点与从节点角色不同，从节点必须连接特定的主节点同步数据；譬如 Kafka 集群，每个 broker 有独特的 broker.id，分区的 leader 固定在特定 broker 上；譬如 Redis Cluster，slot 分配绑定特定节点，节点间通过稳定地址通信。这些应用如果用 Deployment 跑，会遇到一系列无法回避的问题。
 
 | 有状态应用的需求 | Deployment 的表现 | 问题 |
 |----------------|-----------------|------|
@@ -34,11 +34,11 @@ Deployment 的设计基于一个核心假设——**Pod 是无状态的，任何
 
 StatefulSet 的历史值得简述。K8s 1.3 引入了 PetSet（宠物集）——"Pet"（宠物）与"Cattle"（家畜）的比喻来自云计算圈：无状态应用像家畜，坏了换一个就行，不关心个体身份；有状态应用像宠物，每个有名字、有身份、不可随意替换。PetSet 的命名精准传达了"有状态应用需要个体身份"的理念，但社区认为"Pet"这个比喻对新手不友好——不是所有人都熟悉 Pet vs Cattle 的典故。K8s 1.5 把 PetSet 重命名为 StatefulSet，沿用至今。
 
-命名的变迁反映了 K8s 社区的一个权衡——**技术准确性与可理解性的权衡**。PetSet 更准确地传达了"个体身份"的理念，但门槛高；StatefulSet 更直白（"有状态的集合"），但弱化了"个体身份"这个核心。最终社区选择了可理解性，但理解 StatefulSet 的关键仍然是"个体身份"——这是 PetSet 时代就确立的核心设计，重命名没有改变它。
+命名的变迁反映了 K8s 社区的一个权衡——技术准确性与可理解性的权衡。PetSet 更准确地传达了"个体身份"的理念，但门槛高；StatefulSet 更直白（"有状态的集合"），但弱化了"个体身份"这个核心。最终社区选择了可理解性，但理解 StatefulSet 的关键仍然是"个体身份"——这是 PetSet 时代就确立的核心设计，重命名没有改变它。
 
 Pet vs Cattle 的比喻虽然被弱化，但它的工程含义值得深究。家畜（Cattle）模式的运维哲学是"坏了换一个"——不关心个体，只关心群体数量，这与 Deployment 的" replicas=3，任何一个 Pod 坏了重建一个"完全对应。宠物（Pet）模式的运维哲学是"坏了要修"——关心个体身份，每个个体有名字、有病历、有专属资源，这与 StatefulSet 的"mysql-0 有专属 PVC，坏了重建还是 mysql-0，挂载原 PVC"完全对应。
 
-这个比喻的深层含义是——**有状态应用的运维成本高于无状态应用**。家畜模式的运维是规模化的——1000 个家畜与 10 个家畜的运维方式相同，都是"批量管理"。宠物模式的运维是个体化的——每个宠物需要单独照顾，1000 个宠物的运维成本是 10 个的 100 倍。这映射到 K8s——Deployment 的 Pod 可以批量管理（滚动更新、HPA 扩缩容都是批量操作），StatefulSet 的 Pod 需要逐个管理（有序部署、partition 灰度、逐个 PVC 清理）。生产中选择 StatefulSet 意味着接受更高的运维成本，这是有状态应用的固有代价。
+这个比喻的深层含义是——有状态应用的运维成本高于无状态应用。家畜模式的运维是规模化的——1000 个家畜与 10 个家畜的运维方式相同，都是"批量管理"。宠物模式的运维是个体化的——每个宠物需要单独照顾，1000 个宠物的运维成本是 10 个的 100 倍。这映射到 K8s——Deployment 的 Pod 可以批量管理（滚动更新、HPA 扩缩容都是批量操作），StatefulSet 的 Pod 需要逐个管理（有序部署、partition 灰度、逐个 PVC 清理）。生产中选择 StatefulSet 意味着接受更高的运维成本，这是有状态应用的固有代价。
 
 ### 1.3 典型有状态应用场景
 
@@ -63,10 +63,10 @@ graph TD
 |------|---------------------|
 | **数据库主从** | 从节点需要知道主节点地址（稳定 DNS），主节点先启动 |
 | **Kafka 分区** | 分区 leader 固定在特定 broker，broker 需要稳定身份 |
-| **Redis Cluster** | 节点间通过稳定地址通信，slot 分配绑定节点 |
+| Redis Cluster | 节点间通过稳定地址通信，slot 分配绑定节点 |
 | **ZooKeeper** | leader/follower 角色通过稳定身份选举 |
 
-这些场景的共同特征是——**实例间有拓扑关系（主从、分区、slot 分配），拓扑关系依赖稳定身份**。数据库从节点配置主节点地址为 `mysql-0.mysql-headless`，这个 DNS 名必须始终解析到 mysql-0 这个 Pod，无论 mysql-0 重建到哪个节点；Kafka 的 broker.id 必须稳定且唯一，分区的 leader 选举依赖 broker.id 标识的特定 broker。如果身份不稳定（Pod 重建后名字变了），拓扑关系就断了——从节点找不到主节点，分区 leader 选举错乱。
+这些场景的共同特征是——实例间有拓扑关系（主从、分区、slot 分配），拓扑关系依赖稳定身份。数据库从节点配置主节点地址为 `mysql-0.mysql-headless`，这个 DNS 名必须始终解析到 mysql-0 这个 Pod，无论 mysql-0 重建到哪个节点；Kafka 的 broker.id 必须稳定且唯一，分区的 leader 选举依赖 broker.id 标识的特定 broker。如果身份不稳定（Pod 重建后名字变了），拓扑关系就断了——从节点找不到主节点，分区 leader 选举错乱。
 
 > [!info] 核心概念：StatefulSet 不是"更复杂的 Deployment"
 > StatefulSet 不是 Deployment 的"升级版"——它是有状态应用的编排工具，设计目标和 Deployment 完全不同。Deployment 追求"无状态、可替换、并发"，StatefulSet 追求"有身份、有序、持久"。用 StatefulSet 跑无状态应用是过度设计——增加复杂度但无收益。用 Deployment 跑有状态应用是错误——无法保证有状态应用的一致性需求。选择基于应用是否有状态，而非"哪个更高级"。
@@ -290,7 +290,7 @@ graph TD
 
 ### 4.2 PVC 与 Pod 的解耦
 
-volumeClaimTemplates 的核心设计是——**PVC 与 Pod 解耦，PVC 的生命周期独立于 Pod**。Pod 重建后，控制器查找同名 PVC（`data-mysql-0`），如果存在就重新挂载——PVC 与 PV 的绑定关系不变，数据不丢失。这与 Deployment 的存储模型截然不同——Deployment 如果用 PVC，多个 Pod 共享一个 PVC，或者每个 Pod 用临时 volume（Pod 删除数据丢失）。
+volumeClaimTemplates 的核心设计是——PVC 与 Pod 解耦，PVC 的生命周期独立于 Pod。Pod 重建后，控制器查找同名 PVC（`data-mysql-0`），如果存在就重新挂载——PVC 与 PV 的绑定关系不变，数据不丢失。这与 Deployment 的存储模型截然不同——Deployment 如果用 PVC，多个 Pod 共享一个 PVC，或者每个 Pod 用临时 volume（Pod 删除数据丢失）。
 
 PVC 与 Pod 解耦的另一个后果是——**缩容不删除 PVC**。StatefulSet 从 3 副本缩容到 1 副本，删除 mysql-2 与 mysql-1 的 Pod，但保留 `data-mysql-2` 与 `data-mysql-1` 两个 PVC。这是为了防止数据丢失——如果后续扩容回 3 副本，PVC 仍在，mysql-2 重建后挂载原 PVC，数据恢复。这种"缩容保留 PVC"的设计是有状态应用数据安全的保护，但也意味着缩容不释放存储——需要手动清理。
 
@@ -319,9 +319,9 @@ accessModes 的选择影响 Pod 的调度。`ReadWriteOnce`（RWO）表示 PV �
 
 | accessMode | 含义 | 适用场景 |
 |-----------|------|---------|
-| **ReadWriteOnce（RWO）** | 单节点读写 | 单副本有状态应用（数据库主从的每个 Pod） |
-| **ReadOnlyMany（ROX）** | 多节点只读 | 只读数据共享（配置文件、静态资源） |
-| **ReadWriteMany（RWX）** | 多节点读写 | 共享存储（NFS、CephFS）——慎用于有状态应用 |
+| ReadWriteOnce（RWO） | 单节点读写 | 单副本有状态应用（数据库主从的每个 Pod） |
+| ReadOnlyMany（ROX） | 多节点只读 | 只读数据共享（配置文件、静态资源） |
+| ReadWriteMany（RWX） | 多节点读写 | 共享存储（NFS、CephFS）——慎用于有状态应用 |
 
 StatefulSet 的 volumeClaimTemplates 通常用 ReadWriteOnce——每个 Pod 独占一个 PV，避免多 Pod 同时写导致数据竞争。ReadWriteMany 看似方便（多 Pod 共享存储），但对于数据库这种需要独占访问的应用是危险的——两个 MySQL Pod 同时写同一 PV，数据会损坏。ReadWriteMany 适合真正需要共享读写的场景（譬如多个 Web Pod 共享上传目录），这种场景通常用 Deployment 而非 StatefulSet。
 
@@ -358,7 +358,7 @@ spec:
       partition: 0  # 默认 0，更新所有 Pod。>0 时只更新序号 >= partition 的 Pod
 ```
 
-滚动更新顺序：**从最大序号开始，逆序更新**
+滚动更新顺序：从最大序号开始，逆序更新
 
 ```
 更新前：mysql-0(v1), mysql-1(v1), mysql-2(v1)
@@ -367,7 +367,7 @@ spec:
 更新后：mysql-0(v2), mysql-1(v2), mysql-2(v2)  ← 最后更新 mysql-0
 ```
 
-逆序更新的设计与创建正序、删除逆序一脉相承——**主节点（序号 0）最后更新**。数据库主从架构中，主节点是写入入口，最后更新主节点意味着更新过程中从节点先升级到新版本，验证新版本与主节点的兼容性，最后才更新主节点。如果先更新主节点，主节点用新版本，从节点用旧版本，可能出现协议不兼容导致复制中断。
+逆序更新的设计与创建正序、删除逆序一脉相承——主节点（序号 0）最后更新。数据库主从架构中，主节点是写入入口，最后更新主节点意味着更新过程中从节点先升级到新版本，验证新版本与主节点的兼容性，最后才更新主节点。如果先更新主节点，主节点用新版本，从节点用旧版本，可能出现协议不兼容导致复制中断。
 
 逆序更新还有一个细节——更新序号 N 的 Pod 时，控制器先删除旧 Pod，等待旧 Pod 完全终止，再创建新 Pod。这与 Deployment 的"先创建新 Pod 再删旧 Pod"不同——StatefulSet 不允许同一序号有两个 Pod 同时存在，因为 PVC 绑定是唯一的，两个同名 Pod 会争抢同一个 PVC。这种"先删后建"的语义意味着更新过程中该序号的 Pod 短暂不可用——这是 StatefulSet 滚动更新的代价。
 
@@ -607,7 +607,7 @@ spec:
 | PDB 参数 | 说明 |
 |---------|------|
 | **minAvailable** | 至少保持多少 Pod 可用 |
-| **maxUnavailable** | 最多允许多少 Pod 不可用 |
+| maxUnavailable | 最多允许多少 Pod 不可用 |
 
 PodDisruptionBudget（PDB）限制自愿驱逐（kubectl drain、cluster autoscaler）同时驱逐的 Pod 数——minAvailable=2 表示至少保持 2 个 Pod 可用，驱逐器不会驱逐导致可用 Pod 少于 2 的 Pod。这保护有状态应用在节点维护时不被同时驱逐多个 Pod。
 
@@ -638,7 +638,7 @@ StatefulSet 提供稳定身份与有序部署，但**不解决应用层的拓扑
 
 ### 8.2 不适合的应用场景
 
-StatefulSet 不适合所有有状态应用——有些有状态应用用 Deployment + 持久化卷更合适。判断标准是——**应用是否需要"个体身份"与"有序操作"**。
+StatefulSet 不适合所有有状态应用——有些有状态应用用 Deployment + 持久化卷更合适。判断标准是——应用是否需要"个体身份"与"有序操作"。
 
 | 适合 StatefulSet | 不适合 StatefulSet（用 Deployment） |
 |-----------------|--------------------------------|
@@ -649,7 +649,7 @@ StatefulSet 不适合所有有状态应用——有些有状态应用用 Deploym
 
 Redis Cluster 是一个边界案例——它需要稳定身份（slot 分配绑定节点），但不需要严格有序启动（节点间 gossip 自行发现）。这种应用可以用 StatefulSet + Parallel 模式——稳定身份由 StatefulSet 保证，并行启动由 Parallel 提供，兼顾两者。
 
-判断"是否需要 StatefulSet"有一个实用准则——**问自己"Pod 重建后，客户端需要重新连接同一个 Pod 吗？"**。如果需要（譬如数据库从节点必须连主节点 mysql-0），用 StatefulSet；如果不需要（譬如 Web 服务器，任何 Pod 都能服务），用 Deployment。这个准则比"应用是否有状态"更可操作——有些应用有状态但不需要稳定身份（譬如带本地缓存的 Web 服务器，缓存丢失重建即可），用 Deployment + emptyDir 或 local PV 就够了，不需要 StatefulSet 的有序与 PVC 绑定。
+判断"是否需要 StatefulSet"有一个实用准则——问自己"Pod 重建后，客户端需要重新连接同一个 Pod 吗？"。如果需要（譬如数据库从节点必须连主节点 mysql-0），用 StatefulSet；如果不需要（譬如 Web 服务器，任何 Pod 都能服务），用 Deployment。这个准则比"应用是否有状态"更可操作——有些应用有状态但不需要稳定身份（譬如带本地缓存的 Web 服务器，缓存丢失重建即可），用 Deployment + emptyDir 或 local PV 就够了，不需要 StatefulSet 的有序与 PVC 绑定。
 
 ### 8.3 StatefulSet 的复杂度代价
 
@@ -677,7 +677,7 @@ StatefulSet 与 Operator 的分工边界也落在这条线上。StatefulSet 交�
 最后一条判断常被忽略——存储类型决定故障语义。网络存储让 Pod 可以跨节点重建并重新挂载，节点故障退化为一次较慢的重建；本地存储把 PV 钉在节点上，节点故障即数据不可达，此时正确的动作是等待节点恢复，而非急着 `--force` 删除 Pod 制造脑裂。
 
 > [!info] 专栏导航
-> 本文是 [[00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 10 篇，深入 StatefulSet 的设计。下一篇 [[11 Scheduler 调度算法：预选、优选与扩展机制]] 将详细讨论 K8s 调度器的两阶段流程——Filter/Score、节点亲和性/反亲和性、Taint/Toleration，以及调度扩展机制。
+> 本文是 [[云原生/Kubernetes/Kubernetes架构深度剖析/00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 10 篇，深入 StatefulSet 的设计。下一篇 [[11 Scheduler 调度算法：预选、优选与扩展机制]] 将详细讨论 K8s 调度器的两阶段流程——Filter/Score、节点亲和性/反亲和性、Taint/Toleration，以及调度扩展机制。
 
 ---
 

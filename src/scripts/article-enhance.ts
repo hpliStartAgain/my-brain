@@ -1,3 +1,5 @@
+import { attachPanZoom, type PanZoomController } from "./pan-zoom"
+
 interface PopoverEntry {
   title: string
   column: string
@@ -216,23 +218,83 @@ export function initArticleEnhancements(signal: AbortSignal) {
     { signal },
   )
 
+  let imagePanZoom: PanZoomController | null = null
+  const destroyImagePanZoom = () => {
+    imagePanZoom?.destroy()
+    imagePanZoom = null
+  }
+  window.addEventListener("diagram-modal-close", destroyImagePanZoom, { signal })
+  signal.addEventListener("abort", destroyImagePanZoom)
+
   document.querySelectorAll<HTMLImageElement>(".prose img[data-lightbox-img]").forEach((img) => {
     img.addEventListener(
       "click",
       () => {
         if (!modal || !canvas || !viewport) return
+        destroyImagePanZoom()
         canvas.innerHTML = ""
         canvas.style.transform = ""
         const clone = document.createElement("img")
         clone.src = img.currentSrc || img.src
         clone.alt = img.alt || ""
+        clone.decoding = "async"
         canvas.appendChild(clone)
+        const applyNaturalSize = () => {
+          const natW = clone.naturalWidth || img.naturalWidth || 900
+          const natH = clone.naturalHeight || img.naturalHeight || 600
+          clone.style.width = `${natW}px`
+          clone.style.height = `${natH}px`
+          clone.style.maxWidth = "none"
+          clone.style.maxHeight = "none"
+        }
+        if (clone.complete) applyNaturalSize()
+        else clone.addEventListener("load", applyNaturalSize, { once: true })
         modal.hidden = false
         document.body.style.overflow = "hidden"
+        imagePanZoom = attachPanZoom(viewport, canvas)
       },
       { signal },
     )
   })
+
+  // Wide-table overflow affordance
+  const updateTableOverflow = (el: HTMLElement) => {
+    const overflow = el.scrollWidth > el.clientWidth + 2
+    el.classList.toggle("has-overflow-left", overflow && el.scrollLeft > 2)
+    el.classList.toggle("has-overflow-right", overflow && el.scrollLeft + el.clientWidth < el.scrollWidth - 2)
+  }
+  document.querySelectorAll<HTMLElement>(".prose .table-scroll").forEach((el) => {
+    updateTableOverflow(el)
+    el.addEventListener("scroll", () => updateTableOverflow(el), { passive: true, signal })
+    if ("ResizeObserver" in window) {
+      const ro = new ResizeObserver(() => updateTableOverflow(el))
+      ro.observe(el)
+      signal.addEventListener("abort", () => ro.disconnect())
+    }
+  })
+
+  // Mobile floating outline / back-to-top controls
+  const tocFab = document.getElementById("mobile-toc-fab")
+  const mobileToc = document.querySelector<HTMLDetailsElement>(".mobile-toc")
+  tocFab?.addEventListener(
+    "click",
+    () => {
+      if (!mobileToc) return
+      mobileToc.open = true
+      mobileToc.scrollIntoView({ behavior: "smooth", block: "start" })
+    },
+    { signal },
+  )
+
+  const backToTop = document.getElementById("back-to-top-btn")
+  if (backToTop) {
+    const syncBackToTop = () => {
+      backToTop.classList.toggle("is-visible", window.scrollY > 500)
+    }
+    window.addEventListener("scroll", syncBackToTop, { passive: true, signal })
+    backToTop.addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }), { signal })
+    syncBackToTop()
+  }
 
   // 7. Wikilink Hover Popover (desktop pointers only)
   const popover = document.getElementById("link-popover")

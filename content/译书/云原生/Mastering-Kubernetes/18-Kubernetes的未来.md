@@ -1,7 +1,7 @@
 ---
 title: "18 - Kubernetes的未来"
 date: 2026-05-13
-tags: []
+tags: [Kubernetes, 云原生, 服务网格, 容器]
 keywords: [Kubernetes/Mastering-Kubernetes/未来]
 ---
 
@@ -42,7 +42,7 @@ CNCF 已成为云计算领域一个非常重要的组织。虽然它并非 Kuber
 
 CNCF 为项目分配成熟度级别：毕业（Graduated）、孵化（Incubating）和沙箱（Sandbox）：
 
-![CNCF 成熟度级别](images/ch18-fig02.png)
+![CNCF 成熟度级别](images/ch18-fig02.jpg)
 
 项目从某个级别开始——沙箱或孵化——随着时间的推移，可以毕业。这并不意味着只有毕业项目才能安全使用。许多孵化甚至沙箱项目被广泛用于生产环境。例如，etcd 是 Kubernetes 本身的持久化状态存储，它只是一个孵化项目。显然，它是一个高度可信的组件。Virtual Kubelet 是一个沙箱项目，驱动着 AWS Fargate 和 Microsoft ACI。这显然是企业级软件。
 
@@ -52,11 +52,11 @@ CNCF 项目分类的主要好处是帮助导航围绕 Kubernetes 发展起来的
 
 当技术开始提供认证计划时，你可以说它们将长久存在。CNCF 提供几种类型的认证：
 
-- **认证 Kubernetes（Certified Kubernetes）**：针对符合规范的 Kubernetes 发行版和安装程序（约 90 个）。
-- **Kubernetes 认证服务提供商（KCSP）**：针对经过审查、具有深厚 Kubernetes 经验的服务提供商（134 家提供商）。
-- **认证 Kubernetes 管理员（CKA）**：针对管理员。
-- **认证 Kubernetes 应用开发者（CKAD）**：针对开发者。
-- **认证 Kubernetes 安全专家（CKS）**：针对安全专家。
+- 认证 Kubernetes（Certified Kubernetes）：针对符合规范的 Kubernetes 发行版和安装程序（约 90 个）。
+- Kubernetes 认证服务提供商（KCSP）：针对经过审查、具有深厚 Kubernetes 经验的服务提供商（134 家提供商）。
+- 认证 Kubernetes 管理员（CKA）：针对管理员。
+- 认证 Kubernetes 应用开发者（CKAD）：针对开发者。
+- 认证 Kubernetes 安全专家（CKS）：针对安全专家。
 
 ### 培训
 
@@ -77,7 +77,7 @@ CNCF 还组织 KubeCon、CloudNativeCon 等会议和聚会，并维护着多种�
 
 用于管理容器和集群的各种插件、扩展和工具的数量持续增长。以下是参与 Kubernetes 生态系统的部分工具、项目和公司：
 
-![Kubernetes 工具](images/ch18-fig03.png)
+![Kubernetes 工具](images/ch18-fig03.jpg)
 
 ### 托管 Kubernetes 平台的兴起
 

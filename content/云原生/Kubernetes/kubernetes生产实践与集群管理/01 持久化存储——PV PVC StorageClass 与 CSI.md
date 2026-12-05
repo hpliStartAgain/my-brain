@@ -231,7 +231,7 @@ WFFC 最典型的互等发生在 StatefulSet 上。`volumeClaimTemplates` 生成
 
 ### 4.1 三个对象与两次删除
 
-一次 `kubectl delete pvc` 之后，链路上有三个东西可能被删：PVC 对象本身、PV 对象、云账号里的那块盘。删哪些、按什么顺序删，**由 `reclaimPolicy` 与 finalizer 共同决定**。
+一次 `kubectl delete pvc` 之后，链路上有三个东西可能被删：PVC 对象本身、PV 对象、云账号里的那块盘。删哪些、按什么顺序删，由 `reclaimPolicy` 与 finalizer 共同决定。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -296,9 +296,9 @@ comm -13 /tmp/pv-handles.txt /tmp/cloud-volumes.txt
 
 ### 4.3 Delete 的失败形态：finalizer 卡住
 
-`Delete` 的正常路径很短：PVC 删除、PV 删除、驱动收到 `DeleteVolume`、云盘消失。异常几乎都发生在中间那一步——**PV 对象卡在 Terminating**。
+`Delete` 的正常路径很短：PVC 删除、PV 删除、驱动收到 `DeleteVolume`、云盘消失。异常几乎都发生在中间那一步——PV 对象卡在 Terminating。
 
-原因有两层。老一点的保护是 `kubernetes.io/pv-protection`，防止绑定中的 PV 在 PVC 还引用它时被删；较新的实现给 CSI 动态供给的 PV 加了外部 provisioner 的 finalizer，把"底层卷真的删掉"这一步也纳入保护，避免 PV 对象先消失、盘还在的竞态（具体 finalizer 名与启用版本以对应版本文档为准）。两层保护都依赖 provisioner 干活：**provisioner 一挂，finalizer 就没人摘，PV 永远 Terminating**。
+原因有两层。老一点的保护是 `kubernetes.io/pv-protection`，防止绑定中的 PV 在 PVC 还引用它时被删；较新的实现给 CSI 动态供给的 PV 加了外部 provisioner 的 finalizer，把"底层卷真的删掉"这一步也纳入保护，避免 PV 对象先消失、盘还在的竞态（具体 finalizer 名与启用版本以对应版本文档为准）。两层保护都依赖 provisioner 干活：provisioner 一挂，finalizer 就没人摘，PV 永远 Terminating。
 
 现场的样子很有特征。`kubectl get pv` 里状态是 Terminating，`AGE` 一栏是几十天；对应的 PVC 早就没了；云控制台里盘还在。此时正确的处置顺序是先恢复 provisioner（看它的 Pod、看选主、看云凭证），让它把积压的删除任务做完，而不是手工去摘 finalizer。手工摘 finalizer 会让 PV 记录消失、盘永久成为孤儿，等于把一个小故障固化成一条账单。
 
@@ -316,7 +316,7 @@ comm -13 /tmp/pv-handles.txt /tmp/cloud-volumes.txt
 | `kubectl delete sts <name>` | 默认不会 | 不动 | 删了工作负载以为数据没了，实际盘还在计费 |
 | `kubectl delete pvc --force --grace-period=0` | 会，且绕过 finalizer | 可能留下不一致状态 | Pod 还在写、PVC 记录已被移除，盘最终成孤儿 |
 
-第四行与第五行的对比最值得记住：默认情况下**删 StatefulSet 不删 PVC**，这是刻意设计的，为了让有状态负载可以被重新创建而不丢数据；而 `--force` 删除绕过所有 finalizer，包括 `pvc-protection`，等于在别人还在用的时候把门拆了。命令本身能成功，代价要等到下一块盘挂不上、或者数据对不上账时才显现。
+第四行与第五行的对比最值得记住：默认情况下删 StatefulSet 不删 PVC，这是刻意设计的，为了让有状态负载可以被重新创建而不丢数据；而 `--force` 删除绕过所有 finalizer，包括 `pvc-protection`，等于在别人还在用的时候把门拆了。命令本身能成功，代价要等到下一块盘挂不上、或者数据对不上账时才显现。
 
 如果确实需要"删 StatefulSet 时连 PVC 一起删"，较新版本提供了 `persistentVolumeClaimRetentionPolicy` 字段，可以分别设置缩容（`whenScaled`）与删除（`whenDeleted`）时的行为。这个字段的出现说明社区也承认默认值两难：不删会积累垃圾，删了会丢数据，只能交给使用者显式选择。
 
@@ -324,7 +324,7 @@ comm -13 /tmp/pv-handles.txt /tmp/cloud-volumes.txt
 
 一个反复出现的误判：把生产 StorageClass 的 `reclaimPolicy` 从 `Delete` 改成 `Retain`，然后认为存量数据安全了。
 
-这个字段只在创建 PV 的那一刻被读取，动态供给出来的 PV 会把当时的值抄下来写进自己的 spec，**改 SC 只影响之后新建的 PV**，此后与 StorageClass 再无关系。改 SC 只影响之后新建的 PV。要把存量盘保护起来，必须逐个 patch PV：
+这个字段只在创建 PV 的那一刻被读取，动态供给出来的 PV 会把当时的值抄下来写进自己的 spec，改 SC 只影响之后新建的 PV，此后与 StorageClass 再无关系。改 SC 只影响之后新建的 PV。要把存量盘保护起来，必须逐个 patch PV：
 
 ```bash
 # 只对确实需要保护的 PV 批量改，先 dry-run 看清单
@@ -369,7 +369,7 @@ graph LR
 
 StorageClass 的 `allowVolumeExpansion` 省略时是 `false`。在这种 SC 下 patch PVC 的存储请求，更新会被 `PersistentVolumeClaimResize` 准入插件直接拒掉，报错大意是"只有动态供给的 PVC 才能扩容，且其 StorageClass 必须支持扩容"。
 
-两句报错其实各指一件事。前半句排除了静态供给：**手工创建 PV 再绑定的 PVC 不支持扩容**，哪怕底层盘明明可以变大。这一条在从传统存储迁移过来的集群里很常见——管理员手工建了一批 PV，业务方想扩容时发现路根本不通，只能新建 PVC 搬数据。后半句则是 SC 开关没开。
+两句报错其实各指一件事。前半句排除了静态供给：手工创建 PV 再绑定的 PVC 不支持扩容，哪怕底层盘明明可以变大。这一条在从传统存储迁移过来的集群里很常见——管理员手工建了一批 PV，业务方想扩容时发现路根本不通，只能新建 PVC 搬数据。后半句则是 SC 开关没开。
 
 这一层有个容易被当成 bug 的行为：先删后建不解决问题。改 SC 的 `allowVolumeExpansion` 对已经创建的 PVC 立即生效（这个字段是每次更新时现读的），所以补开开关之后，之前被拒的 PVC 可以重新 patch 成功。这与 `reclaimPolicy` 完全不同，两个字段一个现读、一个落盘，混在一起记就会反复犯错。
 
@@ -383,7 +383,7 @@ CSI 规范里扩容是两个独立的能力位：控制器侧 `EXPAND_VOLUME` �
 
 ### 5.4 第三层：文件系统在谁手里扩
 
-文件系统扩容这一步由 kubelet 在节点上完成，调用 `resize2fs`（ext4）或 `xfs_growfs`（XFS），触发时机是"卷被挂载的时候"。这就引出最典型的现场：扩容流程停在 `FileSystemResizePending`，因为**卷一直挂着就不会触发重新挂载**。
+文件系统扩容这一步由 kubelet 在节点上完成，调用 `resize2fs`（ext4）或 `xfs_growfs`（XFS），触发时机是"卷被挂载的时候"。这就引出最典型的现场：扩容流程停在 `FileSystemResizePending`，因为卷一直挂着就不会触发重新挂载。
 
 PVC 的 condition 是判断进度最可靠的依据，比看事件和看日志都准。
 
@@ -428,13 +428,13 @@ VolumeSnapshot 是 1.20 进入 GA 的能力，用起来像给卷拍一张照片�
 
 CSI 的 `CreateSnapshot` 是存储设备层的动作：指针快照或写时复制，抓的是块设备在某一瞬间的内容。这个"瞬间"对文件系统和应用都是不可见的，它不会通知任何人暂停，也不会等待缓存落盘。
 
-于是快照里可能包含这些东西：文件系统 journal 未回放的状态（相当于一次断电后的磁盘）、页缓存里尚未写入的数据的缺失、应用 redo 日志与数据文件不对齐的时点。恢复之后需要 `fsck` 走一遍，应用需要做自己的崩溃恢复——InnoDB 会回放 redo、Kafka 会重建索引。这不是缺陷，这是**崩溃一致性（crash consistency）**的定义：存储层给的是"像断电一样断在那一刻"的镜像。
+于是快照里可能包含这些东西：文件系统 journal 未回放的状态（相当于一次断电后的磁盘）、页缓存里尚未写入的数据的缺失、应用 redo 日志与数据文件不对齐的时点。恢复之后需要 `fsck` 走一遍，应用需要做自己的崩溃恢复——InnoDB 会回放 redo、Kafka 会重建索引。这不是缺陷，这是崩溃一致性（crash consistency）的定义：存储层给的是"像断电一样断在那一刻"的镜像。
 
 对很多场景，崩溃一致性够用。无状态服务的数据目录、构建缓存、可以重建的中间结果，恢复后跑一次校验就行。对数据库，够不够用取决于它的崩溃恢复是否能容忍"最后几百毫秒的事务丢失"，以及业务能否接受。
 
 ### 6.2 应用一致性要应用自己配合
 
-**应用一致性（application consistency）**要求快照时数据文件、日志文件、元数据处在同一个逻辑时点上。这个时点只有应用自己知道，所以这件事必须由应用侧发起。
+应用一致性（application consistency）要求快照时数据文件、日志文件、元数据处在同一个逻辑时点上。这个时点只有应用自己知道，所以这件事必须由应用侧发起。
 
 | 一致性等级 | 做法 | 代价 | 恢复后的动作 |
 | :--- | :--- | :--- | :--- |
@@ -456,7 +456,7 @@ VolumeSnapshot 的对象结构照着 PV/PVC 抄了一遍：命名空间级的 `V
 
 从快照恢复时，新 PVC 的 `requests.storage` 不能小于快照的 `status.restoreSize`。小于会被拒，等于是"恢复目标比源卷小"这种情况在 K8s 层面就不允许，必须给足容量再谈缩容。
 
-恢复的过程未必是拷贝。部分驱动实现的是惰性恢复：新卷先建立指针，读时回到快照、写时才拷贝。这会带来一个不被注意的后果——**恢复后的一段时间内性能明显低于正常盘**，因为首次读要跨存储层取数。恢复演练时如果只验证数据正确、不验证性能，很容易把"恢复成功但慢"当成应用问题。
+恢复的过程未必是拷贝。部分驱动实现的是惰性恢复：新卷先建立指针，读时回到快照、写时才拷贝。这会带来一个不被注意的后果——恢复后的一段时间内性能明显低于正常盘，因为首次读要跨存储层取数。恢复演练时如果只验证数据正确、不验证性能，很容易把"恢复成功但慢"当成应用问题。
 
 ### 6.4 快照与备份的四个差别
 
@@ -483,7 +483,7 @@ VolumeSnapshot 的对象结构照着 PV/PVC 抄了一遍：命名空间级的 `V
 
 ### 7.1 RWO 是节点级，不是 Pod 级
 
-`ReadWriteOnce` 的准确定义是"这个卷只能被挂载到一个节点上读写"，与 Pod 数量无关。同一节点上两个 Pod 挂同一个 RWO 的 PVC 是**允许的，且不报错**。
+`ReadWriteOnce` 的准确定义是"这个卷只能被挂载到一个节点上读写"，与 Pod 数量无关。同一节点上两个 Pod 挂同一个 RWO 的 PVC 是允许的，且不报错。
 
 原因在强制点。RWO 的约束由附着层执行：attach-detach 控制器为某个卷维护一个 `VolumeAttachment`，同一个卷在任意时刻只能有一个 `nodeName`。同一节点上的第二个 Pod 走的是同一个 attach 结果，两次 `mount` 各自成功，没有任何一层会去检查"是不是已经有别的 Pod 在用"。于是两个进程同时往一个 ext4 上写，元数据互相踩踏，短时间内可能看不出异常，等到某次重启、某次 `fsck`、某次数据校验时才爆出来，而那时已经很难从现场反推是哪两个 Pod 造成的。
 
@@ -510,7 +510,7 @@ graph TD
 
 `ReadWriteOncePod` 就是为堵住 7.1 的静默损坏设计的。它在 1.22 引入、1.29 进入 GA，把约束从"一个节点"收紧到"一个 Pod"：同一个卷在任意时刻只能被一个 Pod 使用，跨节点当然不行，同节点也不行。
 
-强制点也随之搬家——**从附着层搬到 kubelet**。节点在挂载一个 RWOP 卷之前，会去查这个卷是否已经被别的 Pod 占用，占了就拒绝挂载。这带来一个运维上必须知道的后果：约束的正确性依赖每个节点的 kubelet 版本与配置，混部了老版本 kubelet 的集群里，RWOP 只能部分生效。升级期间"某些节点上还能双挂"这种现象不是驱动的问题。
+强制点也随之搬家——从附着层搬到 kubelet。节点在挂载一个 RWOP 卷之前，会去查这个卷是否已经被别的 Pod 占用，占了就拒绝挂载。这带来一个运维上必须知道的后果：约束的正确性依赖每个节点的 kubelet 版本与配置，混部了老版本 kubelet 的集群里，RWOP 只能部分生效。升级期间"某些节点上还能双挂"这种现象不是驱动的问题。
 
 代价也是真实的。RWOP 的语义与"滚动更新"天然冲突：新 Pod 必须等旧 Pod 彻底卸载卷之后才能挂载，滚动更新的并行度退化为严格串行，`maxSurge` 调得再大也没用。对单实例数据库这不是损失（本来就不能并行），对"看起来能并行、实际共享了一个卷"的历史配置，升级到 RWOP 会发现一批负载跑不起来了——那些负载本来就是错的，只是之前没人发现。
 
@@ -524,7 +524,7 @@ NFSv3 的 `fcntl` 锁依赖 NLM 与 `lockd`，客户端侧还要跑 `rpc.statd` 
 
 写语义的差别更致命。NFS 服务端如果以 `async` 导出，客户端 `fsync` 返回成功时数据可能还在服务端页缓存里，服务端掉电就丢；`sync` 导出能保住这一点，代价是写延迟成倍上升。这种"客户端看起来写入成功、服务端其实没落盘"的行为，对数据库是直接的损坏来源。
 
-`ReadOnlyMany` 则常被高估。真正需要 ROX 的场景（模型文件、静态资源、共享数据集）在实践中大多用 RWX 卷加只读挂载实现，因为支持 ROX 的驱动比支持 RWX 的少得多。这里要区分两个层次：`accessModes` 声明的是供应方承诺的卷级能力，`volumeMounts.readOnly` 声明的是这一次挂载怎么挂。**前者在供应时校验，后者在挂载时生效**，能用后者解决的问题，没必要去要求前者。
+`ReadOnlyMany` 则常被高估。真正需要 ROX 的场景（模型文件、静态资源、共享数据集）在实践中大多用 RWX 卷加只读挂载实现，因为支持 ROX 的驱动比支持 RWX 的少得多。这里要区分两个层次：`accessModes` 声明的是供应方承诺的卷级能力，`volumeMounts.readOnly` 声明的是这一次挂载怎么挂。前者在供应时校验，后者在挂载时生效，能用后者解决的问题，没必要去要求前者。
 
 ### 7.4 accessModes 是请求，不是承诺
 
@@ -559,7 +559,7 @@ Warning  FailedAttachVolume  attachdetach-controller
 
 判据很直接：`kubectl get volumeattachment | grep pvc-8f1c`，看一眼 `NODE` 那一栏是不是新 Pod 所在的节点。不是，就说明旧 Pod 还占着附着位。
 
-根因通常是一个 RWO 的 PVC 被 Deployment 多副本共享。真正让事故扩大的不是这条约束，而是**滚动更新的默认行为把死锁固化了**：`RollingUpdate` 先起新 Pod、等它 Ready 之后再删旧 Pod；新 Pod 因为卷挂不上永远不 Ready，旧 Pod 因为新 Pod 不 Ready 永远不被删。两侧互相等待，Deployment 的进度卡在 `1 old pod pending termination`，K8s 不会因为"新 Pod 卡住太久"就替你做决定。
+根因通常是一个 RWO 的 PVC 被 Deployment 多副本共享。真正让事故扩大的不是这条约束，而是滚动更新的默认行为把死锁固化了：`RollingUpdate` 先起新 Pod、等它 Ready 之后再删旧 Pod；新 Pod 因为卷挂不上永远不 Ready，旧 Pod 因为新 Pod 不 Ready 永远不被删。两侧互相等待，Deployment 的进度卡在 `1 old pod pending termination`，K8s 不会因为"新 Pod 卡住太久"就替你做决定。
 
 处置分三层。临时手段是把副本数退回 1，或者在节点上确认旧 Pod 已不在运行后清理附着记录；根本手段是改 `strategy: Recreate`（先删后建，停机窗口与启动时间等长），或者改用 StatefulSet 让每个副本有自己的 PVC。用 `Recreate` 的团队要接受一个后果：发布期间必然有几十秒到几分钟不可用，这个时长取决于新 Pod 挂卷与启动的耗时，与镜像大小、`fsck`、`fsGroup` 处理都有关系。
 
@@ -599,7 +599,7 @@ Warning  FailedMount  kubelet
 | `fsGroup` 递归改属主 | 挂载迟迟不结束，`chown` 进程可见 | `ps aux \| grep chown` |
 | NFS 硬挂载阻塞 | 事件停留不动，节点上 `mount` 卡住 | `cat /proc/mounts \| grep nfs`、`nfsstat -c` |
 
-倒数第二行与最后一行值得单独说。ext3/ext4 卷在发现上一次没有干净卸载时，挂载前会先跑一次 `fsck`，大卷上这一步可能以分钟计，期间 kubelet 只是"在等"，看不出任何异常。NFS 的 `hard` 挂载则是另一种性质：`mount` 系统调用会永远阻塞在服务端响应上，而 kubelet 的卷管理器对同一节点上的卷操作是串行处理的，**一个硬挂载卡住，会把同节点后续所有卷的挂载排队堵死**。于是现场呈现出"一台节点上若干互不相关的 Pod 同时卡住"，看起来像节点级故障，实际是一个 NFS 挂载点。这类现象在没有经验的团队里极容易被归因到 CNI 或容器运行时，因为报错文本里全是挂载超时。
+倒数第二行与最后一行值得单独说。ext3/ext4 卷在发现上一次没有干净卸载时，挂载前会先跑一次 `fsck`，大卷上这一步可能以分钟计，期间 kubelet 只是"在等"，看不出任何异常。NFS 的 `hard` 挂载则是另一种性质：`mount` 系统调用会永远阻塞在服务端响应上，而 kubelet 的卷管理器对同一节点上的卷操作是串行处理的，一个硬挂载卡住，会把同节点后续所有卷的挂载排队堵死。于是现场呈现出"一台节点上若干互不相关的 Pod 同时卡住"，看起来像节点级故障，实际是一个 NFS 挂载点。这类现象在没有经验的团队里极容易被归因到 CNI 或容器运行时，因为报错文本里全是挂载超时。
 
 处置顺序建议固定下来：先 `describe pod` 看事件用词，再 `get volumeattachment` 判断附着状态，再进 CSI controller 日志，最后进节点看 kubelet 日志与内核消息。顺序颠倒的代价是时间——从控制面查到节点侧要跨越两套日志体系。
 

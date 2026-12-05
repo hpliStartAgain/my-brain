@@ -130,7 +130,7 @@ WAL 在概念上是一本流水账，在物理上是一组会被反复关闭、�
 
 2.x 的 `WALFactory` 按 provider 管理 WAL 实例，`hbase.wal.provider` 的默认值是 `defaultProvider`，对应 `AsyncFSWALProvider`（环境不满足时会回退到 `FSHLogProvider`）。所有普通 Region 的写入共享同一个 provider 下的 WAL 实例，这是为了顺序 I/O：几百个 Region 的追加写合并成一条文件尾部写入，磁盘不必在多个文件之间来回寻道。
 
-但 `WALFactory.getWAL(RegionInfo)` 对 meta 有一处特判：当 `region.isMetaRegion()` 且副本号为默认值时，返回 `metaProvider` 的 WAL，而 meta provider 由 `hbase.wal.meta_provider` 配置。也就是说，**meta 的 WAL 是独立的**，不与普通 Region 混在一起。原因不难推：普通 Region 的写入是流量的主体，一旦把 meta 的日志混进同一条文件，meta 的持久化进度就被普通 Region 的 flush 节奏拖着走；分开之后，meta 的 WAL 可以独立滚动、独立归档，也避免了"一个热点表把 meta 的恢复时间拖长"。
+但 `WALFactory.getWAL(RegionInfo)` 对 meta 有一处特判：当 `region.isMetaRegion()` 且副本号为默认值时，返回 `metaProvider` 的 WAL，而 meta provider 由 `hbase.wal.meta_provider` 配置。也就是说，meta 的 WAL 是独立的，不与普通 Region 混在一起。原因不难推：普通 Region 的写入是流量的主体，一旦把 meta 的日志混进同一条文件，meta 的持久化进度就被普通 Region 的 flush 节奏拖着走；分开之后，meta 的 WAL 可以独立滚动、独立归档，也避免了"一个热点表把 meta 的恢复时间拖长"。
 
 这个特判在 `HRegion.sync` 里还有第二道保险：meta Region 的同步不走 durability 分支，直接 `wal.sync(txid)`，无论表级 durability 被设成什么。
 
@@ -277,7 +277,7 @@ this.regionDurability = this.htableDescriptor.getDurability() == Durability.USE_
 | `FSYNC_WAL` 或 `hsync=true` | 每条 `hsync` | 只剩 DN 磁盘损坏与副本不足 | 代价是每条写多一次磁盘确认 |
 | `ASYNC_WAL`（延迟刷日志） | 不等待，由后续同步或滚动带出 | 旧版本由 1000 毫秒的兜底间隔界定，2.x 则取决于下一次同步何时发生 | 这才是"可能丢一秒"说法的出处 |
 
-把这三行记住，就能回答一个高频问题：默认配置下丢失窗口其实与"一秒"无关，它是"从最后一次 `hflush` 成功到磁盘真正落盘之间的所有数据"；而"一秒"是 `ASYNC_WAL` 的窗口——**丢一秒属于 ASYNC_WAL**，两者被混淆之后，才会出现"HBase 默认能丢一秒，所以要求零丢失就得开 hsync"这种半对半错的推理。要求零丢失的正确做法是 `FSYNC_WAL`（或 `hsync=true`）加上 HDFS 侧的副本与机房保障，单靠一个参数不够。
+把这三行记住，就能回答一个高频问题：默认配置下丢失窗口其实与"一秒"无关，它是"从最后一次 `hflush` 成功到磁盘真正落盘之间的所有数据"；而"一秒"是 `ASYNC_WAL` 的窗口——丢一秒属于 ASYNC_WAL，两者被混淆之后，才会出现"HBase 默认能丢一秒，所以要求零丢失就得开 hsync"这种半对半错的推理。要求零丢失的正确做法是 `FSYNC_WAL`（或 `hsync=true`）加上 HDFS 侧的副本与机房保障，单靠一个参数不够。
 
 ### 3.4 组提交：一次 sync 服务一批写
 
@@ -418,7 +418,7 @@ HBase 允许在两个粒度上设置 durability，且操作级优先。
 - 普通 Put 没有 nonce（`HConstants.NO_NONCE`），同一批里所有 Put 的 Cell 会进入同一个 `WALEdit`；
 - `Increment`、`Append`、`CheckAndMutate` 带 nonce，不同的 nonce 会拆成不同的 `WALEdit`，每个 `WALEdit` 对应一次幂等写入。
 
-这条规则解释了一个常被忽略的事实：**原子性边界是 WALEdit**，它的边界是"一次幂等写入所覆盖的全部 Cell"，而不是常规理解的"一行"。一批写同一个 Region 的多行数据，如果都不带 nonce，它们会共享一个 `WALEdit`、一个 txid、一条 WAL 记录。
+这条规则解释了一个常被忽略的事实：原子性边界是 WALEdit，它的边界是"一次幂等写入所覆盖的全部 Cell"，而不是常规理解的"一行"。一批写同一个 Region 的多行数据，如果都不带 nonce，它们会共享一个 `WALEdit`、一个 txid、一条 WAL 记录。
 
 ### 5.2 一条 WALEdit 为什么是原子的
 
@@ -658,7 +658,7 @@ meta 的写入本身也走正常路径：它也是一个 Region，也有 WAL（�
 | `hbase.regionserver.maxlogs` | 容忍更多未归档 WAL | 恢复时要重放的日志更多 | 更早触发强制 flush | 更容易因 flush 抖动而影响写入 |
 | `hbase.wal.hsync` | 单条写持久性提升到落盘 | 每条写多一次磁盘确认 | 延迟低 | 断电窗口存在 |
 
-这张表没有"推荐值"，因为每一行都是同一笔账的两面：调大是把成本从"写入路径"挪到"恢复路径"或"内存"，调小则相反。选择哪一个方向，取决于业务更怕哪一种故障。**调参是挪账，不是消账**，这是第 8 章所有表格共享的一句注脚。
+这张表没有"推荐值"，因为每一行都是同一笔账的两面：调大是把成本从"写入路径"挪到"恢复路径"或"内存"，调小则相反。选择哪一个方向，取决于业务更怕哪一种故障。调参是挪账，不是消账，这是第 8 章所有表格共享的一句注脚。
 
 ### 8.4 三个反例
 

@@ -87,7 +87,7 @@ AWS 于 2018 年发布了 Fargate（https://aws.amazon.com/fargate），它类�
 
 EKS 和 Fargate 对 Kubernetes 集群与 Fargate 之间交互的建模方式与 AKS 和 ACI 不同。在 AKS 上，一个单一的无限虚拟节点代表了 ACI 的全部容量；而在 EKS 上，每个 Pod 都有自己独立的虚拟节点。当然，这些节点并不是真正的节点。Fargate 拥有自己的控制平面和数据平面，支持 EC2、ECS 以及 EKS。EKS-Fargate 的集成是通过一组自定义 Kubernetes 控制器完成的，这些控制器监控需要部署到特定命名空间或具有特定标签的 Pod，并将这些 Pod 转发给 Fargate 进行调度。下图说明了从 EKS 到 Fargate 的工作流程。
 
-![图 12.4: EKS 到 Fargate 的工作流程](images/ch12-fig04.png)
+![图 12.4: EKS 到 Fargate 的工作流程](images/ch12-fig04.jpg)
 
 使用 Fargate 时，有几点限制需要注意：
 
@@ -111,7 +111,7 @@ EKS 和 Fargate 对 Kubernetes 集群与 Fargate 之间交互的建模方式与 
 
 下图展示了这两种模型以及访问方法和部署选项的分层结构：
 
-![图 12.5: Cloud Run 模型](images/ch12-fig05.png)
+![图 12.5: Cloud Run 模型](images/ch12-fig05.jpg)
 
 现在是时候了解更多关于 Knative 的内容了。
 
@@ -131,7 +131,7 @@ Knative serving 的领域是在 Kubernetes 上运行版本化的服务并将流�
 
 Route 可以将服务流量路由到特定的 Revision。下图说明了不同对象之间的关系：
 
-![图 12.6: Knative serving CRD](images/ch12-fig06.png)
+![图 12.6: Knative serving CRD](images/ch12-fig06.jpg)
 
 让我们在本地环境中尝试一下 Knative serving。
 
@@ -551,18 +551,18 @@ Channel 是一个可选的持久化层。不同的事件类型可以路由到具
 
 当前的架构支持两种事件传递模式：
 
--   **简单传递（Simple delivery）**
--   **扇出传递（Fan-out delivery）**
+-   简单传递（Simple delivery）
+-   扇出传递（Fan-out delivery）
 
 简单传递只是 1:1 的 源 -> 消费者。消费者可以是核心 Kubernetes Service 或 Knative service。如果消费者不可达，源负责处理事件无法传递的情况。源可以进行重试、记录错误或采取其他适当的措施。下图说明了这个简单的概念：
 
-![图 12.8: 简单传递](images/ch12-fig08.png)
+![图 12.8: 简单传递](images/ch12-fig08.jpg)
 
 扇出传递可以支持任意复杂的处理，多个消费者订阅同一个 Channel 上的事件。一旦事件被 Channel 接收，源就不再对该事件负责。这允许更动态的消费者订阅，因为源甚至不知道消费者是谁。本质上，生产者和消费者之间存在松散耦合。
 
 下图说明了使用 Channel 时可能出现的复杂处理和订阅模式：
 
-![图 12.9: 扇出传递](images/ch12-fig09.png)
+![图 12.9: 扇出传递](images/ch12-fig09.jpg)
 
 至此，你应该对 Knative 的范围以及它如何为 Kubernetes 建立坚实的无服务器基础有了不错的理解。让我们稍微实际操作一下 Knative，感受一下它的使用体验。
 
@@ -676,7 +676,7 @@ OpenFaaS 有多个组件相互交互，以可扩展和 Kubernetes 原生的方�
 
 你的函数作为 CRD 存储。OpenFaaS Operator 监视这些函数。下图说明了各个组件及其之间的关系。
 
-![图 12.12: OpenFaaS 架构](images/ch12-fig12.png)
+![图 12.12: OpenFaaS 架构](images/ch12-fig12.jpg)
 
 让我们实际操作一下 OpenFaaS，从用户的角度理解一切是如何工作的。
 
@@ -1036,7 +1036,7 @@ latest: digest: sha256:cb2b3051e2cac7c10ce78a844e331a5c55e9a2296c5c3ba9e0e8ee052
 
 Docker 镜像现在可以在 Docker Hub 上获取。
 
-![图 12.13: Docker 镜像可在 Docker Hub 上获取](images/ch12-fig13.png)
+![图 12.13: Docker 镜像可在 Docker Hub 上获取](images/ch12-fig13.jpg)
 
 最后一步是将镜像部署到集群：
 
@@ -1083,7 +1083,7 @@ Fission（https://fission.io）是一个成熟且文档完善的框架。它将 
 -   **HTTP 触发器**：通过 HTTP 端点调用函数。
 -   **定时触发器**：在特定时间调用函数。
 -   **消息队列触发器**：当从消息队列拉取事件时调用函数（支持 Kafka、NATS 和 Azure 队列）。
--   **Kubernetes 监视触发器**：响应集群中的 Kubernetes 事件调用函数。
+-   Kubernetes 监视触发器：响应集群中的 Kubernetes 事件调用函数。
 
 有趣的是，消息队列触发器不仅仅是即发即忘（fire-and-forget）的。它们支持可选的响应和错误队列。下图展示了流程：
 

@@ -152,7 +152,7 @@ aliases: ["Design a Database Batch Auditing Service", "设计数据库批量审�
 
   条件语句是 `result.length == 0`。
 
-- **建立在多个查询之上的条件语句**——例如，如果某一天的销售数量相较于上周同一天变化超过 10%，我们可能希望触发告警。我们可以运行两个查询并比较它们的结果。此时我们把查询结果追加到 `result` 数组里，因此这个 `result` 数组将是三维，而不是二维：
+- 建立在多个查询之上的条件语句——例如，如果某一天的销售数量相较于上周同一天变化超过 10%，我们可能希望触发告警。我们可以运行两个查询并比较它们的结果。此时我们把查询结果追加到 `result` 数组里，因此这个 `result` 数组将是三维，而不是二维：
 
   ```sql
   SELECT COUNT(*)
@@ -193,7 +193,7 @@ aliases: ["Design a Database Batch Auditing Service", "设计数据库批量审�
 
 下面代码清单中的 Python 脚本会运行一个 MySQL 查询，检查 `Transactions` 表中的最新时间戳是否距离现在小于 24 小时，并把结果打印到控制台。
 
-**代码清单 10.1 使用 Python 脚本和 MySQL 查询检查最新时间戳**
+代码清单 10.1 使用 Python 脚本和 MySQL 查询检查最新时间戳
 
 ```python
 import mysql
@@ -220,7 +220,7 @@ print(result[0][0] > 0) # result['cnt'][0] > 0 also works.
 
 我们可能还需要运行多个数据库查询并比较它们的结果。代码清单 10.2 给出了一个可能的示例。
 
-**代码清单 10.2 比较多个查询结果的示例脚本**
+代码清单 10.2 比较多个查询结果的示例脚本
 
 ```python
 import mysql
@@ -282,7 +282,7 @@ print(result[0][0][0] > result[1][0][0])
 
 我们在 `validation.py.template` 中注释说明了：应当为每个数据库查询创建一个 Airflow task。我们的后端应当生成这样一个 `validation.py` 文件。这会是一个很好的编码面试练习，但超出了系统设计面试的范围。
 
-**代码清单 10.3 审计服务的 Python 文件模板**
+代码清单 10.3 审计服务的 Python 文件模板
 
 ```python
 from datetime import datetime, timedelta
@@ -384,6 +384,7 @@ with DAG(
 2. 共享批量 ETL 服务不是告警服务，因此它没有用于触发告警或查看任何已触发告警状态与历史的 API 端点。用户通过 UI 和后端向共享告警服务发起请求，以查看这些信息。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     User["User"] --> UI["UI"]
     UI --> Backend["Backend"]
@@ -448,6 +449,7 @@ flowchart LR
 3. 在写入之前先查询日志服务，判断结果是否已存在。不过这样会使我们对日志服务的流量翻倍。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 sequenceDiagram
     participant Batch as Batch ETL Service
     participant Kafka as Kafka Results Topic
@@ -479,6 +481,7 @@ sequenceDiagram
 图 10.3 展示了使用共享日志服务与共享监控服务之后的修订版高层架构。日志与告警从批量 ETL 服务中解耦。批量 ETL 服务的开发者无需关心告警服务的变更，反之亦然；批量 ETL 服务也不需要配置成可直接请求告警服务。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     User["User"] --> UI["UI"]
     UI --> Backend["Backend"]
@@ -534,6 +537,7 @@ flowchart LR
 我们应当为批量 ETL 服务能够同时执行的查询数配置一个上限。每当用户提交一个任务配置时，其中会包含一个按特定调度执行的查询；后端可以检查：在同一个数据库上，被安排在同一时刻执行的查询数有多少；如果这个数接近估算容量，就向我们服务的开发者触发告警。我们还可以监控每个查询在开始执行前的等待时间；如果等待时间超过 30 分钟，或我们决定的其他基准值，就触发低紧急度告警。我们也可以研究如何设计压测方案，以估算容量。修订后的高层架构如图 10.4 所示。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     User["User"] --> UI["UI"]
     UI --> Backend["Backend"]
@@ -570,6 +574,7 @@ flowchart LR
 图 10.5 展示了一个数据管道（例如一个 Airflow DAG）及其多个任务。每个任务都可能写入某些表，而下一阶段会读取这些表。任务配置中可以包含 `pipeline name` 和 `level` 字段，它们可以作为我们 `job_config` 表中的新增列。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     subgraph L1["Level 1"]
         A["A"]
@@ -602,6 +607,7 @@ flowchart LR
 当用户向一个管道中新增一个 level 时，他们还需要更新所有下游任务的 level 值。正如图 10.6 所示，我们的后端可以通过自动递增下游任务的 level 编号来帮助他们完成这件事。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     subgraph L1["Level 1"]
         A["A"]

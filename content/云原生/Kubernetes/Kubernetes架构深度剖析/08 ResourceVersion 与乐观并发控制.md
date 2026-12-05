@@ -29,7 +29,7 @@ metadata:
   resourceVersion: "12345"  # 这个值是什么？
 ```
 
-**ResourceVersion 是 etcd ModRevision 的字符串映射**。etcd 中每次写操作生成一个全局单调递增的 revision，ModRevision 是某个 key 最后被修改时的 revision。K8s 把每个对象存储为 etcd 的一个 key，对象的 ResourceVersion 就是这个 key 的 ModRevision 转成字符串。这意味着 ResourceVersion 的生命周期完全由 etcd 驱动——K8s 不主动维护版本号，每次写操作经过 API Server 转发给 etcd，etcd 完成写入后返回新的 ModRevision，API Server 把它填进对象的 metadata.resourceVersion 再返回给客户端。
+ResourceVersion 是 etcd ModRevision 的字符串映射。etcd 中每次写操作生成一个全局单调递增的 revision，ModRevision 是某个 key 最后被修改时的 revision。K8s 把每个对象存储为 etcd 的一个 key，对象的 ResourceVersion 就是这个 key 的 ModRevision 转成字符串。这意味着 ResourceVersion 的生命周期完全由 etcd 驱动——K8s 不主动维护版本号，每次写操作经过 API Server 转发给 etcd，etcd 完成写入后返回新的 ModRevision，API Server 把它填进对象的 metadata.resourceVersion 再返回给客户端。
 
 这个映射关系是理解 K8s 一致性保证的钥匙。K8s 没有自己实现一套版本系统，而是直接复用 etcd 的 MVCC 版本号——版本号的正确性由 etcd 的 Raft 共识保证，单调递增由全局 revision 保证，持久化由 WAL 保证。代价是 K8s 的一致性保证完全绑定在 etcd 上——etcd 故障意味着版本号体系崩溃，这也是为什么 etcd 是 K8s 最重要的单点。
 
@@ -72,7 +72,7 @@ ResourceVersion 在 K8s 中承载三个工程用途，这三个用途共同构�
 | 用途 | 说明 | 依赖的特性 |
 |------|------|-----------|
 | **乐观并发控制** | 更新时携带 ResourceVersion，API Server 验证版本匹配才写入 | 单调递增、对象级唯一 |
-| **List-Watch 的起始点** | List 返回的 ResourceVersion 作为 Watch 的起始 revision | 全局单调递增 |
+| List-Watch 的起始点 | List 返回的 ResourceVersion 作为 Watch 的起始 revision | 全局单调递增 |
 | **对象的新鲜度比较** | 同一对象的两个版本，ResourceVersion 大的是更新的 | 单调递增 |
 
 第一个用途是乐观并发控制——客户端更新对象时携带读到的 ResourceVersion，API Server 用它和 etcd 当前的 ModRevision 比较，匹配才允许写入，不匹配返回 409 Conflict。这是本文的核心主题，后续章节详细展开。第二个用途是 List-Watch 的衔接——List 返回的 ResourceVersion 作为 Watch 的起始点，使得客户端可以先 List 建立基线、再 Watch 跟踪增量，两者用同一个版本号衔接。第三个用途是对象新鲜度比较——同一对象的两个版本，ResourceVersion 大的一定是后修改的，客户端可以用它判断缓存是否过期。
@@ -81,7 +81,7 @@ ResourceVersion 在 K8s 中承载三个工程用途，这三个用途共同构�
 
 ### 1.5 为什么没有 ETag：版本号的协议层缺席
 
-HTTP 自身有现成的乐观并发机制：服务端返回 **ETag**（Entity Tag），客户端回写时带 `If-Match`，版本不符就返回 **412 Precondition Failed**。Kubernetes 没有走这条路，而是把版本号放进响应体的 `metadata.resourceVersion`，更新时随整个对象一起 PUT 回去。原因有三层。
+HTTP 自身有现成的乐观并发机制：服务端返回 **ETag**（Entity Tag），客户端回写时带 `If-Match`，版本不符就返回 412 Precondition Failed。Kubernetes 没有走这条路，而是把版本号放进响应体的 `metadata.resourceVersion`，更新时随整个对象一起 PUT 回去。原因有三层。
 
 第一层是**原子性**。版本号必须与它所描述的对象在同一个报文里被读取、也在同一个报文里被回写。放进 header 就出现了「头里的版本」与「体里的对象」两个可被中间层分别处理的字段，任何改写 header 的代理——譬如为了提升缓存命中率而重写 ETag——都会让语义失真；放进 body 后两者同属一段字节流，要么一起被完整传输，要么一起被拒绝。
 
@@ -224,7 +224,7 @@ K8s 的乐观并发控制在 API Server 层面表现为"验证 ResourceVersion �
 
 ### 4.1 etcd 的事务接口
 
-etcd 提供了 **Txn（Transaction）** 接口，支持原子的"条件-操作"组合。一个 Txn 包含三部分——If（条件）、Then（条件成立时执行）、Else（条件不成立时执行），整个事务原子执行。
+etcd 提供了 Txn（Transaction） 接口，支持原子的"条件-操作"组合。一个 Txn 包含三部分——If（条件）、Then（条件成立时执行）、Else（条件不成立时执行），整个事务原子执行。
 
 ```go
 // etcd Txn 的结构
@@ -303,7 +303,7 @@ generation 的递增规则有几个细节：只有 spec 部分变更才递增（
 
 ### 5.2 observedGeneration：控制器的进度汇报
 
-**observedGeneration** 是 Status 中的字段，控制器汇报"我已处理到 spec 的第几次变更"。它由控制器在 Reconcile 后更新，表示"我已看到并处理了 generation=N 的 spec"。
+observedGeneration 是 Status 中的字段，控制器汇报"我已处理到 spec 的第几次变更"。它由控制器在 Reconcile 后更新，表示"我已看到并处理了 generation=N 的 spec"。
 
 ```yaml
 spec:
@@ -374,7 +374,7 @@ ResourceVersion 在 List-Watch 协议中扮演关键角色——它衔接 List �
 
 ### 6.1 List 返回的 ResourceVersion
 
-List 请求返回的不仅是对象列表，还有一个 **List 的 ResourceVersion**——表示"这个快照对应的全局版本"。
+List 请求返回的不仅是对象列表，还有一个 List 的 ResourceVersion——表示"这个快照对应的全局版本"。
 
 ```json
 {
@@ -473,7 +473,7 @@ Informer 初始化时用 List rv=0——从 Watch Cache 快速获取快照，建
 
 ### 7.2 Server-Side Apply 的字段所有权
 
-**Server-Side Apply**（SSA）引入**字段所有权**——每个字段记录"谁管理这个字段"，冲突时 API Server 智能合并或报错。SSA 把"计算 diff 和生成 PATCH"从客户端移到服务端，API Server 负责跟踪字段所有权。对象的 `metadata.managedFields` 记录了每个字段的管理者（manager）、操作类型（operation）和管理的字段列表（fieldsV1）——譬如 `spec.replicas` 由 `kubectl-client-side-apply` 管理，`status.readyReplicas` 由 `controller-manager` 管理。当另一个 manager 试图修改 `spec.replicas` 时，API Server 检测到冲突，返回 409。
+Server-Side Apply（SSA）引入**字段所有权**——每个字段记录"谁管理这个字段"，冲突时 API Server 智能合并或报错。SSA 把"计算 diff 和生成 PATCH"从客户端移到服务端，API Server 负责跟踪字段所有权。对象的 `metadata.managedFields` 记录了每个字段的管理者（manager）、操作类型（operation）和管理的字段列表（fieldsV1）——譬如 `spec.replicas` 由 `kubectl-client-side-apply` 管理，`status.readyReplicas` 由 `controller-manager` 管理。当另一个 manager 试图修改 `spec.replicas` 时，API Server 检测到冲突，返回 409。
 
 manager 的标识由客户端的 `User-Agent` 或 `fieldManager` 参数决定。kubectl 默认用 `kubectl-client-side-apply` 作为 manager，controller 默认用控制器的名称。如果两个组件用相同的 manager 名，它们被视为同一个管理者，不会冲突。
 
@@ -585,7 +585,7 @@ WorkQueue 的延迟重试机制是控制器处理"持续冲突"的正确方式�
 |------|---------|---------|------|
 | **Endpoints** | 高（Pod 频繁变化） | 高 | 一个 Service 一个 Endpoints，所有 Pod 变化都更新同一对象 |
 | **Pod status** | 高（kubelet 频繁汇报） | 中 | 每个 Pod 一个 kubelet，冲突限于单 Pod |
-| **Deployment status** | 低（控制器协调） | 低 | 一个 Deployment 一个控制器 |
+| Deployment status | 低（控制器协调） | 低 | 一个 Deployment 一个控制器 |
 | **Service** | 极低 | 极低 | Service 很少变化 |
 
 Endpoints 是冲突风险最高的对象。一个 Service 对应一个 Endpoints 对象，记录该 Service 后端的所有 Pod IP。当 Pod 创建、删除、就绪、未就绪时，Endpoints Controller 都要更新 Endpoints 对象。考虑一个 1000 Pod 的 Service——每秒可能有数十个 Pod 状态变化，每个变化都触发 Endpoints 更新。如果多个组件同时更新同一 Endpoints，冲突率上升，重试次数增加。
@@ -598,7 +598,7 @@ Endpoints 的冲突问题在大规模集群下尤为严重。一个 1000 节点�
 
 | 策略 | 说明 | 效果 |
 |------|------|------|
-| **SharedInformer 本地缓存** | 读操作从缓存读取，减少 API Server 调用 | 减少读负载，不解决写冲突 |
+| SharedInformer 本地缓存 | 读操作从缓存读取，减少 API Server 调用 | 减少读负载，不解决写冲突 |
 | **批量更新** | 合并多个 Pod 变化为一次 Endpoints 更新 | 降低更新频率，缓解冲突 |
 | **Status 子资源** | 更新 status 用 `/status` 子资源，不与 spec 更新冲突 | 分离 spec/status，不解决 Endpoints 内部冲突 |
 | **分片** | 将高频更新的对象分片 | 根本性解决冲突 |
@@ -609,7 +609,7 @@ SharedInformer 本地缓存减少了读负载——控制器从本地缓存读 E
 
 ### 9.3 EndpointsSlice：分片方案
 
-K8s 1.21+ 用 **EndpointsSlice** 替代 Endpoints，从根本上解决高频更新冲突。EndpointsSlice 将一个 Service 的 Endpoints 分成多个 Slice，每个 Slice 独立更新，冲突风险大幅降低。
+K8s 1.21+ 用 EndpointsSlice 替代 Endpoints，从根本上解决高频更新冲突。EndpointsSlice 将一个 Service 的 Endpoints 分成多个 Slice，每个 Slice 独立更新，冲突风险大幅降低。
 
 | 维度 | Endpoints | EndpointsSlice |
 |------|----------|---------------|
@@ -715,7 +715,7 @@ spec/status 分离的工程价值体现在控制器的实现简洁性上。如�
 
 有些场景不适合乐观并发，K8s 在这些场景下用了其他机制。
 
-**Leader Election** 不用乐观并发。K8s 组件的 Leader Election（如 kube-controller-manager 的多实例选主）基于 etcd 的 Lease 加 CAS——组件创建一个 Lease 对象，用 CAS 抢占，抢占成功者成为 Leader。这里用 CAS 是合理的（抢占冲突少），但 Leader 选举的本质是"独占"，更接近悲观锁的语义——Leader 持有 Lease（类似持锁），其他组件等待。K8s 用 Lease 而非乐观并发实现 Leader Election，因为 Leader Election 需要"独占语义"，乐观并发的"冲突重试"不适合。
+Leader Election 不用乐观并发。K8s 组件的 Leader Election（如 kube-controller-manager 的多实例选主）基于 etcd 的 Lease 加 CAS——组件创建一个 Lease 对象，用 CAS 抢占，抢占成功者成为 Leader。这里用 CAS 是合理的（抢占冲突少），但 Leader 选举的本质是"独占"，更接近悲观锁的语义——Leader 持有 Lease（类似持锁），其他组件等待。K8s 用 Lease 而非乐观并发实现 Leader Election，因为 Leader Election 需要"独占语义"，乐观并发的"冲突重试"不适合。
 
 **分布式事务** 不用乐观并发。K8s 的跨资源操作（譬如创建 Deployment 后创建 Service）不是原子的——可能 Deployment 创建成功但 Service 创建失败，需要客户端处理部分失败。K8s 没有提供跨资源的原子事务，因为分布式事务的代价（两阶段提交、补偿事务）远超收益。客户端用"创建后检查、失败重试"的模式处理部分失败。
 
@@ -734,7 +734,7 @@ spec/status 分离的工程价值体现在控制器的实现简洁性上。如�
 ResourceVersion 是 etcd ModRevision 的字符串映射——全局单调递增，K8s 自身不维护版本号，直接复用 etcd 的 MVCC。K8s 选择乐观并发而非分布式锁——悲观锁在分布式环境下有锁持有者故障、锁服务单点、死锁等问题，而 K8s 的场景（冲突少、读多写少、容忍重试）恰好让乐观并发合适。乐观并发的边界是冲突频率——冲突频繁时重试成本反超持锁成本，K8s 用分片、批量更新、本地缓存、Status 子资源、SSA 等手段把冲突频率压在阈值之下。理解这个边界，才能正确使用 K8s 的声明式 API——不要假设跨对象操作是原子的，要设计幂等的协调逻辑，容忍部分失败和重试。
 
 > [!info] 专栏导航
-> 本文是 [[00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 08 篇，深入 ResourceVersion 和乐观并发控制。上一篇 [[07 etcd 深度剖析：Raft 共识、MVCC 与 Watch 机制]] 讲透了 etcd 的 Raft 共识、MVCC 版本体系和 Watch 机制，本文承接 etcd 的 MVCC，讲透 K8s 如何基于 etcd 的 ModRevision 实现乐观并发控制。下一篇 [[09 控制器模式与协调循环：从 Deployment 到 Operator]] 将详细讨论 K8s 控制器的通用模式——协调循环、级联控制、最终一致性、以及如何编写自定义控制器。
+> 本文是 [[云原生/Kubernetes/Kubernetes架构深度剖析/00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 08 篇，深入 ResourceVersion 和乐观并发控制。上一篇 [[07 etcd 深度剖析：Raft 共识、MVCC 与 Watch 机制]] 讲透了 etcd 的 Raft 共识、MVCC 版本体系和 Watch 机制，本文承接 etcd 的 MVCC，讲透 K8s 如何基于 etcd 的 ModRevision 实现乐观并发控制。下一篇 [[09 控制器模式与协调循环：从 Deployment 到 Operator]] 将详细讨论 K8s 控制器的通用模式——协调循环、级联控制、最终一致性、以及如何编写自定义控制器。
 
 ---
 

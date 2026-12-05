@@ -12,7 +12,7 @@ aliases: []
 
 Schema 管理看起来是 DDL 层面的一件小事，在湖仓里却同时牵动三样东西：写入时要不要拦、历史文件该怎么读、以及别人还能不能读你的表。纯 Parquet 的表没有提交点，表级 schema 只是外部元数据服务里的一条记录，而列身份只存在于每个文件的 footer 里，两份定义各说各话；一旦改列名，旧文件仍按旧名字躺着，查询返回 null，全程没有报错。Delta Lake 的做法是把 schema 收进事务日志：每个版本至多一份 metaData action，写入时按当前 schema 校验，演进时只追加一份新的 metaData 而不碰数据文件。本文沿这条主线拆三层机制——强制（Enforcement）的三条判据与报错原文、演进（Evolution）的合并规则与 mergeSchema 的作用域、列映射（Column Mapping）如何用物理名与列 id 把逻辑列名从物理布局里解耦——再交代类型拓宽的记录方式、协议版本与表特性、以及几乎不可逆的降级路径，最后落到运维侧的变更流程、在 DESCRIBE HISTORY 里定位变更点，与三类代价高昂的反例。要回答的是两个问题：为什么 rename 可以只改元数据，以及这份便宜到底是用什么换来的。
 
-**关键词（Keywords）**: Column Mapping, Schema Enforcement, Schema Evolution, Type Widening, 协议版本, 表特性, 列重命名, DESCRIBE HISTORY
+关键词（Keywords）: Column Mapping, Schema Enforcement, Schema Evolution, Type Widening, 协议版本, 表特性, 列重命名, DESCRIBE HISTORY
 
 ---
 
@@ -135,7 +135,7 @@ flowchart LR
     class A,B,C,D neutral
 ```
 
-图中右侧那条分支值得记住：**校验失败不等于什么都没发生**。约束求值发生在数据文件写入之后，违反约束时文件已经落在存储上，只是没有被任何 `add` action 引用，成了**孤儿文件**；读者看不见它们，但它们占着存储，直到 VACUUM 按 `delta.deletedFileRetentionDuration`（默认一周）清理。排查存储异常增长时，这个差别很要紧。
+图中右侧那条分支值得记住：校验失败不等于什么都没发生。约束求值发生在数据文件写入之后，违反约束时文件已经落在存储上，只是没有被任何 `add` action 引用，成了**孤儿文件**；读者看不见它们，但它们占着存储，直到 VACUUM 按 `delta.deletedFileRetentionDuration`（默认一周）清理。排查存储异常增长时，这个差别很要紧。
 
 ### 2.2 判据一：列名集合
 
@@ -149,7 +149,7 @@ flowchart LR
 
 第二条判据针对类型。目标列与源列类型不一致时，Delta 不会一律拒绝，也不会一律强转，而是看这次转换是不是"安全"的：信息不丢失就放行并插入 `cast`，可能丢精度或者可能失败就拒绝。
 
-判据的方向很硬：**窄到宽放行，宽到窄拒绝**。`int` 到 `bigint`、`float` 到 `double`、精度更大的 decimal 放行；`bigint` 到 `int`、`double` 到 `string`、`string` 到 `double` 一律拒绝（字符串可能是 `"N/A"`，转换必然有失败路径）。拒绝时报的是合并类型失败或者 Spark 的强转错误，前者形如 `DELTA_FAILED_TO_MERGE_FIELDS: Failed to merge fields '<currentField>' and '<updateField>'`，后者在越界时会给出 `DELTA_CAST_OVERFLOW_IN_TABLE_WRITE`，并提示"要用 `try_cast` 就把越界值变成 null 的话可以显式写出来"。
+判据的方向很硬：窄到宽放行，宽到窄拒绝。`int` 到 `bigint`、`float` 到 `double`、精度更大的 decimal 放行；`bigint` 到 `int`、`double` 到 `string`、`string` 到 `double` 一律拒绝（字符串可能是 `"N/A"`，转换必然有失败路径）。拒绝时报的是合并类型失败或者 Spark 的强转错误，前者形如 `DELTA_FAILED_TO_MERGE_FIELDS: Failed to merge fields '<currentField>' and '<updateField>'`，后者在越界时会给出 `DELTA_CAST_OVERFLOW_IN_TABLE_WRITE`，并提示"要用 `try_cast` 就把越界值变成 null 的话可以显式写出来"。
 
 这里有一个容易混淆的地方：`int` 到 `bigint` 在写入时放行，不等于表 schema 会变成 `bigint`。写入端的 `cast` 只是把这一批数据转成表要的类型，表 schema 一个字节都没动；要让列真的变宽，是另一条路径（类型拓宽，见第 4 章）。把"写入时允许窄数据进宽列"和"把列改成宽类型"当成同一件事，是在生产上做出错误判断的常见起点。
 
@@ -306,7 +306,7 @@ Delta 的 schema 合并由 `SchemaMergingUtils` 负责，规则可以整理成�
 
 列名可以靠"查表映射"解决，类型不行。类型决定了物理编码：`int` 在 Parquet 里是 4 字节定长，`decimal(12,2)` 是定长精度编码，读取端必须知道用哪种解码器。若表 schema 说是 `bigint` 而文件里存的是 4 字节 int，读取端可以把它提升成 long（Parquet 与 Spark 都支持的标准兼容提升）；若表 schema 说是 `string` 而文件里是 double，就没有任何合理的自动解释。
 
-所以类型变更的可行性完全取决于**读端能不能不改文件地重解释旧数据**。窄到宽可以，宽到窄不行，跨族转换更不行。Delta 早期的策略是干脆禁止类型变更：`ALTER TABLE ... CHANGE COLUMN ... TYPE` 会失败，想改只能整表重写。
+所以类型变更的可行性完全取决于读端能不能不改文件地重解释旧数据。窄到宽可以，宽到窄不行，跨族转换更不行。Delta 早期的策略是干脆禁止类型变更：`ALTER TABLE ... CHANGE COLUMN ... TYPE` 会失败，想改只能整表重写。
 
 ### 4.2 类型拓宽的引入与口径
 
@@ -356,7 +356,7 @@ decimal 的规则值得单独记：从 `decimal(p, s)` 变到 `decimal(p + k1, s
 
 一旦表里存在类型拓宽记录，不懂这个特性的客户端读表会直接失败，而不是读出错误数据——这一点是刻意的。对应的报错是 `DELTA_UNSUPPORTED_TYPE_CHANGE_IN_PREVIEW`，文本写明"本版本的 Delta 无法读取该表，因为应用了一次不支持的类型变更，字段从 A 变成了 B，请升级到 4.0 或更高版本"，并给出"或者用支持读该表的客户端把 Type Widening 特性 drop 掉"这条退路。
 
-把失败做成显式，是湖仓在类型问题上的基本原则：**宁可读不出，不可读错**——金额被读成截断的整数，比读不出来危险得多。
+把失败做成显式，是湖仓在类型问题上的基本原则：宁可读不出，不可读错——金额被读成截断的整数，比读不出来危险得多。
 
 ### 4.6 关闭与降级不是一回事
 
@@ -449,7 +449,7 @@ sequenceDiagram
 
 物理数据不会因为 `DROP COLUMN` 消失。它仍然躺在历史文件里，只有经过 VACUUM、超过保留期（默认一周）之后才可能被清理。若在保留期内对历史版本做时间旅行，被删的列会重新出现——因为那个版本的 schema 里它还在。
 
-这里藏着一个精妙的设计：协议要求**物理字段路径在所有版本上唯一**。也就是说，一个被删掉的列，它的物理名不能再被之后新增的列复用；新列拿的是新的 `col-<uuid>`。这条约束直接排除了一个危险情形——先删 `legacy_flag`、后来又加回一个同名但语义不同的 `legacy_flag`，读取端不会因为物理名相同而把旧文件里的历史值当新列读出来。
+这里藏着一个精妙的设计：协议要求物理字段路径在所有版本上唯一。也就是说，一个被删掉的列，它的物理名不能再被之后新增的列复用；新列拿的是新的 `col-<uuid>`。这条约束直接排除了一个危险情形——先删 `legacy_flag`、后来又加回一个同名但语义不同的 `legacy_flag`，读取端不会因为物理名相同而把旧文件里的历史值当新列读出来。
 
 ### 5.6 两种模式：name 与 id
 

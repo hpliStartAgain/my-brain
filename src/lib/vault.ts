@@ -463,7 +463,14 @@ export function getVaultGraph(forceReload = false): VaultGraph {
             },
           })
         } else if (ASSET_EXTS.has(ext)) {
-          const publicUrl = `/_vault-assets/${relPath.split("/").map(encodeURIComponent).join("/")}`
+          let assetRelPath = relPath
+          if ([".png", ".jpg", ".jpeg"].includes(ext)) {
+            const webpRelPath = `${relPath.slice(0, -ext.length)}.webp`
+            if (fs.existsSync(path.join(process.cwd(), "public", "_vault-assets", webpRelPath))) {
+              assetRelPath = webpRelPath
+            }
+          }
+          const publicUrl = `/_vault-assets/${assetRelPath.split("/").map(encodeURIComponent).join("/")}`
           assetByRelPath.set(relPath, publicUrl)
           assetByRelPath.set(relPath.toLowerCase(), publicUrl)
           const base = entry.name
@@ -521,7 +528,8 @@ export function getVaultGraph(forceReload = false): VaultGraph {
   }
 
   const resolveWikilink = (rawTarget: string, fromFolder: string): { note: VaultNote | null; heading?: string } => {
-    const [targetPart] = rawTarget.split("|")
+    const [targetPartRaw] = rawTarget.split("|")
+    const targetPart = targetPartRaw.replace(/\\+$/, "")
     const [pathPartRaw, headingPart] = targetPart.trim().split("#")
     const clean = pathPartRaw.trim().replace(/^\.\//, "").replace(/\.md$/i, "")
     const heading = headingPart?.trim() || undefined
@@ -691,7 +699,6 @@ export function getVaultGraph(forceReload = false): VaultGraph {
     "分布式架构",
     "大数据",
     "云原生",
-    "可观测",
     "SRE",
     "LLM",
     "译书",

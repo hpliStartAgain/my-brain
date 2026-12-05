@@ -20,7 +20,7 @@ MyBatis-Plus（下称 MP）在 MyBatis 之上加了三层东西：注入通用 C
 
 约定优于配置（Convention over Configuration）正是针对这类誊抄提出的框架设计立场。Ruby on Rails 在 2004 年把它变成框架的默认姿态——类名 `User` 对应表 `users`，字段 `name` 对应列 `name`，开发者只写偏离约定的部分；Spring Data 的 `JpaRepository` 在 Java 侧给出了同一个答案，`findById`、`save`、`deleteAll` 不需要任何实现。而 MyBatis 从诞生起就站在另一边：它坚持 SQL 显式化，把"语句长什么样"留在开发者手里，代价是重复，收益是可预测、可优化、可交给 DBA 审阅。
 
-MyBatis-Plus 没有去纠正这个立场，它另开了一条装载路径。`BaseMapper` 的源码注释写着 `@since 2016-01-23`，这个接口的做法是：把标准 CRUD 的语句在启动期算出来，注册进 MyBatis 的 `Configuration`，让接口方法凭空多出一批可调用的 SQL。理解这一层，后面所有的"坑"才有统一的解释——**它不是一套新的持久层，而是往既有解释器里预装了一批语句**。
+MyBatis-Plus 没有去纠正这个立场，它另开了一条装载路径。`BaseMapper` 的源码注释写着 `@since 2016-01-23`，这个接口的做法是：把标准 CRUD 的语句在启动期算出来，注册进 MyBatis 的 `Configuration`，让接口方法凭空多出一批可调用的 SQL。理解这一层，后面所有的"坑"才有统一的解释——它不是一套新的持久层，而是往既有解释器里预装了一批语句。
 
 ### 1.1 三层增强各替代了什么
 
@@ -70,13 +70,13 @@ flowchart LR
 
 运行期，`OrderMapper.selectById(1L)` 这一行代码最终要做的事很朴素：拼出 `com.example.mapper.OrderMapper.selectById` 这个字符串，去 `Configuration` 的 `mappedStatements` 里取 `MappedStatement`，再交给 `Executor`。取不到就抛 `Invalid bound statement (not found)`——这是 MP 官方常见问题文档里的头号条目，它的存在恰好证明了机制：接口方法本身不携带 SQL，SQL 必须先注册到"接口全名.方法名"这个 id 上。
 
-所以 `BaseMapper` 的全部秘密可以压缩成一句：**让这十六个 id 在启动期就存在**。
+所以 `BaseMapper` 的全部秘密可以压缩成一句：让这十六个 id 在启动期就存在。
 
 ### 2.1 注入发生的时刻
 
 注册流程的入口是 Mapper 接口被注册进 `Configuration` 那一刻。MyBatis 原本的解析器是 `MapperAnnotationBuilder`，MP 提供了子类 `MybatisMapperAnnotationBuilder` 来替换它，`parse()` 被重写成一个固定顺序。
 
-顺序里有两处值得停一下。第一处是 `loadXmlResource()` 排在最前——同名的 XML（`OrderMapper.xml`）在这一步就先被装入 `Configuration`；第二处是源码注释：CRUD 注入被刻意放在方法遍历之后，理由写得很直白："放在最后，because 可能会有人会用注解重写 sql"。这两处合起来决定了冲突时的胜负：**XML 与注解先到，注入后到，后到者让路**。
+顺序里有两处值得停一下。第一处是 `loadXmlResource()` 排在最前——同名的 XML（`OrderMapper.xml`）在这一步就先被装入 `Configuration`；第二处是源码注释：CRUD 注入被刻意放在方法遍历之后，理由写得很直白："放在最后，because 可能会有人会用注解重写 sql"。这两处合起来决定了冲突时的胜负：XML 与注解先到，注入后到，后到者让路。
 
 遍历接口方法时，`canHaveStatement` 会跳过 `bridge` 方法与 `default` 方法，所以 `selectOne`、`exists` 这类纯 Java 编排的默认方法不会产生 statement，也不该产生——它们内部只是转调 `selectList` 与 `selectCount`。这也解释了一个容易误会的现象：`BaseMapper` 上明明有十几个方法，注入器却只注册十六个，剩下的靠默认方法组合完成。
 
@@ -153,7 +153,7 @@ so ignoring this injection for [class com.baomidou.mybatisplus.core.injector.met
 
 其三，你手写的那条 SQL 不会带逻辑删除、版本、租户条件，而调用方以为带了。这条最危险：接口签名没变，调用点没变，评审也没变，只有行为变了。
 
-什么时候会撞上？从原生 MyBatis 迁移到 MP 时保留了 XML 里的 `selectById`；为了加一个 `FOR UPDATE` 而在接口上写了 `@Select("select * from t_order where id = #{id} for update")` 并顺手叫了 `selectById`；把 `BaseMapper` 抽成公共子接口后被 `@MapperScan` 一并扫进来（官方 FAQ 里那条 `TypeVariableImpl cannot be cast to Class` 的启动异常就是这一步引起的）。处置办法很简单，但需要纪律：**要么换名，要么彻底接管并同步维护约定**；工程上更稳的做法是把这条 WARN 当作 CI 的启动日志检查项，命中即失败。
+什么时候会撞上？从原生 MyBatis 迁移到 MP 时保留了 XML 里的 `selectById`；为了加一个 `FOR UPDATE` 而在接口上写了 `@Select("select * from t_order where id = #{id} for update")` 并顺手叫了 `selectById`；把 `BaseMapper` 抽成公共子接口后被 `@MapperScan` 一并扫进来（官方 FAQ 里那条 `TypeVariableImpl cannot be cast to Class` 的启动异常就是这一步引起的）。处置办法很简单，但需要纪律：要么换名，要么彻底接管并同步维护约定；工程上更稳的做法是把这条 WARN 当作 CI 的启动日志检查项，命中即失败。
 
 ---
 
@@ -274,7 +274,7 @@ List<Order> orders = orderMapper.selectList(
 - `updateById(order)` 变成 `UPDATE t_order SET ... WHERE id=? AND deleted=0`，更新已删除记录会返回 0 行；
 - `selectList(wrapper)`、`selectCount(wrapper)`、`selectPage(page, wrapper)` 都在 `<where>` 里带上删除条件。
 
-最后一组里藏着一个排障难点：`updateById` 返回 0 行这件事，在开启逻辑删除之后有了三种解释——记录不存在、记录已删除、版本冲突（如果同时开了乐观锁）。这三种情况的处置完全不同，而接口只回一个整数。这就是为什么第 5 章强调要把行数保留到调用方：**0 行是一个歧义信号，不是结论**。
+最后一组里藏着一个排障难点：`updateById` 返回 0 行这件事，在开启逻辑删除之后有了三种解释——记录不存在、记录已删除、版本冲突（如果同时开了乐观锁）。这三种情况的处置完全不同，而接口只回一个整数。这就是为什么第 5 章强调要把行数保留到调用方：0 行是一个歧义信号，不是结论。
 
 ### 4.2 反例：逻辑删除上线了，手写 SQL 还记得条件吗
 
@@ -292,7 +292,7 @@ List<Order> orders = orderMapper.selectList(
 
 逻辑删除上线时，团队验证了 `selectById`、`selectList`、分页列表，全部正常；这条 XML 没有人动，因为它"不是 MP 管的"。结果是客服仍能查到三天前用户已经撤销的订单，而运营后台的列表里看不到它。同一个实体，两条路径，两种事实。
 
-判据很干净：**同一实体，`selectById` 查不到、XML 查得到，差异就在约定上**。处置有两条路，选哪条取决于团队愿意付多少纪律成本。一条是把单表查询全部收进 `BaseMapper` 与 `Wrapper`，XML 只写多表查询并且在每条语句里显式写 `AND o.deleted = 0`，把这一条写进评审清单；另一条是把逻辑删除从"框架开关"降级为"业务状态"，用一个显式的 `status` 字段表达撤销、关闭、作废，让所有查询都必须面对这个字段——这样不会再有人忘记过滤，因为忘记过滤的语句根本读不出业务语义。后一条路的迁移成本高，但它把隐式约定变成了显式代码。
+判据很干净：同一实体，`selectById` 查不到、XML 查得到，差异就在约定上。处置有两条路，选哪条取决于团队愿意付多少纪律成本。一条是把单表查询全部收进 `BaseMapper` 与 `Wrapper`，XML 只写多表查询并且在每条语句里显式写 `AND o.deleted = 0`，把这一条写进评审清单；另一条是把逻辑删除从"框架开关"降级为"业务状态"，用一个显式的 `status` 字段表达撤销、关闭、作废，让所有查询都必须面对这个字段——这样不会再有人忘记过滤，因为忘记过滤的语句根本读不出业务语义。后一条路的迁移成本高，但它把隐式约定变成了显式代码。
 
 ### 4.3 副作用清单
 
@@ -448,7 +448,7 @@ flowchart TD
 
 数据写进去了，但租户列是表默认值，随后所有按当前租户的查询都查不到这条记录。官方注意事项里的对应建议是：插入时的租户列要靠自动填充补上，否则不会自动保存。这两条合起来才是完整做法——SQL 里写列名，租户列交给 `MetaObjectHandler` 填。另外，如果 SQL 里已经手写了 `tenant_id`，`ignoreInsert` 会让拦截器不再追加，此时值的正确性由你负责。
 
-第三个反例是隐式连接与缺别名。`getAliasColumn` 的逻辑是：有别名用别名，没别名用表名。于是自连接、多表隐式连接、`INNER JOIN` 缩写成 `JOIN` 或逗号连接的 SQL，很容易生成出与 SQL 里实际可用限定符不一致的条件，表现为语法错误或条件落到错误的表上。官方注意事项说要"按规范书写，每个表都要给别名，特别是 inner join 要写标准的 inner join"，原因就在这里：**改写器不理解你的意图，它只认 AST 里的表节点**。
+第三个反例是隐式连接与缺别名。`getAliasColumn` 的逻辑是：有别名用别名，没别名用表名。于是自连接、多表隐式连接、`INNER JOIN` 缩写成 `JOIN` 或逗号连接的 SQL，很容易生成出与 SQL 里实际可用限定符不一致的条件，表现为语法错误或条件落到错误的表上。官方注意事项说要"按规范书写，每个表都要给别名，特别是 inner join 要写标准的 inner join"，原因就在这里：改写器不理解你的意图，它只认 AST 里的表节点。
 
 ### 6.3 忽略策略是 ThreadLocal
 
@@ -509,13 +509,13 @@ MP 的分页有一个与直觉相反的前提：`selectPage` 本身只是一个�
 
 ## 第 8 章 代码生成器：生成的是起点
 
-代码生成器解决的是另一类重复：Entity 的字段与类型、Mapper 接口的骨架、Service 与 Controller 的空壳。它的输入是数据库元数据，输出是 Java 源码。问题恰恰出在这个方向上——**输入是会变的，输出是会被改的**，而多数团队只在第一次生成时把这条链路走通了。
+代码生成器解决的是另一类重复：Entity 的字段与类型、Mapper 接口的骨架、Service 与 Controller 的空壳。它的输入是数据库元数据，输出是 Java 源码。问题恰恰出在这个方向上——输入是会变的，输出是会被改的，而多数团队只在第一次生成时把这条链路走通了。
 
 ### 8.1 生成能力的边界
 
 3.5.1 起 MP 提供了新的生成器 `FastAutoGenerator`，官方明确说明它与 3.5.1 以下版本不兼容。模板引擎需要自行引入，支持 Velocity（默认）、Freemarker、Beetl、Enjoy 四种。数据来源有两种：元数据查询（`DefaultQuery`，读 JDBC 元数据）与 SQL 查询（`SQLQuery`，按数据库方言写查询语句）。官方文档对元数据方式的已知缺口写得很坦率：表注释读不到时要给连接串加 `remarks=true&useInformationSchema=true`；MySQL 的 `tinyint` 在长度为 1 时无法转成 `Boolean`，要用连接参数或自定义类型转换；PostgreSQL 的 `json`、`jsonb`、`uuid` 等类型处理不理想。
 
-这些缺口合起来说明一件事：**生成的实体是"数据库类型的直译"，不是"业务模型的表达"**。金额该用 `BigDecimal` 还是分（`long`）、状态该用枚举还是 `Integer`、JSON 字段该映射成什么，元数据里没有答案。生成器给出的是可编译的起点，业务语义要人工补。
+这些缺口合起来说明一件事：生成的实体是"数据库类型的直译"，不是"业务模型的表达"。金额该用 `BigDecimal` 还是分（`long`）、状态该用枚举还是 `Integer`、JSON 字段该映射成什么，元数据里没有答案。生成器给出的是可编译的起点，业务语义要人工补。
 
 ```java
 // 生成器配置的关键几项（3.5.x 新 API）
@@ -600,7 +600,7 @@ flowchart LR
 
 ### 9.3 混合策略的边界
 
-混用不是妥协，而是默认答案，关键在于边界的划法。可以按下面这条线划：`BaseMapper` 与 `Wrapper` 负责"一张表、按主键或按单列条件、简单排序与分页"；XML 与 Provider 负责"多表、聚合、批量、方言相关"；**单表 CRUD 的变体一律不写进 XML**，因为那会同时失去约定层的过滤能力与手写 SQL 的可见性，得到两者的缺点。同样，业务规则不写进 `Wrapper` 的拼装逻辑里，那段代码既不可读也不可测，出问题时只能靠日志猜 SQL。
+混用不是妥协，而是默认答案，关键在于边界的划法。可以按下面这条线划：`BaseMapper` 与 `Wrapper` 负责"一张表、按主键或按单列条件、简单排序与分页"；XML 与 Provider 负责"多表、聚合、批量、方言相关"；单表 CRUD 的变体一律不写进 XML，因为那会同时失去约定层的过滤能力与手写 SQL 的可见性，得到两者的缺点。同样，业务规则不写进 `Wrapper` 的拼装逻辑里，那段代码既不可读也不可测，出问题时只能靠日志猜 SQL。
 
 禁止清单还有一条：不要在 XML 里重写 `BaseMapper` 已有的方法名。第 2 章讲过它的后果——注入被跳过、约定失效、只剩一行 WARN。
 

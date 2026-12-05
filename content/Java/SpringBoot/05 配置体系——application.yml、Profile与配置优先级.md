@@ -49,7 +49,7 @@ HikariPool-1 - configuration:
 
 第一层是**有序的属性来源列表**。`Environment` 持有一个 `MutablePropertySources`，里面按优先级排列着若干 `PropertySource`，取值时从头到尾扫描，第一个返回非 `null` 值的来源即获胜，后面的来源连被看一眼的机会都没有。
 
-第二层是**Profile 这组筛选条件**。它不是"覆盖"，而是"准入"：哪些文档、哪些 `@Profile` 标注的 Bean 有资格参与这一局，由激活的 Profile 决定。Profile 的麻烦之处在于它不是静态配置，而是在配置加载过程中被推演出来的——推演的依据又来自配置本身，这就构成了后文要专门处理的循环依赖。
+第二层是Profile 这组筛选条件。它不是"覆盖"，而是"准入"：哪些文档、哪些 `@Profile` 标注的 Bean 有资格参与这一局，由激活的 Profile 决定。Profile 的麻烦之处在于它不是静态配置，而是在配置加载过程中被推演出来的——推演的依据又来自配置本身，这就构成了后文要专门处理的循环依赖。
 
 ---
 
@@ -229,7 +229,7 @@ Spring Boot 的 `Environment` 只有一层扁平的键空间，YAML 的层级结
 
 ### 4.3 环境变量名与 key 的映射规则
 
-环境变量名不允许出现点号与中划线，Spring Boot 给出的转换规则只有三步：**把点号换成下划线、把中划线删掉、转成大写**。文档里的例子是 `spring.main.log-startup-info` 对应 `SPRING_MAIN_LOGSTARTUPINFO`——注意中划线是被删掉而不是被换成下划线。
+环境变量名不允许出现点号与中划线，Spring Boot 给出的转换规则只有三步：把点号换成下划线、把中划线删掉、转成大写。文档里的例子是 `spring.main.log-startup-info` 对应 `SPRING_MAIN_LOGSTARTUPINFO`——注意中划线是被删掉而不是被换成下划线。
 
 这条规则是"环境变量名与 key 的映射搞混"这一反例的根源。很多工程师凭语感写出 `SPRING_MAIN_LOG_STARTUP_INFO`，看起来更整齐，实际对应的 key 是 `spring.main.log.startup.info`，与目标键毫无关系，于是既不报错也不生效。
 
@@ -267,7 +267,7 @@ Spring Boot 的 `Environment` 只有一层扁平的键空间，YAML 的层级结
 
 ### 4.6 一个隐性的时机陷阱
 
-官方文档里有一条容易被跳过的说明：`@ConfigurationProperties` 类里用字段初始化器写的默认值，**不会反映到 `Environment` 里**。绑定出来的对象是 `false`，但 `Environment` 里并不存在 `my.service.enabled=false` 这条属性。
+官方文档里有一条容易被跳过的说明：`@ConfigurationProperties` 类里用字段初始化器写的默认值，不会反映到 `Environment` 里。绑定出来的对象是 `false`，但 `Environment` 里并不存在 `my.service.enabled=false` 这条属性。
 
 这条规则的杀伤力在于它同时影响两处：用 `@Value("${my.service.enabled}")` 去取会直接抛异常，在 `Condition` 实现里查询该属性也会拿不到。解法是显式给出默认值，或者在需要查询的地方提供一个 `getProperty(key, Boolean.class, false)` 的兜底。
 
@@ -719,7 +719,7 @@ spring:
 
 笔者见过的最小失控案例是：同一个 `spring.datasource.url` 同时出现在 jar 内 `application.yml`、外部挂载的 `application.yml`、`application-prod.yml` 与一组环境变量里，四处的值互不相同，四个环境各取所需，而没有人能说清生产到底取的是哪一处——直到某次故障复盘时用 `/actuator/env` 才把这条链还原出来。
 
-控制复杂度的办法不复杂，但需要纪律：**同一个键只允许有一个定义处**，其余位置只能通过占位符引用；把"必须由环境提供"的键整理成白名单，启动时用 `ApplicationRunner` 或 `@ConfigurationProperties` 的校验快速失败；把配置中心与外置文件的职责划清——文件管结构，环境变量管值，Secret 系统管凭据；部署模板里的环境变量名由脚本从配置键生成，不手写。
+控制复杂度的办法不复杂，但需要纪律：同一个键只允许有一个定义处，其余位置只能通过占位符引用；把"必须由环境提供"的键整理成白名单，启动时用 `ApplicationRunner` 或 `@ConfigurationProperties` 的校验快速失败；把配置中心与外置文件的职责划清——文件管结构，环境变量管值，Secret 系统管凭据；部署模板里的环境变量名由脚本从配置键生成，不手写。
 
 > [!warning] 一条容易忽略的边界
 > `spring.config.import` 的强制位置检查、`@ConfigurationProperties` 的 `@Validated` 校验、以及 `spring.profiles.default` 的兜底，三者解决的是同一个问题的不同层次："配置缺失时，是安静地用一个错误的值跑起来，还是立刻失败"。在这个问题上，把默认值设得越"安全"，故障暴露得越晚。

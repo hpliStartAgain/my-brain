@@ -173,6 +173,7 @@ Ops 的用例如下：
 - 其他服务：内部用途的某些服务的统称，例如分析等，这些大多超出本次面试范围。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
   C["Client web/mobile"] --> G["API Gateway"]
   G --> B["Booking Service"]
@@ -205,6 +206,7 @@ flowchart LR
 3. listing service 将法规返回给客户端。客户端可以根据法规调整 UX。例如，如果有一条规则要求最短预订期必须为 14 天，那么当房东输入小于 14 天的最短预订期时，客户端会立即显示错误。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 sequenceDiagram
   participant L as Listing Service
   participant R as Regulation Service
@@ -225,6 +227,7 @@ sequenceDiagram
 4. 向客户端返回 200 响应。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 sequenceDiagram
   participant C as Client
   participant L as Listing Service
@@ -241,6 +244,7 @@ sequenceDiagram
 参考图 15.4，步骤 2 和 3 可以用 CDC 并行完成。所有步骤都是幂等的。我们可以在 SQL 表上使用 `INSERT IGNORE` 来防止重复写入（`https://stackoverflow.com/a/1361368/1045085`）。我们也可以使用第 5.3 节讨论过的事务日志 tailing。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
   L["Listing Service"] --> T1[("SQL Topic")]
   L --> T2[("Approval Topic")]
@@ -268,6 +272,7 @@ flowchart LR
 approval service 是一个低流量的内部应用，因此可以有一个简单架构。参考图 15.5，设计由一个客户端 Web 应用和一个后端服务构成，后端服务会向 listings service 和共享 SQL service 发请求。我们假设所有请求都需要人工批准；例如，我们无法自动批准或拒绝。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
   C["Client"] --> B["Backend"]
   B --> L["Listings Service"]
@@ -323,6 +328,7 @@ approval service 提供一个 POST 端点，供 listing service 提交需要审�
 正如我们所见，这个同步请求会涉及多个服务，请求延迟可能很高。任何一个服务失败都会引入不一致。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 sequenceDiagram
   participant A as Approval
   participant N as Notification
@@ -342,6 +348,7 @@ sequenceDiagram
 我们应该改用 change data capture（CDC）吗？图 15.7 展示了这种异步方法。在审批请求中，approval service 将事件生产到一个 Kafka 队列并返回 200。一个消费者消费该 Kafka 队列，并向所有这些其他服务发请求。由于审批速率较低，消费者可以使用指数退避和重试，避免在队列为空时快速轮询 Kafka 队列，并且在队列为空时每分钟只轮询一次。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
   A["Approval Request"] --> Q[("Approval Kafka Queue")]
   Q --> C["Consumer"]
@@ -400,6 +407,7 @@ flowchart LR
 图 15.8 是 booking service 的高层架构。所有查询都由一个后端服务处理，后端服务会按需要查询共享 Elasticsearch 或 SQL 服务。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
   C["Client"] --> B["Backend"]
   B --> ES["Elasticsearch Service"]
@@ -444,6 +452,7 @@ Elasticsearch 结果可能按房客评分降序排序。结果也可能由机器
 图 15.9 是我们简化预订流程的时序图。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 sequenceDiagram
   participant C as Client
   participant E as Elasticsearch
@@ -495,6 +504,7 @@ availability service 提供以下端点：
 图 15.10 是 availability service 的高层架构。它由一个后端服务组成，后端服务向共享 SQL service 发请求。共享 SQL service 采用 leader-follower 架构，如图 4.1 和 4.2 所示。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
   C["Client"] --> B["Backend Service"]
   B --> SQL[("SQL")]

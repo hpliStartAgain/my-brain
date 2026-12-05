@@ -275,7 +275,7 @@ graph TD
 
 缓冲池不是一个孤立的池子，它身边挂着四块共享同一片内存预算的结构。定容量时如果只盯着数据页，这四块会在扩容之后把新增的空间悄悄吃掉。
 
-**Change Buffer** 是延迟更新区，`innodb_change_buffering`（默认 all）决定哪些非唯一二级索引的写可以先记账、等后续读再合并，`innodb_change_buffer_max_size`（默认 25，上限 50）是它占缓冲池的百分比上限。查法看 `SHOW ENGINE INNODB STATUS` 的 `INSERT BUFFER AND ADAPTIVE HASH INDEX` 段：`Ibuf: size ...` 是当前占用，`merged operations` 与 `discarded operations` 的对比说明合并是否跟得上。判据是"二级索引写量与磁盘写放大的比值"，演进史与内核实现见 [[中间件/MySQL/读书笔记-Mysql内核架构/05. InnoDB 插入缓冲：从 Insert Buffer 到 Change Buffer 的二十年演进|读书笔记 05]]。
+Change Buffer 是延迟更新区，`innodb_change_buffering`（默认 all）决定哪些非唯一二级索引的写可以先记账、等后续读再合并，`innodb_change_buffer_max_size`（默认 25，上限 50）是它占缓冲池的百分比上限。查法看 `SHOW ENGINE INNODB STATUS` 的 `INSERT BUFFER AND ADAPTIVE HASH INDEX` 段：`Ibuf: size ...` 是当前占用，`merged operations` 与 `discarded operations` 的对比说明合并是否跟得上。判据是"二级索引写量与磁盘写放大的比值"，演进史与内核实现见 [[中间件/MySQL/读书笔记-Mysql内核架构/05. InnoDB 插入缓冲：从 Insert Buffer 到 Change Buffer 的二十年演进|读书笔记 05]]。
 
 **自适应哈希索引（AHI）** 建在热点页上，`innodb_adaptive_hash_index`（默认 ON）与 `innodb_adaptive_hash_index_parts`（默认 8，只读）决定它是否开启、分成几个分区。这里要纠正一个常见的监控写法：8.0 的状态变量表里已经没有 `Innodb_adaptive_hash_*` 这一族计数器（源码只导出了调试版的一个计数），照抄旧文档去 `SHOW STATUS LIKE 'Innodb_adaptive_hash%'` 会拿到空集。可用的判据是 STATUS 段末的 `hash searches/s` 与 `non-hash searches/s` 之比，加上 `performance_schema` 里 `wait/synch/rwlock/innodb/` 前缀的 AHI 锁等待；热点等值查询很多、而 AHI 锁等待也高时，关掉它往往比留着更快。结构上的取舍见 [[中间件/MySQL/读书笔记-Mysql内核架构/06. 自适应哈希索引：B+Tree 的加速捷径与锁竞争困局|读书笔记 06]]。
 

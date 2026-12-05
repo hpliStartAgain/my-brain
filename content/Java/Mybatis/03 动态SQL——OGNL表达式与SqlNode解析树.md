@@ -612,7 +612,7 @@ public void appendSql(String sql) {
 
 正则里的负向前瞻 `(?![^.,:\s])` 是这段改写的边界条件：`#{id}`、`#{id, jdbcType=BIGINT}`、`#{item.name}` 会被改写，而 `#{itemId}` 不会（`I` 属于 `[^.,:\s]`），所以 `item` 名恰好是另一个参数名的前缀时不会误伤。改写后的 `#{__frch_id_0}` 由 `DefaultParameterHandler` 从 `BoundSql` 的附加参数里取到，附加参数正是 `DynamicSqlSource` 末尾那行 `context.getBindings().forEach(boundSql::setAdditionalParameter)` 挂上去的。
 
-这套机制有一个反直觉的副作用：**`item` 名会遮蔽同名外层参数**。`<foreach collection="ids" item="id">` 里的任何 `#{id}` 都会被改写成 `#{__frch_id_0}`，如果外层本来还有一个 `id` 参数（比如 `<select id="x" parameterType="map">` 里的主键），在 `foreach` 内部就取不到了。给 `item` 起一个有辨识度的名字（`orderId`、`it`），比事后排查"为什么主键绑定成了列表元素"便宜得多。
+这套机制有一个反直觉的副作用：`item` 名会遮蔽同名外层参数。`<foreach collection="ids" item="id">` 里的任何 `#{id}` 都会被改写成 `#{__frch_id_0}`，如果外层本来还有一个 `id` 参数（比如 `<select id="x" parameterType="map">` 里的主键），在 `foreach` 内部就取不到了。给 `item` 起一个有辨识度的名字（`orderId`、`it`），比事后排查"为什么主键绑定成了列表元素"便宜得多。
 
 ### 6.2 `index` 与 `item` 的语义
 

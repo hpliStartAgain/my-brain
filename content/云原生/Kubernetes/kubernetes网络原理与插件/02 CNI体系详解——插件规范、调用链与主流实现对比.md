@@ -20,14 +20,14 @@ aliases: [CNI体系详解, CNI插件规范与选型对比]
 
 要理解 CNI 规范的技术精髓，我们必须将目光重新聚焦于 2015 年前后容器基础设施领域的“标准战国时代”。
 
-彼时，Docker 已经凭借优雅的镜像打包格式与极简的开发者体验席卷全球，正雄心勃勃地试图将其商业版图从单机运行环境扩张至分布式集群调度领域（即后来的 Docker Swarm）。在网络层面，Docker 官方于 2015 年正式发布了名为 **libnetwork** 的网络子系统，并提出了一套极具自身烙印的标准化模型——**CNM（Container Network Model，容器网络模型）**。
+彼时，Docker 已经凭借优雅的镜像打包格式与极简的开发者体验席卷全球，正雄心勃勃地试图将其商业版图从单机运行环境扩张至分布式集群调度领域（即后来的 Docker Swarm）。在网络层面，Docker 官方于 2015 年正式发布了名为 **libnetwork** 的网络子系统，并提出了一套极具自身烙印的标准化模型——CNM（Container Network Model，容器网络模型）。
 
 在 CNM 的设计哲学中，网络被抽象为三个严密的逻辑实体对象：
-1. **Network Sandbox（网络沙箱）**：代表容器内部隔离的网络栈配置（包含独立的网卡接口、路由表以及 DNS 配置），在 Linux 系统中直接映射为一个 Network Namespace；
-2. **Endpoint（网络端点）**：代表将沙箱接入网络的挂载点，相当于虚拟以太网的一端，负责维系连接状态与端口属性；
-3. **Network（网络网络）**：代表由多个互通端点共同构成的集合，可以是一个二层交换网段，亦可以是一个跨主机的 Overlay 隧道。
+1. Network Sandbox（网络沙箱）：代表容器内部隔离的网络栈配置（包含独立的网卡接口、路由表以及 DNS 配置），在 Linux 系统中直接映射为一个 Network Namespace；
+2. Endpoint（网络端点）：代表将沙箱接入网络的挂载点，相当于虚拟以太网的一端，负责维系连接状态与端口属性；
+3. Network（网络网络）：代表由多个互通端点共同构成的集合，可以是一个二层交换网段，亦可以是一个跨主机的 Overlay 隧道。
 
-CNM 的这套设计在理论上极为完备，带有强烈的面向对象建模风格。但其致命的问题在于：**它被深度绑定在 Docker Daemon（Docker 守护进程）的内部架构之中**。在 CNM 体系下，所有第三方网络驱动（如早期开发的 Weave 或 SocketPlane）都必须作为长期运行的外部守护进程，通过复杂的 HTTP RESTful 插件 API 与 Docker Daemon 进行双向通信；端点（Endpoint）与网络（Network）对象的生命周期状态，被强制持久化存储在 Docker 自身依赖的键值数据库之中。
+CNM 的这套设计在理论上极为完备，带有强烈的面向对象建模风格。但其致命的问题在于：它被深度绑定在 Docker Daemon（Docker 守护进程）的内部架构之中。在 CNM 体系下，所有第三方网络驱动（如早期开发的 Weave 或 SocketPlane）都必须作为长期运行的外部守护进程，通过复杂的 HTTP RESTful 插件 API 与 Docker Daemon 进行双向通信；端点（Endpoint）与网络（Network）对象的生命周期状态，被强制持久化存储在 Docker 自身依赖的键值数据库之中。
 
 对于正在迅猛崛起、致力于成为多语言、跨平台数据中心级操作系统的 Kubernetes 而言，CNM 的这种重量级设计带来了一场难以调和的架构冲突：
 - 倘若 Kubernetes 采纳 CNM，就意味着其网络控制面必须被死死绑定在 Docker 守护进程的代码实现之上，丧失对底层网络生命周期的细粒度自主调度权；
@@ -35,21 +35,21 @@ CNM 的这套设计在理论上极为完备，带有强烈的面向对象建模�
 
 ### 1.2 CNI 与 CNM 的哲学分歧：无状态操作流与有状态对象模型的交锋
 
-在这一历史关口，CoreOS 联合 Kubernetes 社区于 2015 年 3 月正式推出了针锋相对的 **CNI（Container Network Interface）规范**。
+在这一历史关口，CoreOS 联合 Kubernetes 社区于 2015 年 3 月正式推出了针锋相对的 CNI（Container Network Interface）规范。
 
 CNI 与 CNM 表面上是在争夺容器网络的标准化话语权，但深层次上，是两种截然对立的软件工程设计哲学的正面对决：
 
 | 架构对比维度 | CNI（容器网络接口规范） | CNM（容器网络模型规范） |
 | :--- | :--- | :--- |
 | **主导阵营** | CoreOS、Google、Kubernetes、CNCF | Docker 公司、libnetwork 社区 |
-| **核心抽象范式** | **操作原语（Operations）**：以过程流组织行为（ADD / DEL / CHECK） | **对象实体（Entities）**：以状态对象建模（Sandbox / Endpoint / Network） |
-| **运行时依赖** | **无状态二进制程序（Executable Binary）**，即用即走，不留常驻进程 | **有状态守护进程（Daemon）**，必须常驻内存并暴露 HTTP 监听端口 |
-| **通信交互机制** | **Unix 标准输入输出（stdin/stdout）+ 环境变量** | 基于 Socket 传输的 HTTP / RESTful API 远程调用 |
+| **核心抽象范式** | 操作原语（Operations）：以过程流组织行为（ADD / DEL / CHECK） | 对象实体（Entities）：以状态对象建模（Sandbox / Endpoint / Network） |
+| **运行时依赖** | 无状态二进制程序（Executable Binary），即用即走，不留常驻进程 | 有状态守护进程（Daemon），必须常驻内存并暴露 HTTP 监听端口 |
+| **通信交互机制** | Unix 标准输入输出（stdin/stdout）+ 环境变量 | 基于 Socket 传输的 HTTP / RESTful API 远程调用 |
 | **状态存储归属** | **外部解耦**：状态存储在 Kubernetes etcd、节点文件系统或由插件自理 | **内置强绑定**：网络元数据由 Docker 守护进程及其内置 KV 库强制维护 |
 | **系统侵入性** | 极低，对容器运行时零代码侵入，纯粹的管道解耦 | 极高，运行时必须实现一套复杂的插件注册与健康状态探测机理 |
 | **最终历史命运** | 成为 CNCF 毕业级官方标准，统治 Kubernetes 与现代云原生生态 | 随 Docker Swarm 的退潮而逐渐收缩为 Docker 单机私有实现 |
 
-分布式架构的演进反复印证了一点：**在基础架构的核心契约层，越是看似轻量、克制、无状态的极简设计，往往越具备穿越技术周期的强大生命力**。
+分布式架构的演进反复印证了一点：在基础架构的核心契约层，越是看似轻量、克制、无状态的极简设计，往往越具备穿越技术周期的强大生命力。
 
 CNI 彻底摒弃了 CNM 庞大而繁复的对象模型，它不再试图去定义什么是“网络”、什么是“端点”，而是极其清醒地回归到容器网络最底层的本质动作：
 当一个容器被拉起时，编排系统究竟需要做什么？
@@ -76,8 +76,8 @@ timeline
     2021-11 : 1.0.0 稳定成熟里程碑 : 废弃旧版冗余字段，明确错误码分类，确立生产级长期支持标准
 ```
 
-在这份跨越十载的演进序列中，最值得关注的关键节点是 2016 年发布的 **0.3.0 版本**与 2021 年发布的 **1.0.0 版本**。
-0.3.0 版本通过引入 **`.conflist`（插件链配置文件）**，打破了过去单个插件包揽一切的局限，使得网络功能的乐高式积木拼装成为可能；而 1.0.0 版本的正式封箱，则标志着云原生网络规范从早期的野蛮探索期全面跨入坚固、稳定、严密的工业化成熟期。
+在这份跨越十载的演进序列中，最值得关注的关键节点是 2016 年发布的 0.3.0 版本与 2021 年发布的 1.0.0 版本。
+0.3.0 版本通过引入 `.conflist`（插件链配置文件），打破了过去单个插件包揽一切的局限，使得网络功能的乐高式积木拼装成为可能；而 1.0.0 版本的正式封箱，则标志着云原生网络规范从早期的野蛮探索期全面跨入坚固、稳定、严密的工业化成熟期。
 
 ---
 
@@ -88,8 +88,8 @@ timeline
 在日常的集群管理与排障交流中，我们经常能听到这样一种习惯性的说法：“某某节点上的 Calico CNI 挂了”，或者“Flannel CNI 进程占用了过多内存”。这种口语化的表述在工程概念上存在着严重的偏差，极易将初学者引入歧途。
 
 我们必须在认知上做出最严格的物理切分：
-**CNI 插件本身绝对不是一个常驻内存的后台守护进程（Daemon）**。
-你通过 `systemctl` 找不到一个名为 `cni.service` 的系统服务，在宿主机的 `ps -ef` 进程树中也绝不可能捕捉到一个长期存活的 `flannel` 或 `calico` CNI 进程。真正的 CNI 插件，仅仅是一堆静卧在节点宿主机 `/opt/cni/bin/` 目录下的**标准 ELF 可执行二进制文件（Executable Binary Files）**：
+CNI 插件本身绝对不是一个常驻内存的后台守护进程（Daemon）。
+你通过 `systemctl` 找不到一个名为 `cni.service` 的系统服务，在宿主机的 `ps -ef` 进程树中也绝不可能捕捉到一个长期存活的 `flannel` 或 `calico` CNI 进程。真正的 CNI 插件，仅仅是一堆静卧在节点宿主机 `/opt/cni/bin/` 目录下的标准 ELF 可执行二进制文件（Executable Binary Files）：
 
 ```text
 /opt/cni/bin/
@@ -103,9 +103,9 @@ timeline
 └── tuning           # 用于微调命名空间内部 sysctl 核心参数的元插件
 ```
 
-当我们在集群中部署所谓的 Calico 或 Cilium 时，我们通过 DaemonSet 方式运行在每个节点上的常驻 Pod（如 `calico-node` 或 `cilium-agent`），在严格意义上被称为该 CNI 插件的**控制平面代理（Control Plane Agent）**。这些常驻代理的核心工作是负责监听 Kubernetes API Server、同步全网路由状态并在本地编译规则；而容器运行时（containerd/CRI-O）在面对 Pod 的网络生命周期事件时，自始至终所调用的，只有 `/opt/cni/bin/` 目录下的那个短小精悍的 CNI 二进制程序。
+当我们在集群中部署所谓的 Calico 或 Cilium 时，我们通过 DaemonSet 方式运行在每个节点上的常驻 Pod（如 `calico-node` 或 `cilium-agent`），在严格意义上被称为该 CNI 插件的控制平面代理（Control Plane Agent）。这些常驻代理的核心工作是负责监听 Kubernetes API Server、同步全网路由状态并在本地编译规则；而容器运行时（containerd/CRI-O）在面对 Pod 的网络生命周期事件时，自始至终所调用的，只有 `/opt/cni/bin/` 目录下的那个短小精悍的 CNI 二进制程序。
 
-这种设计的优雅之处在于实现了极致的**故障隔离（Fault Isolation）**：
+这种设计的优雅之处在于实现了极致的故障隔离（Fault Isolation）：
 即使节点上的常驻控制面 DaemonSet 发生内存溢出崩溃、发生网络分区或者处于版本滚动重启阶段，只要底层存储在 `/opt/cni/bin/` 下的二进制文件完好，容器运行时依然可以正常调用 CNI 二进制拉起或销毁 Pod。已经存在的 Pod 网络完全依赖 Linux 内核的数据结构在流转，绝不会因为控制面组件的瞬时抖动而发生全网断流。
 
 ### 2.2 核心操作的精确语义与幂等契约
@@ -133,13 +133,13 @@ flowchart TD
 5. **幂等性保障**：在面对分布式系统常见的网络超时重试时，规范严格要求插件对同一个 `(CNI_CONTAINERID, CNI_IFNAME)` 组合具备重试幂等性。倘若由于上次调用响应超时导致运行时重试发起 ADD，插件若检测到底层网卡与 IP 已经配置妥当且参数吻合，必须直接返回成功的网络结构体，而绝不能抛出诸如“网卡已存在”的排他性错误。
 
 #### 2.2.2 DEL 操作：完全清理网络配置
-**触发时机**：当 Pod 被用户显式删除、被调度器驱逐（Evicted）或者在执行健康检测失败后的清理销毁阶段。
+触发时机：当 Pod 被用户显式删除、被调度器驱逐（Evicted）或者在执行健康检测失败后的清理销毁阶段。
 
-**执行职责**：
+执行职责：
 1. 拔除并销毁位于 Pod 命名空间内部的虚拟网卡接口；
 2. 调用 IPAM 子插件，原子释放该容器所占用的 IP 地址租约，使其重归可用地址池；
 3. 清理宿主机侧为该 Pod 注入的明细路由表项、ARP 静态条目以及关联的 Netfilter / iptables 防火墙规则；
-4. **宽容幂等铁律（Permissive Idempotency）**：这是整个 CNI 规范中最具工程警示意义的一条规则。在真实的异常生产场景中，节点可能经历断电重启、磁盘故障或内核强制 Panic，DEL 操作极有可能在 ADD 根本未曾执行、或者在执行到一半便惨遭夭折的环境下被 kubelet 强制调用。规范强制规定：**DEL 插件在面对需要清理的网卡、路由或 IP 资源根本不存在的状况时，必须假定该资源已被成功清理，并直接返回退出码 0**。
+4. 宽容幂等铁律（Permissive Idempotency）：这是整个 CNI 规范中最具工程警示意义的一条规则。在真实的异常生产场景中，节点可能经历断电重启、磁盘故障或内核强制 Panic，DEL 操作极有可能在 ADD 根本未曾执行、或者在执行到一半便惨遭夭折的环境下被 kubelet 强制调用。规范强制规定：DEL 插件在面对需要清理的网卡、路由或 IP 资源根本不存在的状况时，必须假定该资源已被成功清理，并直接返回退出码 0。
 
 > [!warning] 生产避坑：DEL 错误与 Pod 僵死在 Terminating 状态
 > 许多自研或未严格遵循 CNI 规范的开源网络插件最臭名昭著的缺陷，正是违反了 DEL 宽容幂等原则。当插件在执行 DEL 时，若因为在本地目录找不到对应的 IP 分配记录便抛出异常退出，容器运行时（如 containerd）便会判定网络清理失败，并将错误抛回给 kubelet。kubelet 遵循声明式重试机制，会无限期地每隔数秒重新触发一次 CNI DEL。此时用户在命令行执行 `kubectl get pods`，便会看到该 Pod 永久卡死在 `Terminating` 状态无法清除。排查此类故障时，如果发现 Pod 长期处于 Terminating 且 `describe` 显示 `CNI failed to delete pod network`，往往正是插件违反了这一幂等底线。
@@ -152,7 +152,7 @@ CHECK 操作自 CNI 0.4.0 版本起正式引入。它允许容器运行时在 Po
 
 ### 2.3 管道参数与现场报文拆解
 
-CNI 插件与运行时的通信界面被严格划分为两部分：**元数据通过操作系统环境变量注入，实质配置与返回拓扑通过标准输入输出的 JSON 文本流转**。
+CNI 插件与运行时的通信界面被严格划分为两部分：元数据通过操作系统环境变量注入，实质配置与返回拓扑通过标准输入输出的 JSON 文本流转。
 
 #### 环境变量参数矩阵
 容器运行时在执行 `execve()` 派生 CNI 子进程前，必须在子进程的环境变量空间中注满如下上下文：
@@ -238,7 +238,7 @@ CNI 插件与运行时的通信界面被严格划分为两部分：**元数据�
 
 ### 2.4 CNI 错误码规范与运行时恢复语义
 
-在分布式生产环境中，调用外部二进制程序不可避免地会遭遇各类异常。为了防止容器运行时在面对错误输出时只能盲目重试或直接 Panic，CNI Spec v1.0 规范制定了一套标准化的**数值错误码体系（Numeric Error Codes）**。
+在分布式生产环境中，调用外部二进制程序不可避免地会遭遇各类异常。为了防止容器运行时在面对错误输出时只能盲目重试或直接 Panic，CNI Spec v1.0 规范制定了一套标准化的数值错误码体系（Numeric Error Codes）。
 
 当 CNI 二进制执行失败并以非零状态码退出时，规范要求插件必须在标准输出（stdout）中打印格式严格的 JSON 错误描述体，而非仅仅在 stderr 乱喷未经格式化的日志文本：
 
@@ -257,14 +257,14 @@ CNI 插件与运行时的通信界面被严格划分为两部分：**元数据�
 | :---: | :--- | :--- | :--- |
 | **1** | `Incompatible CNI version` | 插件不支持请求中声明的 `cniVersion` 版本 | 快速失败（Fail-Fast），阻止 Pod 启动并上报配置不兼容 |
 | **2** | `Unsupported field` | 配置中包含了插件无法理解的必选参数字段 | 快速失败，提示平台管理员检查 CNI 配置文件语法 |
-| **3** | `Container unknown` | 目标容器或网络命名空间在系统中已不存在 | **在 DEL 操作中必须被宽容忽略为成功**；在 ADD 中报错 |
+| **3** | `Container unknown` | 目标容器或网络命名空间在系统中已不存在 | 在 DEL 操作中必须被宽容忽略为成功；在 ADD 中报错 |
 | **4** | `Invalid env variables` | `CNI_COMMAND`、`CNI_NETNS` 等必要环境变量缺失 | 快速失败，通常表明容器运行时自身实现存在严重 Bug |
 | **5** | `I/O failure` | 磁盘写穿失败、本地命名空间路径打开异常 | 重试三次；若持续失败则标记节点存在硬件级存储故障 |
 | **6** | `Decoding failure` | 标准输入送入的 JSON 文本存在语法截断或损坏 | 快速失败，记录日志并拒绝执行 |
 | **7** | `Invalid config` | CIDR 网段重叠、默认路由网关不处于子网内 | 快速失败，触发 Pod 进入 `CreateContainerConfigError` |
-| **11** | `Try again later` | 临时性文件锁竞争（Lock Contention）或资源被占用 | **指数退避重试（Exponential Backoff Retry）** |
+| **11** | `Try again later` | 临时性文件锁竞争（Lock Contention）或资源被占用 | 指数退避重试（Exponential Backoff Retry） |
 
-请特别关注 **错误码 11（Try again later）** 与 **错误码 3（Container unknown）**：
+请特别关注 错误码 11（Try again later） 与 错误码 3（Container unknown）：
 错误码 11 是 CNI 协议对现代微服务瞬间突发高并发创建 Pod 时锁争用问题开出的解药。当 `host-local` 插件遭遇文件锁竞争超时，或者 `calico-ipam` 在向 Kubernetes API 申请 Block 时遭遇 etcd 乐观锁冲突（CAS Mismatch），插件返回错误码 11，containerd 的 CNI Manager 捕获后不会立即击穿 Pod 生命周期，而是开启毫秒级的指数退避并重新发起调用，极大提升了弹性伸缩场景下的调度成功率；
 而错误码 3 则是 DEL 宽容幂等性的技术试金石。当 kubelet 清理由于节点重启而早已丢失内存目录的孤儿容器时，插件必须识别该场景，不得阻塞清理队列。
 
@@ -316,7 +316,7 @@ sequenceDiagram
 在 containerd 内部，真正负责统管 CNI 调用的核心组件是内置的 **CNI Manager**（代码位于 containerd 代码仓库的 `pkg/cri/server/cni` 目录下）。理解 CNI Manager 的内部决策机制，是规避生产环境中多插件配置混乱的关键。
 
 #### 1. 配置文件的扫描与字典序仲裁
-当 containerd 节点服务启动时，CNI Manager 会主动监控并扫描 `/etc/cni/net.d/` 目录。当该目录下并存多个以 `.conf`、`.conflist` 或 `.json` 结尾的配置文件时，containerd 遵循一条极其严格且朴素的仲裁逻辑：**按文件名的 ASCII 字典序排序，并无条件选择排序位列第一的文件作为当前激活的默认网络配置**：
+当 containerd 节点服务启动时，CNI Manager 会主动监控并扫描 `/etc/cni/net.d/` 目录。当该目录下并存多个以 `.conf`、`.conflist` 或 `.json` 结尾的配置文件时，containerd 遵循一条极其严格且朴素的仲裁逻辑：按文件名的 ASCII 字典序排序，并无条件选择排序位列第一的文件作为当前激活的默认网络配置：
 
 ```text
 /etc/cni/net.d/
@@ -334,7 +334,7 @@ sequenceDiagram
 
 ### 3.3 插件链（Plugin Chaining）的洋葱模型
 
-自 CNI 0.3.0 版本起引入的 **插件链（Plugin Chaining）** 机制，是 CNI 规范最具扩展魅力的发明之一。它允许我们将复杂的网络功能，拆解为多个单一职责的微型插件，并像剥洋葱一样将它们串行层叠在一起执行。
+自 CNI 0.3.0 版本起引入的 插件链（Plugin Chaining） 机制，是 CNI 规范最具扩展魅力的发明之一。它允许我们将复杂的网络功能，拆解为多个单一职责的微型插件，并像剥洋葱一样将它们串行层叠在一起执行。
 
 一个典型的生产级 [[04 Calico深度解析——BGP路由、eBPF数据面与网络策略|Calico 插件]]链配置文件（`/etc/cni/net.d/10-calico.conflist`）往往呈现如下嵌套形态：
 
@@ -423,9 +423,9 @@ ip netns exec debug-cni-ns ip addr show
 
 ### 4.1 职责解耦：主网络插件与 IPAM 插件的单一职责协作
 
-在构建大规模容器网络时，**"数据包如何通达（Connectivity）"** 与 **"给容器发哪张门牌号码（Address Management）"** 是两个在关注点上完全异构的系统问题。主网络插件（如 bridge 或 flannel）的核心使命在于操纵内核网卡驱动与路由转发表，若强行要求它在代码内部再去实现一套复杂的分布式锁、CIDR 子网切分算法以及防冲突出租屋逻辑，势必会让插件的代码体积与维护复杂度发生灾难性的膨胀。
+在构建大规模容器网络时，"数据包如何通达（Connectivity）" 与 "给容器发哪张门牌号码（Address Management）" 是两个在关注点上完全异构的系统问题。主网络插件（如 bridge 或 flannel）的核心使命在于操纵内核网卡驱动与路由转发表，若强行要求它在代码内部再去实现一套复杂的分布式锁、CIDR 子网切分算法以及防冲突出租屋逻辑，势必会让插件的代码体积与维护复杂度发生灾难性的膨胀。
 
-因此，CNI 规范将 IP 地址管理彻底解耦为了独立的 **IPAM（IP Address Management）子插件规范**。主网络插件在其配置文件的 `ipam` 字段中以声明式语法指定具体的 IPAM 驱动类型，并在执行期间直接将子进程派生委托给该 IPAM 二进制程序。纵观过去十年的技术演进，业界沉淀出了四种极具代表性的工程流派：
+因此，CNI 规范将 IP 地址管理彻底解耦为了独立的 IPAM（IP Address Management）子插件规范。主网络插件在其配置文件的 `ipam` 字段中以声明式语法指定具体的 IPAM 驱动类型，并在执行期间直接将子进程派生委托给该 IPAM 二进制程序。纵观过去十年的技术演进，业界沉淀出了四种极具代表性的工程流派：
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -471,13 +471,13 @@ graph TD
 
 ### 4.3 分布式资源池管理：calico-ipam 的 Block 动态借贷机制
 
-面对大型企业级多租户集群，Calico 团队自研了功能远为强大、基于集群全局协调的 **`calico-ipam` 插件**。
+面对大型企业级多租户集群，Calico 团队自研了功能远为强大、基于集群全局协调的 `calico-ipam` 插件。
 
 #### 1. 核心抽象：IP Pool 与 CIDR Block
 `calico-ipam` 不再对每个节点施加僵死固定的静态子网限制，而是引入了动态块分配机制：
 - **IP Pool**：在集群范围定义的高层地址空间（通过 CRD `IPPool` 声明，如 `192.168.0.0/16`）；
 - **CIDR Block**：Calico 将全局 IP Pool 切割为诸多细粒度的小块（Block，默认掩码为 `/26`，即包含 64 个 IP 地址）。每个节点在启动之初，只会被临时分配一个初始 Block；
-- **动态借贷与分配（Block Borrowing）**：当某个节点的业务量激增、原分配的 `/26` 块全部被用尽后，`calico-ipam` 会自动向 Kubernetes API 发起基于原子 CAS（Compare-And-Swap）的事务请求，为该节点动态申领分配一个全新的可用 Block；更强悍的是，如果全网 Block 已经耗尽，它甚至允许节点跨界向其他空闲节点的 Block 临时借调（Borrow）单张具体的 IP 地址使用。
+- 动态借贷与分配（Block Borrowing）：当某个节点的业务量激增、原分配的 `/26` 块全部被用尽后，`calico-ipam` 会自动向 Kubernetes API 发起基于原子 CAS（Compare-And-Swap）的事务请求，为该节点动态申领分配一个全新的可用 Block；更强悍的是，如果全网 Block 已经耗尽，它甚至允许节点跨界向其他空闲节点的 Block 临时借调（Borrow）单张具体的 IP 地址使用。
 
 ```yaml
 apiVersion: projectcalico.org/v3
@@ -500,7 +500,7 @@ spec:
 在边缘计算、电信 NFV 以及物理裸金属混合接入场景中，还活跃着两类特殊的 IPAM 方案：
 
 #### 1. `whereabouts`：去中心化平坦地址分配
-在某些不能运行 Calico 复杂控制平面的裸金属多网卡（如配合 Multus）环境中，工程师既希望拥有全局 IP 池的管理能力，又渴望摆脱本地单机文件的束缚。**`whereabouts`** 插件应运而生。它直接以 Kubernetes Custom Resource 作为存储介质，巧妙借助 Kubernetes API 的 `ResourceVersion` 乐观并发控制机制来防止并发分配冲突，并自带后台 GC 垃圾回收控制器，定期扫描全网销毁状态的 Pod 并安全清理僵尸租约。
+在某些不能运行 Calico 复杂控制平面的裸金属多网卡（如配合 Multus）环境中，工程师既希望拥有全局 IP 池的管理能力，又渴望摆脱本地单机文件的束缚。`whereabouts` 插件应运而生。它直接以 Kubernetes Custom Resource 作为存储介质，巧妙借助 Kubernetes API 的 `ResourceVersion` 乐观并发控制机制来防止并发分配冲突，并自带后台 GC 垃圾回收控制器，定期扫描全网销毁状态的 Pod 并安全清理僵尸租约。
 
 #### 2. `dhcp`：与企业机房网络设施的全面合流
 在需要将 Pod IP 直接暴露至企业传统局域网、并接受外部集中式硬件 DHCP 服务器管理的场景下，**`dhcp` 插件** 扮演着协议网桥的角色。由于 CNI 插件执行完毕后进程便会终结，无法维系 DHCP 协议周期性的租约续期心跳，`dhcp` 插件设计了一套代理架构：在节点上常驻运行一个轻量级的 `dhcp daemon`，而每次被 CRI 调用的 CNI 二进制仅需与该本地 Daemon 通信，由本地守护进程代表 Pod 向机房硬件路由器维持 DHCP 租约心跳。
@@ -522,7 +522,7 @@ spec:
 
 ### 5.1 四大主流插件的技术基因与演进出发点
 
-在深入各插件的具体技术实现细节之前，我们必须首先建立一个核心认知：**没有任何一款网络插件是凭空诞生的，它们在设计之初所立下的首要工程目标，从根本上锚定了它们在后续十年演进中的技术基因与取舍边界**。
+在深入各插件的具体技术实现细节之前，我们必须首先建立一个核心认知：没有任何一款网络插件是凭空诞生的，它们在设计之初所立下的首要工程目标，从根本上锚定了它们在后续十年演进中的技术基因与取舍边界。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -538,10 +538,10 @@ graph LR
     class Flannel,Calico,Cilium,WeaveNet gene
 ```
 
-- **Flannel 的基因是“极简主义的救火队长”**：它的诞生完全是为了解决早期 Kubernetes 上手门槛过高的燃眉之急。因此它坚决放弃了诸如网络隔离策略、传输链路加密等一系列高阶功能，用最克制的代码量实现跨节点的网络铺设；
-- **Calico 的基因是“企业级通信基础设施的守正出奇”**：它的团队深具传统电信运营商网络与大规模数据中心运维背景。他们对性能损耗明显的软件封包隧道抱有天然的警惕，立志利用互联网历经考验的 BGP 路由协议与 Linux 原生 iptables/ipset 框架，打造一套性能零折损、安全策略极其周密的工业级方案；
-- **Cilium 的基因是“内核技术革命的颠覆先锋”**：它从降生的那一刻起，便认准了传统的 Linux 网络协议栈与 iptables 线性链表在大规模微服务环境下的必然瓶颈，坚决以革命性的 eBPF 技术为唯一核心，将整个 Kubernetes 容器网络的数据转发面直接重构于内核底层；
-- **WeaveNet 的基因是“多云异构的极速互联者”**：它主打完全无需任何前置网络拓扑感知的 Mesh 对等网络与内置透明加密，但由于过度依赖用户态封装与商业公司的变故，逐渐退出了超大型生产集群的核心舞台。
+- Flannel 的基因是“极简主义的救火队长”：它的诞生完全是为了解决早期 Kubernetes 上手门槛过高的燃眉之急。因此它坚决放弃了诸如网络隔离策略、传输链路加密等一系列高阶功能，用最克制的代码量实现跨节点的网络铺设；
+- Calico 的基因是“企业级通信基础设施的守正出奇”：它的团队深具传统电信运营商网络与大规模数据中心运维背景。他们对性能损耗明显的软件封包隧道抱有天然的警惕，立志利用互联网历经考验的 BGP 路由协议与 Linux 原生 iptables/ipset 框架，打造一套性能零折损、安全策略极其周密的工业级方案；
+- Cilium 的基因是“内核技术革命的颠覆先锋”：它从降生的那一刻起，便认准了传统的 Linux 网络协议栈与 iptables 线性链表在大规模微服务环境下的必然瓶颈，坚决以革命性的 eBPF 技术为唯一核心，将整个 Kubernetes 容器网络的数据转发面直接重构于内核底层；
+- WeaveNet 的基因是“多云异构的极速互联者”：它主打完全无需任何前置网络拓扑感知的 Mesh 对等网络与内置透明加密，但由于过度依赖用户态封装与商业公司的变故，逐渐退出了超大型生产集群的核心舞台。
 
 ### 5.2 数据平面实现路径差异
 
@@ -556,14 +556,14 @@ Flannel 提供三种经典模式（其源码机制详见下一篇专论）：
 #### 2. Calico：纯三层路由宣告与双模数据面
 Calico 奉行“IP 路由足够解决一切”的信条：
 - **BGP 动态路由模式**：每个节点上运行开源路由守护进程 **BIRD**，通过建立 BGP 对等体（Peer），在秒级时间内将本节点管理的 Pod 网段宣告给全集群其他节点或物理 ToR 核心交换机。数据包在跨机通信时完全不改变外层 IP 格式，享受原生物理线速转发；
-- **IPIP / VXLAN 跨子网自动降级**：当节点跨越了不同的三层路由网络、物理交换机拒绝学习容器路由时，Calico 允许开启混合模式，在同子网内保持 BGP 直连，跨子网时自动回退为轻量级隧道封包；
+- IPIP / VXLAN 跨子网自动降级：当节点跨越了不同的三层路由网络、物理交换机拒绝学习容器路由时，Calico 允许开启混合模式，在同子网内保持 BGP 直连，跨子网时自动回退为轻量级隧道封包；
 - **Felix 策略引擎**：在每个节点上常驻运行 Felix 组件，将声明式的 Kubernetes `NetworkPolicy` 高速编译为紧凑的 Linux `iptables` 规则链结合 `ipset` 高性能哈希集合；近年来更是演进出了基于 eBPF 的全新原生数据面。
 
 #### 3. Cilium：eBPF 驱动的下一代网络革命
 Cilium 彻底重构了网络数据面的执行范式（详见专栏第 5 篇）：
-- **XDP / TC 双层挂载点**：在网络包进入网卡驱动的最前端（XDP）与协议栈入口处（TC），直接通过 JIT 编译执行的 eBPF 字节码程序接管流量处理；
-- **终结 iptables 线性匹配**：将所有的 Service VIP 负载均衡与策略查找，全部置换为内核高效的 **BPF Map（B-Tree / Hash Map）**，将匹配时间复杂度由 $O(N)$ 降至 $O(1)$；
-- **完全替代 kube-proxy**：在 Socket 系统调用层（`connect`/`sendmsg`）通过 Hook 直接将目标 Service VIP 篡改为后端实际 Pod IP，实现同节点短路通信的极致零拷贝转发。
+- XDP / TC 双层挂载点：在网络包进入网卡驱动的最前端（XDP）与协议栈入口处（TC），直接通过 JIT 编译执行的 eBPF 字节码程序接管流量处理；
+- 终结 iptables 线性匹配：将所有的 Service VIP 负载均衡与策略查找，全部置换为内核高效的 BPF Map（B-Tree / Hash Map），将匹配时间复杂度由 $O(N)$ 降至 $O(1)$；
+- 完全替代 kube-proxy：在 Socket 系统调用层（`connect`/`sendmsg`）通过 Hook 直接将目标 Service VIP 篡改为后端实际 Pod IP，实现同节点短路通信的极致零拷贝转发。
 
 ### 5.3 跨维度量化对比矩阵
 
@@ -573,12 +573,12 @@ Cilium 彻底重构了网络数据面的执行范式（详见专栏第 5 篇）�
 | :--- | :---: | :---: | :---: | :---: |
 | **极简部署与上手成本** | ⭐⭐⭐⭐⭐（开箱即用） | ⭐⭐⭐（需了解路由原理） | ⭐⭐（依赖较新内核） | ⭐⭐⭐⭐（零配置组网） |
 | **网络吞吐与传输延迟** | ⭐⭐⭐（VXLAN 有折损） | ⭐⭐⭐⭐⭐（BGP 原生线速） | ⭐⭐⭐⭐⭐（eBPF 极致优化） | ⭐⭐（用户态转发瓶颈） |
-| **原生 NetworkPolicy 支持** | ❌（完全无过滤能力） | ✅（原生精细化 L3/L4 策略） | ✅（支持 L3/L4 及 L7 协议级）| ✅（基础 L3/L4 策略支持）|
+| 原生 NetworkPolicy 支持 | ❌（完全无过滤能力） | ✅（原生精细化 L3/L4 策略） | ✅（支持 L3/L4 及 L7 协议级）| ✅（基础 L3/L4 策略支持）|
 | **内置透明传输加密** | ❌（不支持） | ✅（WireGuard 加密集成） | ✅（WireGuard / IPsec 双选） | ✅（内置 NaCl 软件加密） |
 | **跨物理三层子网支持** | ✅（VXLAN 隧道原生穿透） | ✅（IPIP/VXLAN 混合回退） | ✅（Overlay 模式或物理路由） | ✅（Mesh 跨云对等互联） |
-| **替代 kube-proxy 能力** | ❌（强依赖 kube-proxy） | ✅（支持可选 eBPF 数据面） | ✅（工业级成熟推荐实践） | ❌（强依赖 kube-proxy） |
+| 替代 kube-proxy 能力 | ❌（强依赖 kube-proxy） | ✅（支持可选 eBPF 数据面） | ✅（工业级成熟推荐实践） | ❌（强依赖 kube-proxy） |
 | **深度可观测性能力** | ⭐（仅基础网络统计） | ⭐⭐⭐（支持 Flow Logs） | ⭐⭐⭐⭐⭐（Hubble 协议级洞察）| ⭐⭐（基础拓扑图） |
-| **Linux 内核基线版本要求** | 低（Linux 3.10+ 即可） | 中（推荐 Linux 4.19+） | 高（强烈推荐 Linux 5.4+） | 低（Linux 3.10+） |
+| Linux 内核基线版本要求 | 低（Linux 3.10+ 即可） | 中（推荐 Linux 4.19+） | 高（强烈推荐 Linux 5.4+） | 低（Linux 3.10+） |
 | **万级节点大集群扩展力** | ⭐⭐（etcd/路由表膨胀） | ⭐⭐⭐⭐⭐（BGP RR 分级架构）| ⭐⭐⭐⭐⭐（BPF Map 水平扩展） | ⭐（Mesh 拓扑规模瓶颈） |
 | **开源社区生态健康度** | ⭐⭐⭐（维护平稳，少新特性） | ⭐⭐⭐⭐⭐（企业级事实标准） | ⭐⭐⭐⭐⭐（CNCF 顶级毕业项目） | ⭐（商业主体解散，归于维护）|
 
@@ -641,13 +641,13 @@ graph TD
 
 对于机器学习大模型分布式训练（RDMA / RoCEv2）或高频量化交易系统，哪怕是 veth pair 纳秒级的内存指针重定向开销都是不可容忍的。
 
-**SR-IOV（Single Root I/O Virtualization）CNI** 允许将单张高端物理网卡（PF，Physical Function）虚拟出数十个独立的虚拟功能接口（VF，Virtual Function）。配合 Kubernetes Device Plugin，SR-IOV CNI 能够直接将宿主机 PCI-e 总线上的某个硬件 VF，通过 IOMMU 内存映射直接挂入 Pod 的命名空间中，甚至允许 Pod 内部应用借助 **DPDK（Data Plane Development Kit）** 在用户态直接轮询网卡寄存器收发报文。这种方案彻底绕过了 Linux 内核网络协议栈与任何虚拟交换设备，将容器网络的转发性能推向了物理硬件的物理极限。
+SR-IOV（Single Root I/O Virtualization）CNI 允许将单张高端物理网卡（PF，Physical Function）虚拟出数十个独立的虚拟功能接口（VF，Virtual Function）。配合 Kubernetes Device Plugin，SR-IOV CNI 能够直接将宿主机 PCI-e 总线上的某个硬件 VF，通过 IOMMU 内存映射直接挂入 Pod 的命名空间中，甚至允许 Pod 内部应用借助 DPDK（Data Plane Development Kit） 在用户态直接轮询网卡寄存器收发报文。这种方案彻底绕过了 Linux 内核网络协议栈与任何虚拟交换设备，将容器网络的转发性能推向了物理硬件的物理极限。
 
 ### 6.3 跨集群直通：Cilium Cluster Mesh 与 Calico BGP 互联的多集群拓扑
 
 随着混合云与多数据中心容灾的普及，跨越单个 Kubernetes 集群边界的扁平网络互通成为必然。
-- **Cilium Cluster Mesh**：借助轻量级控制平面同步多个集群的 Endpoint 元数据，在各个集群的节点之间自动建立统一的 VXLAN 隧道或 WireGuard 加密通信通道，使得集群 A 的 Pod 可以直接向集群 B 的 Pod IP 发起请求，并在数据包出集群时无缝施加跨集群的网络安全策略；
-- **Calico 跨集群 BGP 互联**：通过将不同数据中心各个集群的 BIRD 守护进程，统一对接到企业骨干核心路由器（Route Reflector）上，将多个集群的 Pod CIDR 在全局网络层面实现路由宣告，构筑起真正横跨多数据中心的原生三层大平层网络。
+- Cilium Cluster Mesh：借助轻量级控制平面同步多个集群的 Endpoint 元数据，在各个集群的节点之间自动建立统一的 VXLAN 隧道或 WireGuard 加密通信通道，使得集群 A 的 Pod 可以直接向集群 B 的 Pod IP 发起请求，并在数据包出集群时无缝施加跨集群的网络安全策略；
+- Calico 跨集群 BGP 互联：通过将不同数据中心各个集群的 BIRD 守护进程，统一对接到企业骨干核心路由器（Route Reflector）上，将多个集群的 Pod CIDR 在全局网络层面实现路由宣告，构筑起真正横跨多数据中心的原生三层大平层网络。
 
 ---
 
@@ -657,7 +657,7 @@ graph TD
 
 回顾 CNI 与 CNM 那场惊心动魄的标准之争，回顾从极简的 stdin/stdout JSON 报文到如今支撑起万级节点数据中心的波澜壮阔，我们不得不再次由衷赞叹 Unix 哲学与系统架构设计的力量。
 
-**优秀的规范应当是克制、收敛且高度正交的；它应当在最关键的边界上确立坚固的契约，而将无穷的实现可能毫无保留地留给生态系统**。
+优秀的规范应当是克制、收敛且高度正交的；它应当在最关键的边界上确立坚固的契约，而将无穷的实现可能毫无保留地留给生态系统。
 
 CNI 没有去定义复杂的对象状态机，没有强加特定的网络协议，更没有在代码中引入沉重的常驻组件。它仅仅依靠三个基础操作、一组精悍的环境变量与几段简单的 JSON 文本，便化解了容器编排与异构网络设施之间长达数十年的结构性矛盾。正是这种对极简主义的坚守，使得无论是老牌稳健的 Flannel，还是企业级中流砥柱 Calico，亦或是掀起内核技术革命的 Cilium，都能在同一套接口下竞相绽放其技术光芒。
 
@@ -674,13 +674,13 @@ CNI 没有去定义复杂的对象状态机，没有强加特定的网络协议�
 
 ## 参考资料
 
-1. **CNCF & CNI 官方标准规约**:
+1. CNCF & CNI 官方标准规约:
    - [CNI Specification v1.0.0 (GitHub 官方仓库)](https://github.com/containernetworking/cni/blob/spec-v1.0.0/SPEC.md)
    - [CNI Plugins Reference Implementation (containernetworking/plugins)](https://github.com/containernetworking/plugins)
-2. **容器运行时与 CRI 规范**:
+2. 容器运行时与 CRI 规范:
    - [containerd Architecture & CNI Manager Source Code](https://github.com/containerd/containerd/tree/main/pkg/cri/server/cni)
    - [Kubernetes CRI (Container Runtime Interface) v1 API Specification](https://kubernetes.io/docs/concepts/architecture/cri/)
-3. **主流 CNI 项目官方技术架构**:
+3. 主流 CNI 项目官方技术架构:
    - [Project Calico Architecture & BGP Peering Guide](https://docs.tigera.io/calico/latest/reference/architecture/)
    - [Cilium: eBPF-based Networking, Observability, and Security](https://docs.cilium.io/en/stable/overview/intro/)
    - [Flannel Networking Architecture & Backends](https://github.com/flannel-io/flannel/blob/master/Documentation/backends.md)

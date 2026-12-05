@@ -113,7 +113,7 @@ K8s 的 finalizer 是一种"删除前的关门动作"：对象被标记删除时
 
 Spark 自身不给 Driver Pod 加 finalizer，但两件事可能把它带进来：一是在 Pod 模板里显式声明，二是集群里装了注入型准入控制器（admission webhook）。一旦 Driver Pod 带上了一个没人负责摘除的 finalizer，就会出现一种很难自证的僵局：Pod 长期停在 `Terminating`，`kubectl get pod` 里它的状态看着像"正在删"，但它既不会消失也不会释放资源；更麻烦的是它作为 owner 依然存在，GC 认为主人还在，于是挂在它名下的 Executor Pod 也不会被级联清理。
 
-**删除请求返回成功，不等于对象真的消失**——这是讨论级联删除时最容易踩的一处认知落点，也是后面那串 owner 关系能不能生效的前提。
+删除请求返回成功，不等于对象真的消失——这是讨论级联删除时最容易踩的一处认知落点，也是后面那串 owner 关系能不能生效的前提。
 
 ### 2.6 谁来决定它结束
 
@@ -177,7 +177,7 @@ Spark 语境下最容易被误判为"资源不足"的，恰恰是调度之前那
 
 调度成功之后，kubelet 开始拉镜像。这一步的耗时完全取决于镜像大小、节点缓存与仓库带宽，并且没有"超时"可言——拉不到就一直退避重试，Pod 停在 `Pending`，容器状态是 `Waiting`，原因是 `ImagePullBackOff` 或 `ErrImagePull`。私有仓库的凭据问题、镜像 tag 不存在、跨区带宽不足，都会在这段路上暴露。
 
-私有镜像的凭据通过 `imagePullSecrets` 注入，Spark 侧对应 `spark.kubernetes.driver.imagePullSecrets` 与 `spark.kubernetes.executor.imagePullSecrets` 之类的前缀配置；拉取策略由 `spark.kubernetes.container.image.pullPolicy` 决定。**镜像层的失败与 Spark 无关**，但它的表现却是"Spark 作业起不来"，这是第一类需要划清账本的场景。
+私有镜像的凭据通过 `imagePullSecrets` 注入，Spark 侧对应 `spark.kubernetes.driver.imagePullSecrets` 与 `spark.kubernetes.executor.imagePullSecrets` 之类的前缀配置；拉取策略由 `spark.kubernetes.container.image.pullPolicy` 决定。镜像层的失败与 Spark 无关，但它的表现却是"Spark 作业起不来"，这是第一类需要划清账本的场景。
 
 initContainer 是第二段没有超时语义的路。它们严格串行、每个都必须以 0 退出，前一个失败后一个就不会启动；而且 initContainer 跑在容器网络就绪之前，任何依赖外部服务的初始化动作在它里面都可能因为 DNS 还没通而永久挂住。Spark 自身默认不注入 initContainer，但 Pod 模板允许用户声明，于是这里成了一个自由度很高、也极易失控的扩展点：把"等下游数据库可连"写进 initContainer，就等于把一个没有超时语义的进程塞进了启动路径。
 
@@ -185,7 +185,7 @@ initContainer 是第二段没有超时语义的路。它们严格串行、每个
 
 主容器启动是最后一段。kubelet 创建容器、执行镜像的 entrypoint，对 Spark 来说就是那个被 `spark-submit` 写进 Pod spec 的启动脚本，它读环境变量里的 `SPARK_DRIVER_URL`、`SPARK_EXECUTOR_ID` 等坐标，把 JVM 拉起来。
 
-容器的 `Running` 与 Pod 的 `Ready` 是两件事。**Spark 默认不给 Driver 与 Executor 注入任何探针**，所以对这两种 Pod 而言，容器一起来 `Ready` 就为真，`ContainersReady` 与 `Ready` 几乎同时置位。这一点在后面讨论"两套判死机制"时会变成关键前提：Spark 的 Pod 默认只被 K8s 检查"容器进程在不在"，而不被检查"应用健不健康"。
+容器的 `Running` 与 Pod 的 `Ready` 是两件事。Spark 默认不给 Driver 与 Executor 注入任何探针，所以对这两种 Pod 而言，容器一起来 `Ready` 就为真，`ContainersReady` 与 `Ready` 几乎同时置位。这一点在后面讨论"两套判死机制"时会变成关键前提：Spark 的 Pod 默认只被 K8s 检查"容器进程在不在"，而不被检查"应用健不健康"。
 
 | 阶段 | 推进者 | 观察信号 | 停留的后果 |
 |---|---|---|---|
@@ -206,13 +206,13 @@ YARN 模式下，Executor 的创建是一句"我申请 N 个 Container"，剩下
 
 从代码路径看，这条链是：`KubernetesClusterSchedulerBackend` 收到"总共该有几个 Executor"的指令（静态模式下是 `spark.executor.instances`，动态模式下是 `ExecutorAllocationManager` 算出来的目标值），交给 `ExecutorPodsAllocator`；分配器把目标值减去当前已知的 Executor 数，得到缺口，再按批次向 API Server 提交创建请求。
 
-这里有一个语义上的微妙之处：**"目标总数"是幂等的，"创建动作"不是**。分配器维护着一份"已请求但尚未在任何快照里出现"的 Executor ID 集合（`newlyCreatedExecutors`），靠它避免同一个缺口被重复创建。这份内存状态一旦与集群实际状态失配，就会出现"Spark 认为已经创建、集群里却找不到"的幽灵账——第 8 章讲的全量快照对账，正是为修这笔账而存在的。
+这里有一个语义上的微妙之处："目标总数"是幂等的，"创建动作"不是。分配器维护着一份"已请求但尚未在任何快照里出现"的 Executor ID 集合（`newlyCreatedExecutors`），靠它避免同一个缺口被重复创建。这份内存状态一旦与集群实际状态失配，就会出现"Spark 认为已经创建、集群里却找不到"的幽灵账——第 8 章讲的全量快照对账，正是为修这笔账而存在的。
 
 ### 4.2 一次扩容请求之后发生了什么
 
 目标值一旦上调，分配器并不是一次性把缺口全部发出去，而是按 `spark.kubernetes.allocation.batch.size`（默认 20）分批提交，两批之间间隔 `spark.kubernetes.allocation.batch.delay`（默认 1 秒，且校验要求大于 0.1 秒）。这个节流设计在 4.x 里还有另一层兜底：`spark.kubernetes.allocation.maximum`（默认不设上限）限制整个作业生命周期内最多尝试创建多少个 Pod。
 
-节流的动机很实际。假设一个作业要从 0 扩到 1000 个 Executor，如果上千个创建请求在同一秒内砸向 API Server，受伤的不只是这个作业——API Server 是所有控制器、所有 kubelet 的心跳中枢，它一旦排队，整个集群的协调延迟都会被拉长。分批的代价是扩容变慢：1000 个 Pod 按每批 20 个、间隔 1 秒算，光是把请求发完就要近一分钟，而这还没算调度与镜像拉取的时间。**这是一个典型的"把峰值削平、换来整体可用"的取舍**，K8s 侧的每一次限流几乎都是这个形状。
+节流的动机很实际。假设一个作业要从 0 扩到 1000 个 Executor，如果上千个创建请求在同一秒内砸向 API Server，受伤的不只是这个作业——API Server 是所有控制器、所有 kubelet 的心跳中枢，它一旦排队，整个集群的协调延迟都会被拉长。分批的代价是扩容变慢：1000 个 Pod 按每批 20 个、间隔 1 秒算，光是把请求发完就要近一分钟，而这还没算调度与镜像拉取的时间。这是一个典型的"把峰值削平、换来整体可用"的取舍，K8s 侧的每一次限流几乎都是这个形状。
 
 ### 4.3 名字：一条隐形的主键
 
@@ -238,7 +238,7 @@ Executor Pod 的名字形如 `$prefix-exec-$id`，其中 `id` 是递增的正整
 
 表中最值得停留的一行是 `restartPolicy`。direct 分配器下它是 `Never`，意味着 Executor 进程一旦退出，Pod 就沉到终态，补位由 Driver 的新一轮创建完成。这个设计把"重来"的权力集中在 Spark 手里，好处是能区分"任务级失败该重试"与"环境级失败不该重试"，坏处是 Spark 必须自己盯住每一次消失。
 
-而 4.x 引入的 deployment 与 statefulset 分配器把这件事翻了过来：Pod 由控制器创建与维持，`restartPolicy` 变成 `Always`，容器崩溃后由控制器重拉，Spark 只负责调整副本数。这个模式的优势是与 K8s 原生的弹性伸缩、滚动更新对齐，代价是**生命周期的主导权从 Spark 移交给了控制器**——容器重启的细节不再出现在 Spark 的事件流里，排障时的第一现场也随之改变。
+而 4.x 引入的 deployment 与 statefulset 分配器把这件事翻了过来：Pod 由控制器创建与维持，`restartPolicy` 变成 `Always`，容器崩溃后由控制器重拉，Spark 只负责调整副本数。这个模式的优势是与 K8s 原生的弹性伸缩、滚动更新对齐，代价是生命周期的主导权从 Spark 移交给了控制器——容器重启的细节不再出现在 Spark 的事件流里，排障时的第一现场也随之改变。
 
 ### 4.5 两条观察通道
 
@@ -289,13 +289,13 @@ Executor 上到底有没有这条引用，取决于 `spark.kubernetes.driver.pod
 
 两种模式下这个参数的地位完全不同。cluster 模式下 Spark 的启动路径里有硬性要求——driver pod 名字必须提供，否则集群管理器初始化时就 `require` 失败；所以 cluster 模式的 Executor 默认带有指向 Driver 的引用。client 模式下它默认为空，于是引用默认缺失，Executor 的回收退回"尽力而为"。
 
-这也解释了官方文档在 client 模式那一节反复强调的一句话：如果你的 Driver 跑在 Pod 里，强烈建议把 `spark.kubernetes.driver.pod.name` 设成那个 Pod 的名字。**这是一行配置换来的一条强保证**，成本近乎为零，收益是所有 Executor 都会在 Driver Pod 消失时被一起收走。
+这也解释了官方文档在 client 模式那一节反复强调的一句话：如果你的 Driver 跑在 Pod 里，强烈建议把 `spark.kubernetes.driver.pod.name` 设成那个 Pod 的名字。这是一行配置换来的一条强保证，成本近乎为零，收益是所有 Executor 都会在 Driver Pod 消失时被一起收走。
 
 ### 5.4 两个硬约束与一次误伤
 
 第一条约束是同 Namespace。GC 不会跨 Namespace 追引用，所以 Executor 必须与 Driver 在同一个 Namespace——这不是 Spark 的选择，而是 K8s 的设计。
 
-第二条约束是 UID 精确匹配。这条约束制造了一种很隐蔽的故障：如果配置指向的那个 Pod 名字被复用——比如 Driver Pod 被删掉之后，另一次提交恰好用了同一个名字，或者配置里写的名字其实是另一个作业的 Driver——那么 Executor 的引用会指向一个 UID 不同的对象。GC 在对账时发现引用指向的 UID 不存在，会把它当作悬空引用处理，最坏的结果是**一批正在跑任务的 Executor 被提前终止**。
+第二条约束是 UID 精确匹配。这条约束制造了一种很隐蔽的故障：如果配置指向的那个 Pod 名字被复用——比如 Driver Pod 被删掉之后，另一次提交恰好用了同一个名字，或者配置里写的名字其实是另一个作业的 Driver——那么 Executor 的引用会指向一个 UID 不同的对象。GC 在对账时发现引用指向的 UID 不存在，会把它当作悬空引用处理，最坏的结果是一批正在跑任务的 Executor 被提前终止。
 
 这个机制在正常路径上没有成本，在异常路径上的杀伤力却很大，是一个典型的"平时看不见、出事就是批量"的设计。防御方式并不复杂：不要手工指定一个可能与别人重合的 Driver Pod 名，也不要让两份配置指向同一个名字。
 
@@ -318,7 +318,7 @@ Executor 上到底有没有这条引用，取决于 `spark.kubernetes.driver.pod
 
 第一种，Driver Pod 被删且引用有效：GC 级联删除全部 Executor Pod，残留概率极低，唯一的不确定性是 GC 的异步延迟。
 
-第二种，Driver Pod 被删但引用缺失（client 模式的默认形态）：Executor Pod 不会被 GC 收走，它们会在心跳超时之后自行退出，Pod 停在 `Failed`。这时如果 `deleteOnTermination` 为 `true`（默认），Driver 早已不在，没有人来执行删除动作，Pod 就永久留在集群里。**这是"客户端模式作业跑完一地鸡毛"的主要成因**，也是 `spark.kubernetes.driver.pod.name` 为什么值得在 client 模式下必配的原因。
+第二种，Driver Pod 被删但引用缺失（client 模式的默认形态）：Executor Pod 不会被 GC 收走，它们会在心跳超时之后自行退出，Pod 停在 `Failed`。这时如果 `deleteOnTermination` 为 `true`（默认），Driver 早已不在，没有人来执行删除动作，Pod 就永久留在集群里。这是"客户端模式作业跑完一地鸡毛"的主要成因，也是 `spark.kubernetes.driver.pod.name` 为什么值得在 client 模式下必配的原因。
 
 第三种，Driver 进程崩溃但 Pod 还在：进程没了，Pod 未必立刻进终态。Executor 会因为连不上 Driver 而退出，Pod 进入 `Failed`，然后由谁清理取决于 Driver 是否还有机会执行清理逻辑——通常没有，所以等价于第二种情形。
 
@@ -332,7 +332,7 @@ Executor 上到底有没有这条引用，取决于 `spark.kubernetes.driver.pod
 
 接下来是清理动作。生命周期管理器在快照里看到这个 Pod 进入终态，把它从 Spark 的 Executor 记账里移除，并根据 `spark.kubernetes.executor.deleteOnTermination` 决定要不要向 API Server 发起删除。默认值是 `true`，所以正常退场的 Executor 会被删掉，不会在集群里留下 `Succeeded` 的墓碑。
 
-这个默认值在 3.0 之后才统一。在此之前，"作业结束时 Executor Pod 会不会被清理"在几种路径下行为不一，`Succeeded` 的 Pod 常常堆积，等到有人发现 etcd 里对象数量异常时才回头清理。把它改成默认删除，等于承认了一个判断：**Executor 的 Pod 对象没有存档价值**，它的价值在日志与事件里，不在对象本身。
+这个默认值在 3.0 之后才统一。在此之前，"作业结束时 Executor Pod 会不会被清理"在几种路径下行为不一，`Succeeded` 的 Pod 常常堆积，等到有人发现 etcd 里对象数量异常时才回头清理。把它改成默认删除，等于承认了一个判断：Executor 的 Pod 对象没有存档价值，它的价值在日志与事件里，不在对象本身。
 
 ### 6.2 非正常退场的五种形状
 
@@ -348,7 +348,7 @@ Executor 上到底有没有这条引用，取决于 `spark.kubernetes.driver.pod
 
 表里第二行与第三行的区别常被混为一谈：退出码 52 是 JVM 自己决定退出（堆内存耗尽），137 是被外部信号杀死（多半是 cgroup 内存超限）。它们都会触发 4.x 的 recovery mode——分配器一旦从丢失原因里读到 OOM 字样，就切换成"新 Executor 只宣布 `ceil(spark.task.cpus)` 个核、一次只接一个任务"的模式，用独占内存的方式让吃不饱的任务跑完。这是一个很务实的补丁：它不解决内存不够的问题，只是把"反复一起失败"改成"逐个成功"。
 
-补位这件事还有一处容易漏掉的地方：新 Executor Pod 的 spec 与原 Pod 逐字相同，于是它很可能被调度回同一个节点、撞上同一段被挤爆的内存。K8s 的调度器只知道哪台机器还有余量，不知道上一个住在这里的 Executor 是怎么死的；它没有任何理由把一个"看起来一样"的 Pod 安排到别处去。这种"驱逐—补位—再驱逐"的循环在驱逐型故障（内存压力、磁盘压力）上尤其顽固，因为触发条件是节点级而不是 Pod 级。4.x 的 recovery mode 只能缓解 OOM 这一支，其余几支仍要靠反亲和性、节点污点与容量隔离来挡——这类规则表达的是同一个意思：**别让同一个位置的失败重复发生**。
+补位这件事还有一处容易漏掉的地方：新 Executor Pod 的 spec 与原 Pod 逐字相同，于是它很可能被调度回同一个节点、撞上同一段被挤爆的内存。K8s 的调度器只知道哪台机器还有余量，不知道上一个住在这里的 Executor 是怎么死的；它没有任何理由把一个"看起来一样"的 Pod 安排到别处去。这种"驱逐—补位—再驱逐"的循环在驱逐型故障（内存压力、磁盘压力）上尤其顽固，因为触发条件是节点级而不是 Pod 级。4.x 的 recovery mode 只能缓解 OOM 这一支，其余几支仍要靠反亲和性、节点污点与容量隔离来挡——这类规则表达的是同一个意思：别让同一个位置的失败重复发生。
 
 ### 6.3 deleteOnTermination 的现状
 
@@ -383,7 +383,7 @@ stateDiagram-v2
     end note
 ```
 
-图中 `Registered` 与 `Running` 之间的往返容易被理解错：注册成功并不意味着这个 Executor 会一直是"活着"的，Driver 可以在任何时刻把某个 Executor 从记账里摘掉（动态分配缩容），此时 Pod 可能还停在 `Running`，而它进入删除流程是稍后发生的事。**Spark 的"注销"与 K8s 的"删除"是两件事，中间隔着一次 API 调用与一段时间**，这段时间正是各种"幽灵 Executor"传闻的来源。
+图中 `Registered` 与 `Running` 之间的往返容易被理解错：注册成功并不意味着这个 Executor 会一直是"活着"的，Driver 可以在任何时刻把某个 Executor 从记账里摘掉（动态分配缩容），此时 Pod 可能还停在 `Running`，而它进入删除流程是稍后发生的事。Spark 的"注销"与 K8s 的"删除"是两件事，中间隔着一次 API 调用与一段时间，这段时间正是各种"幽灵 Executor"传闻的来源。
 
 ---
 
@@ -411,13 +411,13 @@ YARN 上的解法是外部 Shuffle Service：一个常驻在每台节点上的�
 | 优雅下线 Shuffle 块 | `spark.decommission.enabled` 与 `spark.storage.decommission.shuffleBlocks.enabled` 同时开启 | 下线前把 Shuffle 块迁移到别的节点 | 释放更彻底，代价是下线时的数据搬迁 |
 | 自定义 Shuffle 数据层 | `spark.shuffle.sort.io.plugin.class` 指向可靠的 `ShuffleDataIO` | 由插件保证数据在 Executor 之外可恢复 | 灵活，但要把可靠性自己兜住 |
 
-第一条路是绝大多数集群最常见的选择，因为它只要一行配置。它的语义也很清楚：**宁可少缩容，不冒险丢数据**。这条取向带来的副作用是缩容迟钝——只要还有一个 Reduce 任务没读完某个 Executor 的 Map 输出，那个 Executor 就释放不了，于是资源占用曲线会更像阶梯而不是滑梯。
+第一条路是绝大多数集群最常见的选择，因为它只要一行配置。它的语义也很清楚：宁可少缩容，不冒险丢数据。这条取向带来的副作用是缩容迟钝——只要还有一个 Reduce 任务没读完某个 Executor 的 Map 输出，那个 Executor 就释放不了，于是资源占用曲线会更像阶梯而不是滑梯。
 
 ### 7.4 扩容：从待调度任务数到 Pod 请求
 
 DRA 的扩容判据是"有待调度的任务堆积"，触发时机是堆积持续超过 `spark.dynamicAllocation.schedulerBacklogTimeout`（默认 1 秒），之后每 `spark.dynamicAllocation.sustainedSchedulerBacklogTimeout`（默认同前）再触发一次。每一轮申请的数量比上一轮翻倍：1 个、2 个、4 个、8 个，直到逼近上限。
 
-这个指数增长的动因与 TCP 慢启动如出一辙：一开始谨慎，因为也许加一点点就够了；一旦确认需求真实存在，就必须尽快把资源拉满。**在 K8s 上，这个"尽快"还要再打一次折扣**，因为请求落到 API Server 之后，还要经过调度、镜像拉取、容器启动、JVM 引导、注册这一长串环节，才会变成调度器眼里可用的核数。这串环节的耗时通常以秒到几十秒计，具体取决于镜像是否已缓存、节点是否宽裕。
+这个指数增长的动因与 TCP 慢启动如出一辙：一开始谨慎，因为也许加一点点就够了；一旦确认需求真实存在，就必须尽快把资源拉满。在 K8s 上，这个"尽快"还要再打一次折扣，因为请求落到 API Server 之后，还要经过调度、镜像拉取、容器启动、JVM 引导、注册这一长串环节，才会变成调度器眼里可用的核数。这串环节的耗时通常以秒到几十秒计，具体取决于镜像是否已缓存、节点是否宽裕。
 
 下图把扩容与缩容两条路径放在一次会话里对照。
 
@@ -458,7 +458,7 @@ sequenceDiagram
 
 ### 7.6 缩与不缩之间的那道界线
 
-DRA 在 K8s 上最容易出的误判，是把它当成"弹性伸缩"来用——期待它在秒级跟上负载的起伏。做不到，原因不在配置，而在结构：**每一次扩容都要穿过一整条 Pod 启动链路**。这条链路在 YARN 上短一些（Container 启动），在 K8s 上长得多（调度、镜像、初始化、注册）。
+DRA 在 K8s 上最容易出的误判，是把它当成"弹性伸缩"来用——期待它在秒级跟上负载的起伏。做不到，原因不在配置，而在结构：每一次扩容都要穿过一整条 Pod 启动链路。这条链路在 YARN 上短一些（Container 启动），在 K8s 上长得多（调度、镜像、初始化、注册）。
 
 所以 DRA 真正能省下的是"整段时间的空闲"，而不是"波峰波谷之间的细小落差"。一个每天跑两小时的批作业，用 DRA 能省下十几个小时的空占；一个每秒负载都在剧烈抖动的流式作业，用 DRA 只会得到一堆创建了又删、删了又创建的 Pod。判断标准其实很朴素：如果负载的空闲期显著长于 Executor 的启动时间，DRA 就是划算的；如果两者处在同一个量级，它只会把资源账做得更难看。
 
@@ -472,13 +472,13 @@ Executor 定期向 Driver 发心跳，间隔由 `spark.executor.heartbeatInterva
 
 Driver 侧负责记账的是 `HeartbeatReceiver`。它维护一张表，记录每个 Executor 最后一次心跳的时间戳；一个定时任务按 `spark.network.timeoutInterval`（默认 60 秒）扫一遍这张表，凡是超过 `spark.network.timeout`（默认 120 秒，若设置了 `spark.storage.blockManagerHeartbeatTimeoutMs` 则以它为准）没有心跳的，判定为失联。
 
-阈值与扫描间隔叠在一起，就得到了最坏情况下的判死延迟：**超时阈值加上一次扫描间隔，约 180 秒**。这个结论很值得记住，因为它解释了一个常被当作玄学的现象——节点挂了快两分钟，Spark 的 UI 上那个 Executor 还在，任务还标着 RUNNING。
+阈值与扫描间隔叠在一起，就得到了最坏情况下的判死延迟：超时阈值加上一次扫描间隔，约 180 秒。这个结论很值得记住，因为它解释了一个常被当作玄学的现象——节点挂了快两分钟，Spark 的 UI 上那个 Executor 还在，任务还标着 RUNNING。
 
 ### 8.2 判死之后
 
 判死并不只是改一个状态位。`HeartbeatReceiver` 会把该 Executor 送上"替换"路径：通知调度器后端发一条 `RemoveExecutor`，丢失原因是 `ExecutorProcessLost`；调度器把这批任务标为失败、重新入队；Map 输出跟踪器把这些 Executor 的 Map 结果标记为不可用，下游 Stage 可能因此整体重算。
 
-这里有一个关键的设计取向：**Spark 从不尝试"修复"一个 Executor**。它只会把这个 Executor 从账上划掉，然后重新买一个。前面提到的几条自杀路径、这里的一次判死，全都指向同一个原则——进程是可以被替换的，不可替换的是账目的一致性。
+这里有一个关键的设计取向：Spark 从不尝试"修复"一个 Executor。它只会把这个 Executor 从账上划掉，然后重新买一个。前面提到的几条自杀路径、这里的一次判死，全都指向同一个原则——进程是可以被替换的，不可替换的是账目的一致性。
 
 ### 8.3 K8s 侧的账：默认没有裁判
 
@@ -512,7 +512,7 @@ Driver 侧负责记账的是 `HeartbeatReceiver`。它维护一张表，记录�
 
 为这种情况准备的机制是 `spark.kubernetes.executor.missingPodDetectDelta`（默认 30 秒）：把"Spark 认为已注册的 Executor"减去"全量快照里实际存在的 Pod"，差集里那些注册时间早于最近一次快照超过 30 秒的，判定为缺失，以 `ExecutorExited` 的方式移出账本，丢失原因里会写明"该 Executor 可能在 Driver 漏掉删除事件后被删除了"。
 
-这条路径的价值在于它不依赖任何事件，只依赖最终一致的全量视图。**只要还有一条通道能拿到全量状态，事件丢失就不会固化成永久错误**，这是所有基于 watch 的系统都该抄的一条作业。
+这条路径的价值在于它不依赖任何事件，只依赖最终一致的全量视图。只要还有一条通道能拿到全量状态，事件丢失就不会固化成永久错误，这是所有基于 watch 的系统都该抄的一条作业。
 
 ### 8.6 一次丢失的完整时序
 
@@ -583,7 +583,7 @@ spec:
 
 当高优先级的 Pod 因为资源不足无法调度时，kube-scheduler 会尝试抢占：在候选节点上挑一组低优先级的 Pod，估算驱逐它们之后能否腾出足够资源，能就先标记"提名节点"，再逐个发起删除。被选中的 Pod 会走正常的删除流程——带 `terminationGracePeriodSeconds` 的缓冲，而不是被瞬间掐断。
 
-这里有两个细节值得记。其一，抢占只考虑优先级严格低于自己的 Pod，同级之间不会互相驱逐，这也意味着**同一优先级的作业在资源紧张时会一起饿着**。其二，被抢占的 Pod 在较新版本的 K8s 上会带一条 `DisruptionTarget` 条件，用来区分"这个 Pod 是被主动清理的"与"这个 Pod 自己失败的"，具体字段与取值以对应版本文档为准。
+这里有两个细节值得记。其一，抢占只考虑优先级严格低于自己的 Pod，同级之间不会互相驱逐，这也意味着同一优先级的作业在资源紧张时会一起饿着。其二，被抢占的 Pod 在较新版本的 K8s 上会带一条 `DisruptionTarget` 条件，用来区分"这个 Pod 是被主动清理的"与"这个 Pod 自己失败的"，具体字段与取值以对应版本文档为准。
 
 ### 9.5 正在跑任务的 Executor 会不会被干掉
 
@@ -591,13 +591,13 @@ spec:
 
 于是抢占在 Spark 侧呈现出的样子，与"Executor 意外死亡"完全一样：Pod 消失、心跳中断、任务重排、Map 输出作废。这个设计有意为之——把"被驱逐"与"崩溃"统一成同一种故障语义，可以让 Spark 的容错路径只有一条。代价是运维视角下失去了区分度：如果只看 Spark 的日志，你分不清一个 Executor 是被抢占的还是自己 OOM 的，必须回到 K8s 的事件流里去找。
 
-围绕这一点，4.x 提供了几个对冲手段。`spark.kubernetes.executor.decommissionLabel` 可以在 Executor 进入下线流程时给它打上标签，配合 PodDisruptionBudget 或集群的驱逐逻辑，能让"优雅下线"这件事有据可依；`spark.kubernetes.executor.podDeletionCost`（4.2 起）则用于 deployment 分配器场景，通过 `controller.kubernetes.io/pod-deletion-cost` 注解，让 K8s 缩容时挑选的 Pod 与 Spark 想释放的 Pod 保持一致。这两个参数解决的是同一类问题：**两个系统各有一套"该删谁"的判断，得让它们对齐**。
+围绕这一点，4.x 提供了几个对冲手段。`spark.kubernetes.executor.decommissionLabel` 可以在 Executor 进入下线流程时给它打上标签，配合 PodDisruptionBudget 或集群的驱逐逻辑，能让"优雅下线"这件事有据可依；`spark.kubernetes.executor.podDeletionCost`（4.2 起）则用于 deployment 分配器场景，通过 `controller.kubernetes.io/pod-deletion-cost` 注解，让 K8s 缩容时挑选的 Pod 与 Spark 想释放的 Pod 保持一致。这两个参数解决的是同一类问题：两个系统各有一套"该删谁"的判断，得让它们对齐。
 
 ### 9.6 一个反例：把所有作业都设成高优先级
 
 优先级设计里最常见的错误，是给几乎所有作业都设成最高层。它的初衷通常是"我们都很重要"，结果却是抢占机制彻底失效：一样高就没有人可以让路，资源不足时全体一起排队，优先级退化成噪声。
 
-另一种错误是反向的：把流式作业设成最低，指望它在资源宽裕时才跑。流式作业的资源需求是常驻的，一旦被反复抢占，它会陷入"恢复—被抢占—再恢复"的循环，checkpoint 目录里堆满半成品状态，恢复时间越拉越长。**优先级不是标签，而是一份在资源不足时谁先退场的排序协议**，只有真正分层的排序才有意义。
+另一种错误是反向的：把流式作业设成最低，指望它在资源宽裕时才跑。流式作业的资源需求是常驻的，一旦被反复抢占，它会陷入"恢复—被抢占—再恢复"的循环，checkpoint 目录里堆满半成品状态，恢复时间越拉越长。优先级不是标签，而是一份在资源不足时谁先退场的排序协议，只有真正分层的排序才有意义。
 
 ---
 
@@ -613,19 +613,19 @@ Executor 的自愈能力是零。注册失败它就退出，构造失败它就�
 
 Driver Pod 是裸 Pod，没有 owner，没有控制器，K8s 的垃圾回收不碰它，TTL 控制器只管 Job。它在作业结束后会一直留着，直到有人删它。
 
-在每天几十上百个作业的集群里，这批 `Succeeded` 的 Pod 会持续累积，既让 etcd 里的对象数量只增不减，也让 `kubectl get pods` 的输出变得不可读。解决的路径只有三条：交给 Operator 统一管理（它在作业终态时清理）、在提交端加一步删除、或者接受堆积并定期跑清理脚本。**三条路都要在 K8s 之外补一个执行者**，这一点常常是平台建设初期被低估的工作量。
+在每天几十上百个作业的集群里，这批 `Succeeded` 的 Pod 会持续累积，既让 etcd 里的对象数量只增不减，也让 `kubectl get pods` 的输出变得不可读。解决的路径只有三条：交给 Operator 统一管理（它在作业终态时清理）、在提交端加一步删除、或者接受堆积并定期跑清理脚本。三条路都要在 K8s 之外补一个执行者，这一点常常是平台建设初期被低估的工作量。
 
 ### 10.3 反例三：把 deleteOnTermination 当"保留现场"的开关
 
 `spark.kubernetes.executor.deleteOnTermination=false` 确实能保留现场——Pod 对象还在，`kubectl logs`、`kubectl describe`、容器退出码都还查得到；但它保不住可被使用的数据：Shuffle 文件还躺在节点磁盘上，读它们的 BlockManager 已经随进程消失，下游要来取也取不到。
 
-更值得警惕的是这个开关的连带效应：Pod 不删，意味着它们会占着节点上的资源请求额度（在调度器眼里，一个 `Succeeded` 的 Pod 依然"占着"资源，因为它没有被删除），于是后续作业可能因为没有可调度资源而排队，而集群的实际利用率却低得可怜。**保留现场是有成本的，成本以"不可用资源"的形式支付**。
+更值得警惕的是这个开关的连带效应：Pod 不删，意味着它们会占着节点上的资源请求额度（在调度器眼里，一个 `Succeeded` 的 Pod 依然"占着"资源，因为它没有被删除），于是后续作业可能因为没有可调度资源而排队，而集群的实际利用率却低得可怜。保留现场是有成本的，成本以"不可用资源"的形式支付。
 
 ### 10.4 反例四：用 livenessProbe 做健康检查
 
 给 Spark Pod 加 livenessProbe 的动机通常很朴素：希望卡住的 Executor 被自动重启。但 `restartPolicy: Never` 决定了 kubelet 杀掉容器之后不会重启它——探针的真实作用不是"重启"，而是"杀掉并让 Spark 来补一个新的"。
 
-既然效果是杀，那么探针阈值就必须按最坏情况的停顿来设，而不是按正常响应时间来设。用 HTTP 探针去戳 Spark UI 的端口，或者用 exec 探针去跑一个需要 JVM 内存的命令，都会在压力大的时候把健康的 Executor 判死。这个反例的教训是：**探针的阈值应当由"最坏情况"决定，而不是由"平均情况"决定**。
+既然效果是杀，那么探针阈值就必须按最坏情况的停顿来设，而不是按正常响应时间来设。用 HTTP 探针去戳 Spark UI 的端口，或者用 exec 探针去跑一个需要 JVM 内存的命令，都会在压力大的时候把健康的 Executor 判死。这个反例的教训是：探针的阈值应当由"最坏情况"决定，而不是由"平均情况"决定。
 
 ### 10.5 反例五：以为抢占只打空闲 Executor
 
@@ -645,11 +645,17 @@ DRA 的空闲判定看的是"这个 Executor 是否空闲"，而不是"这个 Ex
 
 三层各管一段，交接处就是所有麻烦的来源。Driver Pod 没有上一层的引用，所以它的回收没有归属；Executor Pod 的引用取决于一个提交参数的取舍，client 模式下的默认值让这条链断掉；Spark 的判死与 K8s 的删除各有一套时钟，两个时钟的差值就是幽灵 Pod 存在的时间。
 
-如果要从整篇里抽一条可迁移的判断方式，笔者会留下这一条：**当两套系统共同管理同一个对象的生死时，先问"谁拥有删除权"，再问"谁拥有判死权"，最后问"两个时钟的差值由谁承担"**。所有权决定回收是否可靠，判死权决定故障是否被及时发现，时钟差值决定这段时间里有多少资源在被浪费。三个问题问完，一个跨系统的生命周期设计基本就清楚了。
+如果要从整篇里抽一条可迁移的判断方式，笔者会留下这一条：当两套系统共同管理同一个对象的生死时，先问"谁拥有删除权"，再问"谁拥有判死权"，最后问"两个时钟的差值由谁承担"。所有权决定回收是否可靠，判死权决定故障是否被及时发现，时钟差值决定这段时间里有多少资源在被浪费。三个问题问完，一个跨系统的生命周期设计基本就清楚了。
 
 Spark on K8s 的生命周期管理之所以显得零碎，正是因为它把这三件事分别交给了三个组件：K8s 管容器、Spark 管进程、调度器管资源。这种分离带来了可替换性——任何一层都可以换成别的实现，Executor 可以是 Pod 也可以是别的容器的形态，Driver 可以跑在集群里也可以跑在集群外；代价是每一处交接都需要有人显式地补上那条线。`spark.kubernetes.driver.pod.name` 是补一条线，`deleteOnTermination` 是补一条线，`shuffleTracking` 也是补一条线。这些参数单看都是琐碎的开关，放在一起，恰好构成了一套跨系统的所有权协议。
 
 ---
+
+> [!info] 关联阅读
+> - [[大数据/Spark/Spark-on-Kubernetes工程实践/00 专栏导览|同专栏导览]]
+> - [[Linux/文件系统/00 专栏导览|Linux 文件系统]]
+> - [[Linux/网络协议栈与IO/00 专栏导览|Linux 网络协议栈]]
+> - [[Java/JVM/00 专栏导览|JVM 专栏]]
 
 ## 参考资料
 

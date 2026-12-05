@@ -63,7 +63,7 @@ public class OrderQueryService {
 
 ### 1.2 为什么这件事值得单独拆开看
 
-传统 DAO 里，接口与实现是两个文件，绑定关系由 Java 编译器保证，`UserDaoImpl` 里调错方法名编译就过不去。Mybatis 把**接口与 SQL 的绑定挪到了运行期**：字符串形式的语句标识代替了方法引用，XML 的 id 与人写的 Java 方法名靠人肉对齐。这个交易换来的是"零实现类"和"SQL 与代码分离"，代价是编译器不再替你检查两边的对应关系。
+传统 DAO 里，接口与实现是两个文件，绑定关系由 Java 编译器保证，`UserDaoImpl` 里调错方法名编译就过不去。Mybatis 把接口与 SQL 的绑定挪到了运行期：字符串形式的语句标识代替了方法引用，XML 的 id 与人写的 Java 方法名靠人肉对齐。这个交易换来的是"零实现类"和"SQL 与代码分离"，代价是编译器不再替你检查两边的对应关系。
 
 交易的成本分布得很不均匀：写的时候省事，出事的时候费事。所以本篇的重点不在于复述"接口加 XML 就能用"，而在于把"什么情况下这套约定会失效、失效时抛什么、为什么抛在这里而不是那里"讲清楚。下面这条链路是后文的骨架。
 
@@ -108,7 +108,7 @@ public class MapperRegistry {
 }
 ```
 
-这一点值得先钉住：**注册表里存的是工厂而不是代理**。工厂只持有接口的 `Class` 与一份方法缓存，是无状态且线程安全的；代理对象则持有 `SqlSession`，随会话生灭。把这两者分开，Spring 才能在应用级 Bean 与请求级会话之间搭桥，这是后话。
+这一点值得先钉住：注册表里存的是工厂而不是代理。工厂只持有接口的 `Class` 与一份方法缓存，是无状态且线程安全的；代理对象则持有 `SqlSession`，随会话生灭。把这两者分开，Spring 才能在应用级 Bean 与请求级会话之间搭桥，这是后话。
 
 取代理的方法只有三步，失败信息也在其中：
 
@@ -361,7 +361,7 @@ public MapperMethod(Class<?> mapperInterface, Method method, Configuration confi
 }
 ```
 
-`SqlCommand` 负责"找到语句"，产出语句标识 `name` 与命令类型 `type`（SELECT/INSERT/UPDATE/DELETE/FLUSH）；**语句标识只由接口全限定名与方法名拼成**，没有第三个来源。`MethodSignature` 负责"读懂方法"，产出五个布尔标志、`@MapKey` 的值、`RowBounds` 与 `ResultHandler` 在参数表里的下标，以及一个参数名解析器。`execute` 方法则是把两段结论合起来用：先按 `command.type` 走大分支，再按 `method` 的标志走子分支。
+`SqlCommand` 负责"找到语句"，产出语句标识 `name` 与命令类型 `type`（SELECT/INSERT/UPDATE/DELETE/FLUSH）；语句标识只由接口全限定名与方法名拼成，没有第三个来源。`MethodSignature` 负责"读懂方法"，产出五个布尔标志、`@MapKey` 的值、`RowBounds` 与 `ResultHandler` 在参数表里的下标，以及一个参数名解析器。`execute` 方法则是把两段结论合起来用：先按 `command.type` 走大分支，再按 `method` 的标志走子分支。
 
 这个拆法不是美学偏好，而是两种信息的来源不同。命令信息来自 `Configuration` 里的元数据，会随 XML 与注解变化；签名信息来自 Java 反射，只与接口本身有关。两者分开之后，前者可以因为"找不到语句"而抛错，后者可以独立地被单元测试直接构造——第 5 章的实测表就是把 `MethodSignature` 单独拎出来逐项观测的结果。
 
@@ -393,7 +393,7 @@ public SqlCommand(Configuration configuration, Class<?> mapperInterface, Method 
 }
 ```
 
-这里有必要打断一个常见误解：`@Select`、`@Insert` 这类注解指定的不是语句标识，而是 SQL 文本。注解方式下语句的 id 仍然是"接口全限定名.方法名"，由 `MapperAnnotationBuilder` 自动拼出。笔者的探针里只给接口方法加了 `@Select`、没有写任何 XML，`hasStatement("demo.AnnMapper.findByAnno")` 为 `true`，`getMappedStatement(...).getId()` 也返回同一个字符串。也就是说，**接口一旦定型，语句标识就定型**，没有任何配置项可以覆盖它。这条唯一性既是"零配置"体验的来源，也是重载方法无法支持的根源，第 7 章会展开。
+这里有必要打断一个常见误解：`@Select`、`@Insert` 这类注解指定的不是语句标识，而是 SQL 文本。注解方式下语句的 id 仍然是"接口全限定名.方法名"，由 `MapperAnnotationBuilder` 自动拼出。笔者的探针里只给接口方法加了 `@Select`、没有写任何 XML，`hasStatement("demo.AnnMapper.findByAnno")` 为 `true`，`getMappedStatement(...).getId()` 也返回同一个字符串。也就是说，接口一旦定型，语句标识就定型，没有任何配置项可以覆盖它。这条唯一性既是"零配置"体验的来源，也是重载方法无法支持的根源，第 7 章会展开。
 
 `resolveMappedStatement` 承担的是"接口继承"这一层的查找，逻辑是一个先子后父的递归：
 
@@ -545,7 +545,7 @@ private Integer getUniqueParamIndex(Method method, Class<?> paramType) {
 
 这张表里有三行与直觉相反，值得单独说。
 
-第一行是 `Map` 不带 `@MapKey`。很多人以为"返回 `Map` 就会走 `selectMap`"，实际**漏了注解就会落进 `selectOne`**，实际判定的是 `mapKey != null`，注解缺席时 `returnsMap` 为假，而 `Map` 不是 `Collection` 家族的成员（探针里 `ObjectFactory.isCollection(Map.class)` 返回 `false`），因此也不会走 `selectList`，最终落进 `selectOne`。若这条 SQL 只返回一行，`selectOne` 拿到的是行对象（`Order`）而不是 `Map`，调用点强转成 `Map` 时抛 `ClassCastException`；若返回多行，先在 `selectOne` 里抛 `TooManyResultsException`。
+第一行是 `Map` 不带 `@MapKey`。很多人以为"返回 `Map` 就会走 `selectMap`"，实际漏了注解就会落进 `selectOne`，实际判定的是 `mapKey != null`，注解缺席时 `returnsMap` 为假，而 `Map` 不是 `Collection` 家族的成员（探针里 `ObjectFactory.isCollection(Map.class)` 返回 `false`），因此也不会走 `selectList`，最终落进 `selectOne`。若这条 SQL 只返回一行，`selectOne` 拿到的是行对象（`Order`）而不是 `Map`，调用点强转成 `Map` 时抛 `ClassCastException`；若返回多行，先在 `selectOne` 里抛 `TooManyResultsException`。
 
 第二、三行是 `Stream` 与 `CompletableFuture`。两者都不在分派表里，`returnsMany` 为假，于是都走 `selectOne`。`Stream` 的支持被放在 `Cursor` 上：`Cursor` 接口本身没有 `stream()` 方法（探针确认其声明方法只有 `isOpen`、`isConsumed`、`getCurrentIndex`，加上继承来的 `Iterable` 与 `Closeable`），要拿到流得自己写 `StreamSupport.stream(cursor.spliterator(), false)`，而且必须在事务与会话未关闭期间消费完。异步包装在框架里没有任何挂钩点，`CompletableFuture<User>` 只能由调用方在 Mapper 之外自己套。
 
@@ -628,7 +628,7 @@ if (method.returnsOptional() && (result == null || !method.getReturnType().equal
 
 `@MapKey` 这条路本身很短，但有两处不报错的失效值得记住。
 
-其一是注解值的语义：`@MapKey("id")` 的字符串是**结果对象的属性名**，不是列名。`selectMap` 内部把每一行的结果对象用 `MetaObject` 取该属性作为 key，属性名写错不会报错，得到的是以 `null` 为 key 的单条记录——`Map` 里只剩最后一行。其二是 key 冲突：同一个 key 出现多次时**后写覆盖先写，不报错**。用状态字段做 key 是典型场景，一个状态有多条订单时 `Map` 里只留下最后一条，业务侧看到"分组少了数据"却没有任何异常提示。
+其一是注解值的语义：`@MapKey("id")` 的字符串是**结果对象的属性名**，不是列名。`selectMap` 内部把每一行的结果对象用 `MetaObject` 取该属性作为 key，属性名写错不会报错，得到的是以 `null` 为 key 的单条记录——`Map` 里只剩最后一行。其二是 key 冲突：同一个 key 出现多次时后写覆盖先写，不报错。用状态字段做 key 是典型场景，一个状态有多条订单时 `Map` 里只留下最后一条，业务侧看到"分组少了数据"却没有任何异常提示。
 
 这两处的共同点是"静默"，而它们都发生在 `MethodSignature` 之后的执行段，靠日志无法发现；判据只能是"`Map` 的大小与你预期的分组数对不上"。
 
@@ -659,7 +659,7 @@ flowchart TD
 
 ### 6.1 缓存挂在工厂上
 
-`methodCache` 是 `MapperProxyFactory` 的字段，类型为 `ConcurrentHashMap<Method, MapperMethodInvoker>`。它的归属决定了三件事：**与接口同寿命、与会话解耦、跨代理实例共享**。
+`methodCache` 是 `MapperProxyFactory` 的字段，类型为 `ConcurrentHashMap<Method, MapperMethodInvoker>`。它的归属决定了三件事：与接口同寿命、与会话解耦、跨代理实例共享。
 
 探针把这条归属关系测得很直白。同一个 `OrderMapper` 在两个不同的 `SqlSession` 里各取一次代理，代理对象与调用处理器都不同，但两边的 `MapperProxyFactory.methodCache` 是同一个 `Map` 实例；第一个会话里调用过的方法留下 5 个条目，第二个会话调用 `selectAll` 后变成 6 个。也就是说，缓存条目由"方法"在全局首次被调用时产生一次，之后所有会话、所有代理都复用。
 
@@ -675,7 +675,7 @@ flowchart TD
 - 传统的容器热部署（Tomcat 重新部署 WAR），同理；
 - 同一个 jar 出现在两个类加载器里（多模块、插件式架构），两份 `Class` 各自有一套 `Configuration` 与缓存，互相看不见。
 
-由于 `Configuration` 是缓存的宿主，**任何重建 Configuration 的动作都会连带清空方法缓存**，而任何"在同一个 Configuration 上热改语句"的动作都不存在——`Configuration` 没有提供删除或替换 `MappedStatement` 的公共接口，同名注册会撞上 `already contains key`。这就把"热更新"的真实形态限定得很死：要么整体重建，要么毫无变化，没有中间态。
+由于 `Configuration` 是缓存的宿主，任何重建 Configuration 的动作都会连带清空方法缓存，而任何"在同一个 Configuration 上热改语句"的动作都不存在——`Configuration` 没有提供删除或替换 `MappedStatement` 的公共接口，同名注册会撞上 `already contains key`。这就把"热更新"的真实形态限定得很死：要么整体重建，要么毫无变化，没有中间态。
 
 ### 6.3 一次分析的代价
 
@@ -798,7 +798,7 @@ Mybatis 的 Mapper 接口不支持方法重载，文档里只有一句话，但�
 
 第三重是想给两个重载各写一条语句时直接失败。XML 里两条 `<select id="selectById">` 会在解析期撞键，探针里的输出是 `IllegalArgumentException: Mapped Statements collection already contains key demo.OrderMapper.selectById. please check DupMapper.xml and DupMapper.xml`，外层包着 `BuilderException: Error parsing Mapper XML`。
 
-三重后果合起来说明一件事：**statementId 的唯一性把方法名当成了主键**，Java 层面的重载在这个主键下没有表达空间。需要"同名不同参"的语义时，只能改名，或者在单个方法里用可选参数与动态 SQL 表达。
+三重后果合起来说明一件事：statementId 的唯一性把方法名当成了主键，Java 层面的重载在这个主键下没有表达空间。需要"同名不同参"的语义时，只能改名，或者在单个方法里用可选参数与动态 SQL 表达。
 
 ### 7.6 一次从异常到定位的走法
 
@@ -860,7 +860,7 @@ public interface OrderMapper {
 }
 ```
 
-如果确实需要"可选条件"，应该收敛成一个方法加动态 SQL，让 `<if test="status != null">` 承担条件拼装，而不是靠 Java 的重载。这条建议在团队里要写成硬规则：**Mapper 接口禁止重载**，因为编译器不会报错，代码评审也看不出问题，只有运行期才暴露。
+如果确实需要"可选条件"，应该收敛成一个方法加动态 SQL，让 `<if test="status != null">` 承担条件拼装，而不是靠 Java 的重载。这条建议在团队里要写成硬规则：Mapper 接口禁止重载，因为编译器不会报错，代码评审也看不出问题，只有运行期才暴露。
 
 ### 8.3 反例二：以为 `this.xxx()` 会绕过代理
 
@@ -964,7 +964,7 @@ default OrderSummary summary(Long id) {
 
 代价侧同样有三条，本篇反复出现的故障形态几乎都由它们派生。其一，编译器不再校验绑定关系，方法名与 id 的对应全靠人；其二，错误被推迟到首次调用，测试覆盖率不足的方法会把问题留到线上；其三，运行期需要一层反射解析，`MapperMethod` 的构造与缓存正是为这一层付的税。
 
-这三条代价不是可以消除的缺陷，而是这条路线的固有属性。要消除它们，就得回到"手写实现类"或者"编译期生成"，那是另一条路线（Java 生态里确实有人这么做），代价是失掉上面三条收益。**选择哪一种，取决于团队对零样板与编译期安全的权重分配**，没有普适答案。
+这三条代价不是可以消除的缺陷，而是这条路线的固有属性。要消除它们，就得回到"手写实现类"或者"编译期生成"，那是另一条路线（Java 生态里确实有人这么做），代价是失掉上面三条收益。选择哪一种，取决于团队对零样板与编译期安全的权重分配，没有普适答案。
 
 ### 9.3 版本演进留下的痕迹
 

@@ -32,7 +32,7 @@ Spark 的 Shuffle 输出是停在磁盘上的有状态中间产物，它的寿�
 - Driver 上的 `MapStatus.location` 里放的不是 executor 自己的地址，而是 `blockManager.shuffleServerId`，开着外部服务时它指向 `BlockManagerId(execId, host, 7337)`，读方拿着这个地址去问服务；
 - Shuffle 生命周期结束时 Driver 通知各节点注销，被回收的 executor 目录由 `spark.shuffle.service.removeShuffle`（3.3.0 起默认 `true`）安排清理。
 
-这个设计的克制之处在于服务本身极薄：一张注册表、一套与 executor 内部同构的路径规则、一条从文件区段到 socket 的通道，数据从不进服务的内存。**它不理解 `StorageLevel`，不做副本，不缓存，只把"这批文件归谁读"从进程里摘出来**——盘坏了、目录被清了、服务进程自己崩了，结果一样是 `FetchFailed`。
+这个设计的克制之处在于服务本身极薄：一张注册表、一套与 executor 内部同构的路径规则、一条从文件区段到 socket 的通道，数据从不进服务的内存。它不理解 `StorageLevel`，不做副本，不缓存，只把"这批文件归谁读"从进程里摘出来——盘坏了、目录被清了、服务进程自己崩了，结果一样是 `FetchFailed`。
 
 ### 1.3 Kubernetes 缺的不是功能，是位置
 
@@ -44,7 +44,7 @@ Spark 的 Shuffle 输出是停在磁盘上的有状态中间产物，它的寿�
 
 ### 1.4 根本矛盾
 
-把上面几段压缩成一句话，就是本文所有讨论的地基：**Pod 是可丢弃的调度单位，Shuffle 输出是需要被下游读完的有状态数据，K8s 上每一种存储方案的差别，都可以还原成这两者被绑得有多紧。** 这句话有三个可观测的后果，分别对应运维日常里的三类抱怨。
+把上面几段压缩成一句话，就是本文所有讨论的地基：Pod 是可丢弃的调度单位，Shuffle 输出是需要被下游读完的有状态数据，K8s 上每一种存储方案的差别，都可以还原成这两者被绑得有多紧。 这句话有三个可观测的后果，分别对应运维日常里的三类抱怨。
 
 第一类是驱逐即重算。竞价实例被回收、节点内存压力触发驱逐、高优先级作业抢占、节点滚动升级，都会让 executor Pod 消失，文件随卷一起消失。此时 Driver 的账本还没更新，reduce 任务拿着旧地址去取数，连接被拒，重试耗尽后抛出 `FetchFailed`，账本上那一格被划掉，上游 Stage 重提，只重算缺失的 map 分区——如果新写出的输出又落在一个很快被回收的 Pod 上，就再来一轮。
 
@@ -96,7 +96,7 @@ flowchart TD
 
 ### 2.1 Spark 在 K8s 上的默认动作
 
-如果没有显式声明本地存储卷，Spark 在创建 executor Pod 时会为 `spark.local.dir` 或 `SPARK_LOCAL_DIRS` 里的每个目录挂一个 emptyDir，卷名统一带 `spark-local-dir-` 前缀。这个前缀不是命名习惯而是约定：只有以它开头的卷才会被当作 Spark 的本地存储目录，其他名字的卷挂进去也不会被 `DiskBlockManager` 认领。落进这个目录的东西不止 Shuffle 文件——`ExternalSorter` 溢写的临时文件、合并 spill 的中间文件、读侧大块落盘的临时文件，全都写在同一批目录里。**Spark 在 K8s 上并不区分"Shuffle 目录"与"spill 目录"**，这一点是后面容量规划所有麻烦的源头。
+如果没有显式声明本地存储卷，Spark 在创建 executor Pod 时会为 `spark.local.dir` 或 `SPARK_LOCAL_DIRS` 里的每个目录挂一个 emptyDir，卷名统一带 `spark-local-dir-` 前缀。这个前缀不是命名习惯而是约定：只有以它开头的卷才会被当作 Spark 的本地存储目录，其他名字的卷挂进去也不会被 `DiskBlockManager` 认领。落进这个目录的东西不止 Shuffle 文件——`ExternalSorter` 溢写的临时文件、合并 spill 的中间文件、读侧大块落盘的临时文件，全都写在同一批目录里。Spark 在 K8s 上并不区分"Shuffle 目录"与"spill 目录"，这一点是后面容量规划所有麻烦的源头。
 
 目录内部是一个以 `blockmgr-` 加 UUID 命名的父目录，下面 64 个十六进制子目录，文件按名字哈希散落。UUID 每次启动都不同，所以同一个 Pod 里重启容器之后，新进程看不到旧进程写的文件，虽然文件还在。
 
@@ -112,7 +112,7 @@ flowchart TD
 
 Kubernetes 允许把 emptyDir 的 `medium` 设为 `Memory`，此时卷背后是 tmpfs，写在内存文件系统里。Spark 为此提供了一个开关 `spark.kubernetes.local.dirs.tmpfs`（默认 `false`），打开之后所有 local dir 对应的 emptyDir 都会被配置成 tmpfs。官方的适用场景很具体：没有本地盘、远端存储通过节点文件系统挂载的环境，大量 executor 往远端盘写反而会拖垮性能。
 
-代价是记账对象的改变。**tmpfs 的用量全额计入 Pod 的内存账**，与 JVM 堆争同一个 cgroup 额度，超限的表现不是"磁盘满"而是 `OOMKilled`——exit code 137，日志里没有磁盘相关的线索，只有容器被杀。官方文档特意提醒要相应调大 `spark.{driver,executor}.memoryOverheadFactor`，原因就在这里：堆之外要留出放 Shuffle 文件的空间。这条提示还有一层隐含意思，即内存型 local dir 让"Shuffle 量"与"堆大小"绑在了一起，一个作业的 Shuffle 峰值会倒逼它的内存规格，内存规划从单变量问题变成两难。
+代价是记账对象的改变。tmpfs 的用量全额计入 Pod 的内存账，与 JVM 堆争同一个 cgroup 额度，超限的表现不是"磁盘满"而是 `OOMKilled`——exit code 137，日志里没有磁盘相关的线索，只有容器被杀。官方文档特意提醒要相应调大 `spark.{driver,executor}.memoryOverheadFactor`，原因就在这里：堆之外要留出放 Shuffle 文件的空间。这条提示还有一层隐含意思，即内存型 local dir 让"Shuffle 量"与"堆大小"绑在了一起，一个作业的 Shuffle 峰值会倒逼它的内存规格，内存规划从单变量问题变成两难。
 
 ### 2.4 第三种介质：限额
 
@@ -143,7 +143,7 @@ emptyDir 的生命周期绑在 Pod 上而不是容器上。容器崩溃重启，
 
 `spark.dynamicAllocation.shuffleTracking.enabled` 自 3.0.0 起默认 `true`，在没有外部 Shuffle 服务的部署里它是必须开着的：Driver 在回收 executor 之前查一遍账本，凡是还被后续 Stage 引用的就不动。`spark.dynamicAllocation.shuffleTracking.timeout` 的默认值是 `Long.MaxValue`，也就是这个"看守"没有到期时间。
 
-这个默认值带来的行为很有辨识度：负载明明已经下去了，executor 却迟迟不释放，`executorIdleTimeout` 到了也不动。它并不是 DRA 失灵，而是账本在说话——那几个 executor 上还挂着未被消费的 map 输出，Driver 不敢还。emptyDir 把缩容的判断依据完全推给了账本，而**账本的保守程度由那个超时值决定**；把它调小，等于允许"看守提前下班"，代价是下班之后那些数据就读不到了。
+这个默认值带来的行为很有辨识度：负载明明已经下去了，executor 却迟迟不释放，`executorIdleTimeout` 到了也不动。它并不是 DRA 失灵，而是账本在说话——那几个 executor 上还挂着未被消费的 map 输出，Driver 不敢还。emptyDir 把缩容的判断依据完全推给了账本，而账本的保守程度由那个超时值决定；把它调小，等于允许"看守提前下班"，代价是下班之后那些数据就读不到了。
 
 这一章要回答的问题到这里可以收一句：emptyDir 在 K8s 上不是"次优解"，它是"把复杂度降到最低"的解，代价是把数据寿命压到与 Pod 等长，再用 DRA 的账本把这个缺口堵上。当作业的 Shuffle 峰值足够小、或者集群很少发生驱逐时，这笔交易是划算的。
 
@@ -168,7 +168,7 @@ spark.kubernetes.executor.volumes.hostPath.spark-local-dir-nvme.mount.readOnly=f
 
 这里先拆掉一个流传很广的误解：有些笔记把注意力放在"reduce 任务能不能访问这个目录"上，然后自我安慰说"reduce 是通过网络向 map 端拉数据的，不直接读盘，所以节点漂移不是问题"。前半句是对的，后半句却推不出想要的那个结论：reduce 端确实不直接读盘，但它读的是 `MapStatus.location` 指向的那个地址，而那个地址上的监听者就是写文件的 executor 进程。进程没了，端口没了，那么节点上文件还在不在，对读方毫无意义。
 
-更准确地说，**hostPath 单独使用时，它带来的净收益只有两条：Pod 删除后文件残留在节点上，以及写入路径更短**；前者在没有常驻读取方的前提下甚至算不上收益，只是把"数据丢失"变成了"垃圾堆积"。要让它兑现成"数据活得比进程久"，必须同时有一个进程能在 executor 消失后按同一套路径规则把文件读出来——在 K8s 上这个进程就是第 5 章的 ESS DaemonSet。这也解释了为什么很多团队试过 hostPath 之后觉得"性能提升不明显"：Shuffle 的端到端时间由写侧与读侧共同决定，读侧那一跳仍然是网络，换盘只改了其中一半。
+更准确地说，hostPath 单独使用时，它带来的净收益只有两条：Pod 删除后文件残留在节点上，以及写入路径更短；前者在没有常驻读取方的前提下甚至算不上收益，只是把"数据丢失"变成了"垃圾堆积"。要让它兑现成"数据活得比进程久"，必须同时有一个进程能在 executor 消失后按同一套路径规则把文件读出来——在 K8s 上这个进程就是第 5 章的 ESS DaemonSet。这也解释了为什么很多团队试过 hostPath 之后觉得"性能提升不明显"：Shuffle 的端到端时间由写侧与读侧共同决定，读侧那一跳仍然是网络，换盘只改了其中一半。
 
 ### 3.3 三个可用性前提
 
@@ -190,7 +190,7 @@ hostPath 看起来是把节点目录借给 Pod，实际上是把 Pod 钉在了�
 
 一块节点盘被所有作业共用时，冲突不在于文件互相覆盖——每个 executor 的子目录名里有随机 UUID，撞名概率极低——而在于三件更隐蔽的事。
 
-其一是**容量与 inode 共享，责任却不共享**。A 作业写满盘，B 作业的 Shuffle 写入会以 `No space left on device` 失败，而 B 的日志里不会出现"A 作业"这三个字。inode 是同一回事：大量小文件（分区极细的作业会写出海量小文件）耗尽 inode 之后，任何新建文件都会失败，报错同样是那句 `No space left on device`，但它与容量无关，`df -h` 看着还有大半空闲，`df -i` 才是真相。
+其一是容量与 inode 共享，责任却不共享。A 作业写满盘，B 作业的 Shuffle 写入会以 `No space left on device` 失败，而 B 的日志里不会出现"A 作业"这三个字。inode 是同一回事：大量小文件（分区极细的作业会写出海量小文件）耗尽 inode 之后，任何新建文件都会失败，报错同样是那句 `No space left on device`，但它与容量无关，`df -h` 看着还有大半空闲，`df -i` 才是真相。
 
 其二是清理责任无人认领。hostPath 上的文件不会随 Pod 消失，于是必须有人清；清理器通常是节点上的一个 DaemonSet，按目录的最后修改时间做差集。问题在于"最后修改时间"是文件写完的时刻，而读取窗口可能在几十分钟之后——一个 executor 的 Shuffle 输出要等下一批 reduce 任务起来才会被读，中间隔着调度、排队、其他 Stage 的执行。按 30 分钟阈值清理的脚本，在高负载集群上删掉正在被读的文件是常态，而故障表现又是 `FetchFailed`，与网络故障长得一模一样。
 
@@ -225,7 +225,7 @@ spark.kubernetes.executor.volumes.persistentVolumeClaim.spark-local-dir-1.mount.
 
 一个 PVC 从"被申请"到"能被容器写"，中间有四段：动态供给（StorageClass 背后的 CSI 去云上创建盘）、绑定（PV 与 PVC 配对）、挂接（把盘 attach 到 Pod 所在的节点，受单节点 attach 上限约束）、挂载（在节点上格式化成文件系统并 mount）。四段里最慢的通常是第一段与第四段，云盘创建在秒级到十几秒量级，首次格式化也不便宜。
 
-**这段延迟被直接接进了 executor 的启动路径**，而 DRA 的扩容恰恰是"一批一批地要 executor"。原本 executor 的启动时间是"调度 + 拉镜像 + 起 JVM"，现在多了一段"等盘"；批次越大，等待越明显，供给端的并发与配额会在几十秒内决定这批 Pod 是全部起来、还是只起来一半。更麻烦的是失败重试：供给失败（配额不足、同可用区库存不足、attach 上限）会让 Pod 卡在 `Pending`，而 Spark 侧看到的是"executor 迟迟不注册"，重试逻辑与超时判定都不在存储这一层。
+这段延迟被直接接进了 executor 的启动路径，而 DRA 的扩容恰恰是"一批一批地要 executor"。原本 executor 的启动时间是"调度 + 拉镜像 + 起 JVM"，现在多了一段"等盘"；批次越大，等待越明显，供给端的并发与配额会在几十秒内决定这批 Pod 是全部起来、还是只起来一半。更麻烦的是失败重试：供给失败（配额不足、同可用区库存不足、attach 上限）会让 Pod 卡在 `Pending`，而 Spark 侧看到的是"executor 迟迟不注册"，重试逻辑与超时判定都不在存储这一层。
 
 ### 4.3 代价二：绑定策略与拓扑
 
@@ -235,7 +235,7 @@ StorageClass 的 `volumeBindingMode` 决定卷何时绑定。`Immediate` 在 PVC
 
 ### 4.4 代价三：ReadWriteOnce 的真实含义
 
-**`ReadWriteOnce`（RWO）的真实语义是"单节点读写"，不是"单 Pod 读写"**：同一个节点上的多个 Pod 可以同时挂同一个 PVC（只要卷插件支持），跨节点才被禁止。真正限制到单 Pod 的是 `ReadWriteOncePod`，它更严格，也更适合 Spark 每 Pod 一卷的模型。共享读写的 `ReadWriteMany` 需要 NFS、CephFS 这类支持多挂的文件系统，块设备的多挂会撞上文件系统一致性，不能直接拿来当共享卷用。
+`ReadWriteOnce`（RWO）的真实语义是"单节点读写"，不是"单 Pod 读写"：同一个节点上的多个 Pod 可以同时挂同一个 PVC（只要卷插件支持），跨节点才被禁止。真正限制到单 Pod 的是 `ReadWriteOncePod`，它更严格，也更适合 Spark 每 Pod 一卷的模型。共享读写的 `ReadWriteMany` 需要 NFS、CephFS 这类支持多挂的文件系统，块设备的多挂会撞上文件系统一致性，不能直接拿来当共享卷用。
 
 于是"把 Shuffle 输出写到共享卷、让任何节点都能读"这个想法，在 RWO 下不成立、在 RWX 下要付出网络文件系统的性能代价。这也是 PVC 方案在 Shuffle 场景里处境尴尬的根源：它想解决"数据不随 Pod 消失"，但 Shuffle 读侧要的是"数据能被任意节点读到"，而 RWO 恰好卡在中间。
 
@@ -274,15 +274,15 @@ StorageClass 的 `volumeBindingMode` 决定卷何时绑定。`Immediate` 在 PVC
 
 ESS 的内部结构可以一句话概括：一张注册表、一套路径规则、一条通道。注册表的键是 `(appId, execId)`，值里装的不是数据，而是这个 executor 的本地目录列表、每个目录下的子目录数（默认 64）、以及 shuffle 管理器的元信息。路径规则与 executor 内部的 `DiskBlockManager` 完全同构：同一个非负哈希、同样的取模、同样的十六进制子目录名，因此服务能凭块名算出绝对路径。通道那一端更省事：按块名找到索引文件、读出起点与长度、返回一个指向文件区段的对象，由传输层把这段字节推进 socket。
 
-**三件事里没有一件需要 executor 活着**。这正是它在 YARN 上成立的全部理由，也是它在 K8s 上需要被重新组装的三个零件。
+三件事里没有一件需要 executor 活着。这正是它在 YARN 上成立的全部理由，也是它在 K8s 上需要被重新组装的三个零件。
 
 ### 5.2 DaemonSet：唯一能同时满足三个条件的形态
 
 在 K8s 上跑 ESS，只能把它做成每节点一个的 DaemonSet。理由不是"DaemonSet 比较像 NodeManager"，而是三个必要条件同时指向它。
 
-第一个条件是共享路径。服务要能算出文件路径，就必须与 executor 看到同一份目录与同一套规则。如果 executor 用的是 emptyDir，目录落在 kubelet 的 Pod 卷目录下，路径里带着 Pod UID，DaemonSet 里的进程根本看不到——除非把 `/var/lib/kubelet/pods` 整个挂进服务 Pod，那等于把节点上所有租户的 Pod 卷暴露给一个进程，安全上不可接受。譬如 executor 的本地目录是 `/var/lib/kubelet/pods/3f2a…/volumes/kubernetes.io~empty-dir/spark-local-dir-1`，这个路径里除了 kubelet 自己，没有第二个进程能可靠地拼出来。所以 **ESS 与 hostPath 天然是一对**：executor 写固定目录，服务读同一个固定目录，路径规则才有意义。这一条反过来解释了上一章为什么说 hostPath 单独用意义不大——它需要一个搭档，而搭档就是这一章的服务。
+第一个条件是共享路径。服务要能算出文件路径，就必须与 executor 看到同一份目录与同一套规则。如果 executor 用的是 emptyDir，目录落在 kubelet 的 Pod 卷目录下，路径里带着 Pod UID，DaemonSet 里的进程根本看不到——除非把 `/var/lib/kubelet/pods` 整个挂进服务 Pod，那等于把节点上所有租户的 Pod 卷暴露给一个进程，安全上不可接受。譬如 executor 的本地目录是 `/var/lib/kubelet/pods/3f2a…/volumes/kubernetes.io~empty-dir/spark-local-dir-1`，这个路径里除了 kubelet 自己，没有第二个进程能可靠地拼出来。所以 ESS 与 hostPath 天然是一对：executor 写固定目录，服务读同一个固定目录，路径规则才有意义。这一条反过来解释了上一章为什么说 hostPath 单独用意义不大——它需要一个搭档，而搭档就是这一章的服务。
 
-第二个条件是地址能对上。reduce 端拿到的地址来自 `MapStatus.location`，也就是 `shuffleServerId`，它由 `blockTransferService.hostName` 与 shuffle 服务端口拼成。K8s 里 `hostName` 默认是 Pod IP，而 7337 端口开在"另一个 Pod"（DaemonSet 的实例）里，reduce 拿着 executor 的 Pod IP 去连 7337，连到的是那台 executor Pod 自己的空闲端口，必然失败。要让地址对上，常见做法是让 executor Pod 也开 `hostNetwork: true`，此时 `hostName` 退化成节点 IP，`节点IP:7337` 正好命中该节点上的 DaemonSet 实例。**地址簿里的 host 与服务的实际位置必须落在同一台机器上**，这个约束是很多自建方案踩过的坑：服务跑起来了、注册也成功了，读侧却全量失败，根因在于两个 Pod 的网络命名空间不同。
+第二个条件是地址能对上。reduce 端拿到的地址来自 `MapStatus.location`，也就是 `shuffleServerId`，它由 `blockTransferService.hostName` 与 shuffle 服务端口拼成。K8s 里 `hostName` 默认是 Pod IP，而 7337 端口开在"另一个 Pod"（DaemonSet 的实例）里，reduce 拿着 executor 的 Pod IP 去连 7337，连到的是那台 executor Pod 自己的空闲端口，必然失败。要让地址对上，常见做法是让 executor Pod 也开 `hostNetwork: true`，此时 `hostName` 退化成节点 IP，`节点IP:7337` 正好命中该节点上的 DaemonSet 实例。地址簿里的 host 与服务的实际位置必须落在同一台机器上，这个约束是很多自建方案踩过的坑：服务跑起来了、注册也成功了，读侧却全量失败，根因在于两个 Pod 的网络命名空间不同。
 
 第三个条件是要先于 executor 存在、晚于 executor 消失。DaemonSet 的实例生命周期与节点绑定，天然满足这一点；代价是它自己的升级窗口。滚动升级时该节点上的服务会短暂消失，那些节点上残留的 Shuffle 文件在那段时间不可读，所以升级策略要按节点分批，并且避开作业高峰。
 
@@ -357,7 +357,7 @@ spec:
 
 既然每节点一个 Pod 麻烦，能不能把 ESS 塞进 executor Pod 里当 sidecar？答案是不能，理由在回收动作的粒度上。DRA 缩减容量时删的是 Pod，不是进程；sidecar 与 executor 同属一个 Pod，Pod 一删两个容器一起走，Shuffle 文件与能读它的人同时消失。要想让 sidecar 活下来，就得在"executor 进程退出"时只杀主容器、保留 Pod——可动态分配要归还的是 Pod 占用的资源，Pod 留着就没还，缩容等于没做。
 
-所以 sidecar 形态的 ESS 只在"Pod 长期存活"的场景里成立，而批作业的模型恰恰相反。**真正的分野在这里：ESS 需要一个比 Pod 更长的生命周期，所以它只能是节点级的工作负载；RSS 需要的是一个不依赖 Pod 的存储服务，所以它的客户端可以是 sidecar，服务端一定不是。** 把这两个东西混为一谈，是很多方案文档里含糊的地方。
+所以 sidecar 形态的 ESS 只在"Pod 长期存活"的场景里成立，而批作业的模型恰恰相反。真正的分野在这里：ESS 需要一个比 Pod 更长的生命周期，所以它只能是节点级的工作负载；RSS 需要的是一个不依赖 Pod 的存储服务，所以它的客户端可以是 sidecar，服务端一定不是。 把这两个东西混为一谈，是很多方案文档里含糊的地方。
 
 ### 5.4 为什么它是动态分配的前提
 
@@ -413,7 +413,7 @@ ESS 跑起来之后，清理成了必须回答的问题：Pod 删了，文件留
 
 写侧的动作变成 `push`：map 任务算完一个分区，不落本地盘，而是通过网络把这段字节推给被分配到的服务端；服务端可以放在内存里，也可以落本地盘，再由它自己的策略决定何时下沉。读侧的动作变成"问控制面要位置，再去数据面拉"：reduce 任务拿到的不是某个 executor 的地址，而是一组服务端地址与分区编号。两边都只与 RSS 打交道，谁也不关心对方是不是还活着。
 
-这个改变看似只是换了个写入目的地，实际把一整类约束消掉了：**Shuffle 数据不再依赖写它的进程、不再依赖那台机器、也不再依赖那个 Pod**。
+这个改变看似只是换了个写入目的地，实际把一整类约束消掉了：Shuffle 数据不再依赖写它的进程、不再依赖那台机器、也不再依赖那个 Pod。
 
 ### 6.2 谱系
 
@@ -440,7 +440,7 @@ spark.dynamicAllocation.shuffleTracking.enabled=false
 
 ### 6.4 解耦换来的四样东西
 
-第一样是**executor 彻底无状态**。既然 Shuffle 数据不在 Pod 上，DRA 缩容就不需要账本，`shuffleTracking` 可以关掉，`executorIdleTimeout` 到了就删；竞价实例被回收时，损失只是那一批正在跑的任务，不需要重提上游 Stage，也不需要重算已经完成的 map 输出。
+第一样是executor 彻底无状态。既然 Shuffle 数据不在 Pod 上，DRA 缩容就不需要账本，`shuffleTracking` 可以关掉，`executorIdleTimeout` 到了就删；竞价实例被回收时，损失只是那一批正在跑的任务，不需要重提上游 Stage，也不需要重算已经完成的 map 输出。
 
 第二样是调度自由。调度器可以只看资源、不看数据，不需要为了"让 executor 留在有它数据的节点上"而打亲和性标签，集群的碎片率因此下降。作业之间也不再因为"某台机器上还有别人的 Shuffle 文件"而互相占位。
 
@@ -505,7 +505,7 @@ sequenceDiagram
 
 要算容量，先要把"落盘的东西"数清。第一个量是未被消费的 map 输出，这是 Shuffle 的主项，它的峰值不等于整个 Stage 的总输出，而等于"某一时刻还没被下游读完的那部分"，最坏情况接近全部。第二个量是聚合与排序的溢出：`reduceByKey` 的 `ExternalAppendOnlyMap`、`sortByKey` 的 `ExternalSorter` 在执行内存不够时会把中间状态写进同一个目录。第三个量是读侧的临时文件：单个请求超过 `spark.network.maxRemoteBlockSizeFetchToMem`（默认 `200m`）时，取回的数据会落到 local dir 的临时文件里而不是堆内。
 
-三个量的共同点是共用 `spark.local.dir`。所以**容量规划的对象不是"Shuffle 有多大"，而是这三项在同一时刻的合计峰值**，且必须按同一节点上并发运行的 executor 数量求和，再加上镜像层、容器日志、以及节点自身的系统占用。
+三个量的共同点是共用 `spark.local.dir`。所以容量规划的对象不是"Shuffle 有多大"，而是这三项在同一时刻的合计峰值，且必须按同一节点上并发运行的 executor 数量求和，再加上镜像层、容器日志、以及节点自身的系统占用。
 
 ### 7.2 一个算例
 
@@ -567,7 +567,7 @@ flowchart TD
 
 ### 7.6 spark.local.dir 与多盘
 
-最后回到两个具体配置。`spark.local.dir` 允许多个目录，Spark 把文件按名字哈希分散到其中；在 YARN 时代这通常对应节点的多块盘，分散之后 IOPS 与容量都能线性叠加。在 K8s 上，如果这多个目录都落在同一个 emptyDir 或者同一块节点盘上，哈希分散只是换了子目录，物理 IOPS 一点没变——**要让多目录有意义，它们必须真的落在不同的物理设备上**，而这一点只能用 hostPath 分别指向不同盘来实现。
+最后回到两个具体配置。`spark.local.dir` 允许多个目录，Spark 把文件按名字哈希分散到其中；在 YARN 时代这通常对应节点的多块盘，分散之后 IOPS 与容量都能线性叠加。在 K8s 上，如果这多个目录都落在同一个 emptyDir 或者同一块节点盘上，哈希分散只是换了子目录，物理 IOPS 一点没变——要让多目录有意义，它们必须真的落在不同的物理设备上，而这一点只能用 hostPath 分别指向不同盘来实现。
 
 `spark.kubernetes.local.dirs.tmpfs` 的选择则要反过来想。它不是"让 Shuffle 变快"的开关，而是"把磁盘问题换成内存问题"的开关：在无盘节点上这是唯一的出路，在有盘节点上打开它等于主动把 Shuffle 挤进 executor 的内存账，OOM 风险随 Shuffle 量线性上升。判断依据很朴素：如果节点的本地盘本来就够快，没有任何理由用内存去替它。
 
@@ -619,7 +619,7 @@ flowchart TD
     class S,Q1,Q2,Q3,Q4,Z easy
 ```
 
-这张图里靠下的两条分支（PVC 与 RSS）在多数团队里会被选错：PVC 常被当成"便宜的本地方案"而引入，结果发现它既不便宜也不快；RSS 常被当成"性能优化"而引入，结果背上一个没有人运维的有状态集群。判断标准其实只有一句话——**它们买的都不是速度，而是数据寿命与调度自由，愿意为这份自由付多少运维成本，才是选型的真问题。**
+这张图里靠下的两条分支（PVC 与 RSS）在多数团队里会被选错：PVC 常被当成"便宜的本地方案"而引入，结果发现它既不便宜也不快；RSS 常被当成"性能优化"而引入，结果背上一个没有人运维的有状态集群。判断标准其实只有一句话——它们买的都不是速度，而是数据寿命与调度自由，愿意为这份自由付多少运维成本，才是选型的真问题。
 
 ### 8.3 反例速查
 
@@ -642,13 +642,19 @@ flowchart TD
 
 第一，K8s 上 Shuffle 落点的所有分歧，本质上是"你愿意让状态活在多长的时间尺度上"。emptyDir 把状态压到与 Pod 等长，换来零运维；hostPath 把状态延长到节点，换来性能与残留；PVC 把状态延长到卷，换来可迁移与供给链路；ESS 把状态延长到进程之外，换来缩容自由；RSS 把状态搬到另一个服务里，换来的是"状态有了主人"。
 
-第二，**让状态有主人，比让状态更快重要**。一个有状态的服务可以被监控、被备份、被扩容、被写进值班手册；一份躺在某个 Pod 卷里的文件不能。RSS 的价值不在于它比本地盘更快——多数情况下它更慢——而在于它把一个散落在几百个一次性 Pod 里的问题，收敛成了一个可以像数据库一样对待的组件。
+第二，让状态有主人，比让状态更快重要。一个有状态的服务可以被监控、被备份、被扩容、被写进值班手册；一份躺在某个 Pod 卷里的文件不能。RSS 的价值不在于它比本地盘更快——多数情况下它更慢——而在于它把一个散落在几百个一次性 Pod 里的问题，收敛成了一个可以像数据库一样对待的组件。
 
 第三，容量永远要先算。五种方案里没有一种能免疫"Shuffle 峰值超过配额"这条链条，差别只在于撞线之后是丢一份文件、丢一台机器上的所有作业，还是一整个服务集群不可用。第 7 章那个算例值得在每个作业上线前重做一遍，因为它是唯一一件不需要引入任何新组件就能做的事。
 
 至于 K8s 上会不会出现原生的、像 YARN 那样开箱即用的 Shuffle 服务，目前仍然言之尚早：官方文档把它留在未来工作里，社区方案各自解决地址对齐与目录共享这两个老问题，而 RSS 正在用另一种方式绕开它们。可以确定的是，只要 Pod 仍然是可丢弃的调度单位、Shuffle 输出仍然是需要被读完的有状态数据，这道题就不会消失，只会换一种形态重新出现。
 
 ---
+
+> [!info] 关联阅读
+> - [[大数据/Spark/Spark-on-Kubernetes工程实践/00 专栏导览|同专栏导览]]
+> - [[Linux/文件系统/00 专栏导览|Linux 文件系统]]
+> - [[Linux/网络协议栈与IO/00 专栏导览|Linux 网络协议栈]]
+> - [[Java/JVM/00 专栏导览|JVM 专栏]]
 
 ## 参考资料
 

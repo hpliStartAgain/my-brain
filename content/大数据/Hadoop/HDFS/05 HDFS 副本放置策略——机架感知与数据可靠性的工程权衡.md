@@ -341,7 +341,7 @@ flowchart TD
 
 DataNode 的心跳默认 3 秒一次。NameNode 判定一个节点"死"的阈值很长：`dfs.namenode.heartbeat.recheck-interval` 5 分钟乘 2，再加上 10 次心跳，约 10.5 分钟。这个设计是为了避免状态抖动引发复制风暴，代价是"死"这个信号来得很晚。为了补上这段空白，Hadoop 引入了中间状态：心跳超过 `dfs.namenode.stale.datanode.interval`（默认 30 秒，且不能低于 3 倍心跳间隔）没来，就标记为 stale。
 
-**stale 不是 dead**。节点还活着，还能读写，只是 NameNode 认为它"可能有问题"。两个开关决定这种怀疑会不会变成实际的排除动作：
+stale 不是 dead。节点还活着，还能读写，只是 NameNode 认为它"可能有问题"。两个开关决定这种怀疑会不会变成实际的排除动作：
 
 - `dfs.namenode.avoid.read.stale.datanode`（默认 `false`）：开启后，stale 节点不会被排除，只是被排到返回给客户端的位置列表末尾，由 `DatanodeManager.sortLocatedBlocks` 里的比较器处理；客户端仍可能在所有更优副本都失败后读到它。
 - `dfs.namenode.avoid.write.stale.datanode`（默认 `false`）：开启后，stale 节点在 `isGoodDatanode` 里直接被拒，不再成为新副本的目标；但有一个熔断：当 stale 节点占比超过 `dfs.namenode.write.stale.datanode.ratio`（默认 0.5）时，回避被全局关闭，否则集群会无处可写。

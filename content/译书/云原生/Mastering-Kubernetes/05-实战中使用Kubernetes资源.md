@@ -830,7 +830,7 @@ k3d-k3s-default-agent-1
 你可以给节点打上污点（taint），以防止 Pod 被调度到该节点上。例如，如果你不希望 Pod 被调度到控制平面节点上，这将非常有用。容忍度（tolerations）允许 Pod 声明它们可以"容忍"特定的节点污点，然后这些 Pod 就可以被调度到带有污点的节点上。一个节点可以有多个污点，一个 Pod 可以有多个容忍度。一个污点是一个三元组：键（key）、值（value）、效果（effect）。键和值用于标识污点。效果是以下之一：
 
 - **NoSchedule**：除非 Pod 容忍该污点，否则不会有 Pod 被调度到该节点
-- **PreferNoSchedule**：`NoSchedule` 的软版本；调度器将尝试不调度不容忍该污点的 Pod
+- PreferNoSchedule：`NoSchedule` 的软版本；调度器将尝试不调度不容忍该污点的 Pod
 - **NoExecute**：不会调度新的 Pod，而且不容忍该污点的现有 Pod 将被驱逐
 
 让我们在我们的 k3d 集群上部署 `hue-learn` 和 `hue-reminders`：
@@ -898,7 +898,7 @@ tolerations:
 
 - **丰富的选择标准**（`nodeSelector` 只是标签精确匹配的 AND 运算）
 - **规则可以是软性的**
-- **你可以使用 `NotIn` 和 `DoesNotExist` 等运算符实现反亲和性**
+- 你可以使用 `NotIn` 和 `DoesNotExist` 等运算符实现反亲和性
 
 请注意，如果你同时指定了 `nodeSelector` 和 `nodeAffinity`，那么 Pod 只会被调度到同时满足这两个要求的节点上。
 

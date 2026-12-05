@@ -122,7 +122,7 @@ HBase 2.x 的 BlockCache 支持两级结构：堆内的 LruBlockCache 作为一�
 
 BucketCache 的存储引擎由 `hbase.bucketcache.ioengine` 选择，常用的三个值是 `offheap`（DirectByteBuffer，进程外的堆但仍在进程的 direct memory 里）、`file`（映射到本地盘上的文件）、`mmap`。生产上最常见的是 `offheap`，因为它在提供一个不受 GC 管理的大缓存池的同时，读写延迟还接近内存。
 
-账本的变化在这里：L2 不占 `-Xmx`，但占 **Direct Memory**。JVM 在未显式设置 `-XX:MaxDirectMemorySize` 时，其默认值等于最大堆，于是"堆 32GB 加 L2 32GB"的配置会直接越过 direct memory 上限，表现为 `java.lang.OutOfMemoryError: Direct buffer memory` 或更隐蔽的 Native memory 分配失败。正确做法是显式把 `-XX:MaxDirectMemorySize` 设为"堆 + L2 + 约 1GB"，那 1GB 留给 HDFS 短路读、Netty 与其他零散的 direct 分配。公开文档里给过一个算例：15GB 堆配 16GB off-heap BucketCache 时，`MaxDirectMemorySize` 可以取 32GB，正是按"堆 + L2 + 余量"的口径算出来的。
+账本的变化在这里：L2 不占 `-Xmx`，但占 Direct Memory。JVM 在未显式设置 `-XX:MaxDirectMemorySize` 时，其默认值等于最大堆，于是"堆 32GB 加 L2 32GB"的配置会直接越过 direct memory 上限，表现为 `java.lang.OutOfMemoryError: Direct buffer memory` 或更隐蔽的 Native memory 分配失败。正确做法是显式把 `-XX:MaxDirectMemorySize` 设为"堆 + L2 + 约 1GB"，那 1GB 留给 HDFS 短路读、Netty 与其他零散的 direct 分配。公开文档里给过一个算例：15GB 堆配 16GB off-heap BucketCache 时，`MaxDirectMemorySize` 可以取 32GB，正是按"堆 + L2 + 余量"的口径算出来的。
 
 还有一个容易踩的取值陷阱：`hbase.bucketcache.size` 的语义在不同版本之间有过变化，数值小于 1 时曾被解释为堆的比例，大于 1 时按兆字节计。照抄博客里的 `0.4` 很可能配出一个只有零点几兆的缓存池。稳妥的写法是显式给兆字节数，并对照对应版本的 `hbase-default.xml` 确认语义。
 

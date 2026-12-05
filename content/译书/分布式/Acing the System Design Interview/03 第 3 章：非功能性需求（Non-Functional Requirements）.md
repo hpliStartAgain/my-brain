@@ -20,14 +20,14 @@ aliases: ["Non-Functional Requirements", "非功能性需求"]
 
 - **Scalability**——系统能够轻松调整其硬件资源使用量，并以成本可接受的方式支撑负载的能力。
 - **Availability**——系统能够接受请求并返回期望响应的时间百分比。
-- **Performance / latency / P99 and throughput**——性能或时延，是用户请求到系统并收到响应所花费的时间。系统能够处理的最大请求速率，是它的 bandwidth；当前正在处理的请求速率，则是 throughput。不过，人们常常（虽然不严格准确）会用 throughput 来代替 bandwidth。Throughput / bandwidth 与 latency 互为倒数：一个低时延系统，通常拥有高吞吐。
-- **Fault-tolerance**——当部分组件失效时，系统仍能继续运行的能力；以及在发生停机时，防止造成永久性损害（如数据丢失）的能力。
+- Performance / latency / P99 and throughput——性能或时延，是用户请求到系统并收到响应所花费的时间。系统能够处理的最大请求速率，是它的 bandwidth；当前正在处理的请求速率，则是 throughput。不过，人们常常（虽然不严格准确）会用 throughput 来代替 bandwidth。Throughput / bandwidth 与 latency 互为倒数：一个低时延系统，通常拥有高吞吐。
+- Fault-tolerance——当部分组件失效时，系统仍能继续运行的能力；以及在发生停机时，防止造成永久性损害（如数据丢失）的能力。
 - **Security**——防止未经授权访问系统。
 - **Privacy**——对 Personally Identifiable Information（PII，可唯一识别个人的信息）进行访问控制。
 - **Accuracy**——系统的数据未必需要绝对精确；为了改善成本或复杂度，围绕准确性的权衡也常常是相关讨论点。
 - **Consistency**——所有节点 / 机器中的数据是否一致。
 - **Cost**——我们可以通过牺牲系统的其他非功能属性来降低成本。
-- **Complexity、maintainability、debuggability 和 testability**——这些相关概念决定了系统在构建阶段以及后续维护阶段有多难。
+- Complexity、maintainability、debuggability 和 testability——这些相关概念决定了系统在构建阶段以及后续维护阶段有多难。
 
 无论客户是否具备技术背景，他们都未必会显式提出非功能需求，甚至可能默认系统天然就能满足这些要求。这意味着，客户陈述的需求几乎总是不完整的、带有错误的，甚至有时是过度的。如果不加澄清，就会对需求产生误解。我们可能得不到某些关键需求，从而满足不充分；也可能自行假设了一些其实并不需要的需求，进而给出过度设计的方案。
 
@@ -85,27 +85,27 @@ HTTP 是一种无状态协议，因此使用 HTTP 的后端服务很容易做水
 
 你可以直接告诉面试官：系统图中无需显式画出负载均衡器，因为它是隐含存在的；把它画出来并展开讨论，往往会分散注意力，让人忽略构成服务的其他关键组件和服务。
 
-**Level 4 vs. level 7**
+Level 4 vs. level 7
 
 我们应能区分 level 4 与 level 7 负载均衡器，并讨论哪种更适合某个具体服务。Level 4 负载均衡器工作在传输层（TCP），它基于 TCP 流最初几个包中提取出的地址信息做路由决策，不会检查其他包的内容；它只能转发包。Level 7 负载均衡器工作在应用层（HTTP），因此具有以下能力：
 
 - **负载均衡 / 路由决策**——基于包内容做决定。
-- **Authentication**——如果缺少指定的认证头，它可以直接返回 401。
-- **TLS termination**——数据中心内部流量的安全要求，可能低于互联网上的流量，因此执行 TLS termination（HTTPS → HTTP）意味着数据中心内部主机之间不再承担加解密开销。如果应用要求数据中心内部流量也必须加密（即 encryption in transit），那么我们就不能做 TLS termination。
+- Authentication——如果缺少指定的认证头，它可以直接返回 401。
+- TLS termination——数据中心内部流量的安全要求，可能低于互联网上的流量，因此执行 TLS termination（HTTPS → HTTP）意味着数据中心内部主机之间不再承担加解密开销。如果应用要求数据中心内部流量也必须加密（即 encryption in transit），那么我们就不能做 TLS termination。
 
-**Sticky sessions**
+Sticky sessions
 
 Sticky session 指的是：负载均衡器把某个客户端的请求，在由负载均衡器或应用规定的一段时间内，持续发送到同一台主机。Sticky session 用于 stateful 服务。比如电商网站、社交媒体网站、银行网站，可能会利用 sticky sessions 来维持用户会话数据，如登录状态或偏好设置，这样用户在站点内跳转时就不需要反复认证或重新输入偏好。电商网站还可能用 sticky sessions 保存用户的购物车。
 
 Sticky session 可以通过基于时长的 cookie 或应用控制的 cookie 来实现。在基于时长的 session 中，负载均衡器向客户端签发一个定义了时长的 cookie。每当负载均衡器收到请求时，都会检查这个 cookie。在应用控制的 session 中，cookie 由应用生成。负载均衡器仍会在应用 cookie 之上额外签发自己的 cookie，但负载均衡器 cookie 的生命周期会跟随应用 cookie。这种方式可以确保：即使负载均衡器自己的 cookie 过期，客户端也不会被路由到另一台主机；但它更难实现，因为它要求应用与负载均衡器之间进行额外集成。
 
-**Session replication**
+Session replication
 
 在 session replication 中，写入某台主机的数据会被复制到集群中被分配给同一 session 的其他几台主机上，因此读请求就可以被路由到任何持有该 session 的主机。这会改善可用性。
 
 这些主机可以形成一个备份环。例如，如果某个 session 里有三台主机，那么当主机 A 收到写入后，它会写给主机 B，主机 B 再写给主机 C。另一种方式是：负载均衡器把写请求同时发给分配到该 session 的所有主机。
 
-**Load balancing vs. reverse proxy**
+Load balancing vs. reverse proxy
 
 你可能会在其他系统设计面试材料中看到 reverse proxy 这个术语。这里我们简要比较一下负载均衡与反向代理。
 
@@ -113,7 +113,7 @@ Sticky session 可以通过基于时长的 cookie 或应用控制的 cookie 来�
 
 关于负载均衡与反向代理的较好讨论，可参见：`https://www.nginx.com/resources/glossary/reverse-proxy-vs-load-balancer/`。
 
-**延伸阅读（Further reading）**
+延伸阅读（Further reading）
 
 - `https://www.cloudflare.com/learning/performance/types-of-load-balancing-algorithms/`：对各种负载均衡算法的简短而不错的介绍。
 - `https://rancher.com/load-balancing-in-kubernetes`：一篇介绍 Kubernetes 中负载均衡的好文章。
@@ -233,6 +233,7 @@ Michael T. Nygard 的 *Release It!: Design and Deploy Production-Ready Software,
 图 3.1 中，一个服务同时服务于另外两个服务。若该服务的主机不可用，它将无法再服务任何请求方。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TD
     S1["Service 1"] --> LB["Service 0"]
     S2["Service 2"] --> LB
@@ -246,6 +247,7 @@ flowchart TD
 图 3.2 中，服务的主机被分成多个池，并分别分配给不同请求方。其中一个池中的主机不可用，不会影响其他请求方。这个方法一个显而易见的代价是：如果某些请求方出现流量突增，各池之间无法互相支援。这是我们有意做出的资源分配决策。我们可以按需手动或自动扩缩这些池。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TD
     S1["Service 1"] --> P0["Service 0 - 池 0"]
     S2["Service 2"] --> P1["Service 0 - 池 1"]
@@ -326,6 +328,7 @@ Linearizability 的缺点包括：
 图 3.3 展示了 full mesh 的一个例子。集群里的每台主机都知道其他每台主机的地址，并向所有其他主机广播消息。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 graph TD
     A["Host A"] --- B["Host B"]
     A --- C["Host C"]
@@ -346,6 +349,7 @@ Full mesh 比其他技术更容易实现，但不具备可扩展性。消息数�
 图 3.4 展示了协调服务：它是一个第三方组件，用于选出一个 leader 节点，或一组 leader 节点。引入 leader 可以减少消息数量。其他节点把消息发给 leader，leader 负责做必要处理并返回最终结果。每个节点只需要和自己的 leader 或 leader 集合通信，而每个 leader 负责管理一组节点。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TD
     CS["Coordination Service"]
     N1["Node 1"] --> CS
@@ -371,6 +375,7 @@ flowchart TD
 我们可以使用 Redis 或 Memcached 这样的 distributed cache。参见图 3.5，服务中的各节点可以定期向 origin 发请求获取新数据，然后再向 distributed cache（例如 Redis 这样的内存存储）发请求，以更新缓存数据。这个方案简单、低时延，并且 distributed cache 集群可以独立于我们的服务单独扩缩容。不过，它的请求数量比本节其他方案都多，唯一比它更多的只有 full mesh。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     O["Origin"] --> N1["Node 1"]
     O --> N2["Node 2"]
@@ -403,6 +408,7 @@ Redis 被设计成由受信任环境中的受信任客户端访问：`https://re
 Gossip protocol 的模型来自流行病传播方式。参见图 3.6，每个节点会周期性地或以随机间隔，随机选择另一个节点并与之共享数据。这种方法通过牺牲一致性，换取更低的成本与复杂度。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     A["Node A"] --> B["Node B"]
     B --> C["Node C"]
@@ -419,6 +425,7 @@ Cassandra 使用 gossip protocol 来维护分布式数据分区之间的一致�
 参见图 3.7，随机 leader 选举使用一种简单算法来选出 leader。这个简单算法无法保证“有且仅有一个 leader”，因此可能出现多个 leaders。不过这通常只是小问题，因为每个 leader 仍可与其他所有主机共享数据，因此所有主机（包括所有 leaders）最终都会拥有正确数据。其缺点是：可能会产生重复请求和不必要的网络流量。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TD
     L1["Leader 1"] --> N1["Node 1"]
     L1 --> N2["Node 2"]

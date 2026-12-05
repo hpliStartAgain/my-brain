@@ -32,7 +32,7 @@ aliases: []
 
 ### 1.2 Java 的"一次编写，到处运行"
 
-1995 年 Sun Microsystems 发布 Java 时，提出了一个解决跨平台问题的架构：**在源码和硬件之间插入一层虚拟机（JVM）**。
+1995 年 Sun Microsystems 发布 Java 时，提出了一个解决跨平台问题的架构：在源码和硬件之间插入一层虚拟机（JVM）。
 
 ```
 Java 源码 → javac → .class 字节码 → JVM（平台相关）→ 机器码 → CPU
@@ -42,7 +42,7 @@ Java 源码 → javac → .class 字节码 → JVM（平台相关）→ 机器�
 
 `.class` 字节码是一种**平台中立的中间表示**——它不是 x86 指令，不是 ARM 指令，而是面向一台"虚拟机"的指令集。只要目标平台上有对应的 JVM 实现（Windows JVM、Linux JVM、macOS ARM JVM），同一份 `.class` 字节码文件就可以在任意平台上运行。
 
-这个设计的精妙之处：**跨平台的复杂性被封装在 JVM 中**，而不是让每个应用程序自己处理。JVM 实现者（Oracle、Amazon、Azul 等）负责在每个平台上正确地将字节码翻译为本地机器码，Java 应用开发者只需要面对一套统一的字节码规范。
+这个设计的精妙之处：跨平台的复杂性被封装在 JVM 中，而不是让每个应用程序自己处理。JVM 实现者（Oracle、Amazon、Azul 等）负责在每个平台上正确地将字节码翻译为本地机器码，Java 应用开发者只需要面对一套统一的字节码规范。
 
 ### 1.3 JVM 的三大核心职责
 
@@ -59,7 +59,7 @@ Java 源码 → javac → .class 字节码 → JVM（平台相关）→ 机器�
 
 ### 1.4 与 Go 的对比：另一条跨平台路径
 
-Go 语言同样标榜"跨平台"，但它选择了与 Java 完全不同的技术路线：`go build` 直接生成目标平台的静态链接可执行文件，没有独立的虚拟机进程，没有字节码这一中间表示层。Go 实现跨平台的方式是**工具链内置多套后端代码生成器**（`GOOS`/`GOARCH` 组合），编译期直接决定目标机器码，而不是把这个决定推迟到运行期。
+Go 语言同样标榜"跨平台"，但它选择了与 Java 完全不同的技术路线：`go build` 直接生成目标平台的静态链接可执行文件，没有独立的虚拟机进程，没有字节码这一中间表示层。Go 实现跨平台的方式是工具链内置多套后端代码生成器（`GOOS`/`GOARCH` 组合），编译期直接决定目标机器码，而不是把这个决定推迟到运行期。
 
 这个差异带来的工程后果值得展开：
 
@@ -72,7 +72,7 @@ Go 语言同样标榜"跨平台"，但它选择了与 Java 完全不同的技术
 | 部署产物 | 需要 JVM 运行时环境（或 Native Image 静态化） | 单一静态二进制，天然适合容器化分发 |
 | 动态特性 | 反射、动态代理、运行时类加载、热部署 | 反射能力弱，不支持运行期动态加载新类型 |
 
-这不是"孰优孰劣"的问题，而是**设计目标不同带来的权衡取舍**：Java 用"运行期编译的延迟"换来了"跨平台 + 运行期自适应优化"的能力，Go 用"放弃运行期优化"换来了"启动快、部署简单、心智负担低"。理解这一点后再看后文的 JIT 分层编译（第 6 章）与 GraalVM Native Image（第 9 章），会发现 Java 生态其实也在朝 Go 的部署形态靠拢——这正是 AOT（Ahead-Of-Time）编译在 Java 世界越来越受重视的根本原因。
+这不是"孰优孰劣"的问题，而是设计目标不同带来的权衡取舍：Java 用"运行期编译的延迟"换来了"跨平台 + 运行期自适应优化"的能力，Go 用"放弃运行期优化"换来了"启动快、部署简单、心智负担低"。理解这一点后再看后文的 JIT 分层编译（第 6 章）与 GraalVM Native Image（第 9 章），会发现 Java 生态其实也在朝 Go 的部署形态靠拢——这正是 AOT（Ahead-Of-Time）编译在 Java 世界越来越受重视的根本原因。
 
 ---
 
@@ -82,19 +82,19 @@ Go 语言同样标榜"跨平台"，但它选择了与 Java 完全不同的技术
 
 当你执行 `javac HelloWorld.java` 时，Java 前端编译器（`javac`）执行了以下阶段：
 
-**词法分析（Lexical Analysis）**：将源码文本分割为一系列 Token（关键字 `public`、标识符 `HelloWorld`、字面量 `"Hello, World!"`、分隔符 `{}`、`;` 等）。
+词法分析（Lexical Analysis）：将源码文本分割为一系列 Token（关键字 `public`、标识符 `HelloWorld`、字面量 `"Hello, World!"`、分隔符 `{}`、`;` 等）。
 
-**语法分析（Parsing）**：将 Token 流构建为**抽象语法树（AST, Abstract Syntax Tree）**。AST 是源码结构的树状表示，每个节点代表一个语法结构（类声明、方法声明、方法调用、运算表达式等）。
+语法分析（Parsing）：将 Token 流构建为抽象语法树（AST, Abstract Syntax Tree）。AST 是源码结构的树状表示，每个节点代表一个语法结构（类声明、方法声明、方法调用、运算表达式等）。
 
-**语义分析（Semantic Analysis）**：包括符号解析（将变量名绑定到对应的声明）、类型检查（加法的两个操作数是否兼容）、常量折叠（`1 + 2` 在编译期直接变成 `3`）。
+语义分析（Semantic Analysis）：包括符号解析（将变量名绑定到对应的声明）、类型检查（加法的两个操作数是否兼容）、常量折叠（`1 + 2` 在编译期直接变成 `3`）。
 
-**语法糖脱糖（Desugaring）**：Java 的很多语法糖在这里被展开为等价的基础形式。例如：
+语法糖脱糖（Desugaring）：Java 的很多语法糖在这里被展开为等价的基础形式。例如：
 - `for-each` 循环 → `Iterator` 遍历
 - 自动装箱/拆箱 → `Integer.valueOf()`/`Integer.intValue()`
 - 泛型类型参数 → 类型擦除（`List<String>` → `List`）+ 插入类型转换强制转型
 - Lambda → 匿名内部类（JDK 7 之前）或 `invokedynamic`（JDK 8+）
 
-**字节码生成（Bytecode Generation）**：将处理后的 AST 生成 `.class` 文件。
+字节码生成（Bytecode Generation）：将处理后的 AST 生成 `.class` 文件。
 
 ### 2.2 Lambda 脱糖的特殊路径：为什么不是简单变成匿名内部类
 
@@ -102,7 +102,7 @@ Lambda 表达式是脱糖阶段里最容易被误解的一个例子，值得单�
 
 在 JDK 8 引入 Lambda 之初，一个直觉的实现方式是：把 `Runnable r = () -> System.out.println("hi");` 直接脱糖为一个匿名内部类 `new Runnable() { public void run() { ... } }`。这也是 JDK 7 及更早版本模拟"类似 Lambda 效果"时唯一能用的手段。但这个方案有两个明显缺陷：**类爆炸**（每一处 Lambda 都需要在编译期生成一个独立的 `.class` 文件，大型项目里 Lambda 数量可能是方法数量的数倍）；**缺乏灵活性**（一旦生成为具体类文件，运行期无法再更换实现策略，比如根据是否已有等价 Lambda 做去重缓存）。
 
-Java 团队因此选择了另一条路：`javac` 只把 Lambda 体本身编译为当前类的一个**私有合成方法**（`private static synthetic lambda$main$0` 之类的命名），然后在调用处插入一条 **`invokedynamic`** 指令，把"如何把这个方法适配成目标函数式接口的实例"这件事，**推迟到类加载后的第一次调用时**，由 JVM 运行期通过 `LambdaMetafactory` 动态生成适配类并缓存。用 `javap -c` 反编译含 Lambda 的类可以看到：
+Java 团队因此选择了另一条路：`javac` 只把 Lambda 体本身编译为当前类的一个**私有合成方法**（`private static synthetic lambda$main$0` 之类的命名），然后在调用处插入一条 `invokedynamic` 指令，把"如何把这个方法适配成目标函数式接口的实例"这件事，推迟到类加载后的第一次调用时，由 JVM 运行期通过 `LambdaMetafactory` 动态生成适配类并缓存。用 `javap -c` 反编译含 Lambda 的类可以看到：
 
 ```
 private static void lambda$main$0();
@@ -127,7 +127,7 @@ public static void main(java.lang.String[]);
 
 原因在于：`javac` 在编译时没有程序运行时的信息——它不知道哪些代码会被频繁执行，不知道实际的对象类型（多态调用的真实目标是哪个子类实现），不知道运行时的内存布局，也不知道某个分支在生产流量下走"true"还是"false"的概率分布。这些信息只有在程序实际运行时才能获得。
 
-真正激进的优化（内联、逃逸分析、循环展开、死代码消除、基于分支概率的代码布局）都在 **JIT 编译器（C1/C2）** 中完成，因为那时 JVM 拥有完整的运行时信息。这也是为什么反编译一个 Java 项目的 `.class` 文件，看到的字节码往往"平淡无奇"——几乎所有的性能魔法都发生在后面执行引擎那一层，而不是编译阶段。
+真正激进的优化（内联、逃逸分析、循环展开、死代码消除、基于分支概率的代码布局）都在 JIT 编译器（C1/C2） 中完成，因为那时 JVM 拥有完整的运行时信息。这也是为什么反编译一个 Java 项目的 `.class` 文件，看到的字节码往往"平淡无奇"——几乎所有的性能魔法都发生在后面执行引擎那一层，而不是编译阶段。
 
 > [!warning] 生产避坑：不要用 javac 字节码的"朴素程度"评估性能
 > 很多工程师用 `javap -c` 看到某段代码生成的字节码里有冗余的局部变量、看似多余的类型转换指令，就断定这段代码性能差，进而做手工"优化"（比如手动把多层嵌套调用摊平）。这是一个典型误区：`javac` 生成的字节码是否精简，与该方法最终的机器码性能几乎无关，因为 C2 编译器会在内联后对整个调用树重新做寄存器分配、常量传播和死代码消除。真正值得关注的性能问题，应该用 JFR（JDK Flight Recorder）或 `async-profiler` 观测运行期的真实热点，而不是靠读字节码"猜"性能。
@@ -174,28 +174,28 @@ public static void main(java.lang.String[]);
 
 Class 文件由以下几部分构成（按顺序）：
 
-**魔数（Magic Number）**：`0xCAFEBABE`——4 字节固定值，用于让 JVM 快速确认这是合法的 Class 文件（而不是随机的二进制文件）。
+魔数（Magic Number）：`0xCAFEBABE`——4 字节固定值，用于让 JVM 快速确认这是合法的 Class 文件（而不是随机的二进制文件）。
 
 > [!info] 为什么是 CAFEBABE？
 > 这是 James Gosling（Java 之父）的幽默之作：在 Java 之前，他的团队曾在旧金山一家名叫 "Cafe Dead" 的餐厅开会（后来改名 "Cafe Byte"），而 "Babe" 是 Grateful Dead 乐队相关的俚语。CAFE + BABE = 咖啡馆的宝贝，恰好也暗合了 Java 与咖啡的联系。
 
 **版本号**：`minor_version`（次版本） + `major_version`（主版本）。主版本号对应 JDK 版本（45=JDK 1.0，52=JDK 8，61=JDK 17，65=JDK 21）。JVM 会拒绝加载高于自身支持版本的 Class 文件，这是 `java.lang.UnsupportedClassVersionError` 的根源。
 
-**常量池（Constant Pool）**：Class 文件中最重要的数据结构，包含字符串字面量、类名、字段名、方法名、方法描述符等。字节码指令通过常量池索引（`#7`、`#10`）引用这些符号，而不是直接嵌入字符串——这大幅减小了 Class 文件体积，也是符号引用（Symbolic Reference）的存储位置。
+常量池（Constant Pool）：Class 文件中最重要的数据结构，包含字符串字面量、类名、字段名、方法名、方法描述符等。字节码指令通过常量池索引（`#7`、`#10`）引用这些符号，而不是直接嵌入字符串——这大幅减小了 Class 文件体积，也是符号引用（Symbolic Reference）的存储位置。
 
-**访问标志（Access Flags）**：标记类/接口的修饰符（`public`、`final`、`abstract`、`interface` 等）。
+访问标志（Access Flags）：标记类/接口的修饰符（`public`、`final`、`abstract`、`interface` 等）。
 
 **字段表（Fields）**：描述类中所有字段（名称、类型、访问标志）。
 
 **方法表（Methods）**：描述类中所有方法，每个方法包含 `Code` 属性——这就是方法对应的字节码序列。
 
-**属性表（Attributes）**：附加信息，包括 `LineNumberTable`（字节码偏移量到源码行号的映射，用于异常栈跟踪）、`LocalVariableTable`（局部变量名，用于调试）、`StackMapTable`（JDK 6+ 的字节码验证优化）等。
+属性表（Attributes）：附加信息，包括 `LineNumberTable`（字节码偏移量到源码行号的映射，用于异常栈跟踪）、`LocalVariableTable`（局部变量名，用于调试）、`StackMapTable`（JDK 6+ 的字节码验证优化）等。
 
 ### 3.3 常量池为什么这样设计：符号引用的工程意义
 
-常量池表面上只是一个"存字符串的地方"，但它承载着 Class 文件格式最核心的设计决策：**类、字段、方法在字节码指令中只以常量池索引的形式出现，从不直接内嵌完整的限定名字符串**。这个设计不是为了省几个字节，而是解决了两个更本质的问题。
+常量池表面上只是一个"存字符串的地方"，但它承载着 Class 文件格式最核心的设计决策：类、字段、方法在字节码指令中只以常量池索引的形式出现，从不直接内嵌完整的限定名字符串。这个设计不是为了省几个字节，而是解决了两个更本质的问题。
 
-第一个问题是**编译期与运行期的解耦**。`javac` 编译 `HelloWorld.java` 时，`System`、`PrintStream` 这些类可能还没有被加载，甚至它们的实际内存地址在编译期根本不存在（地址是运行期才分配的）。如果字节码里直接写死内存地址，这份 `.class` 文件就无法在任意一次 JVM 启动之间复用。常量池里存的是**符号引用**（Symbolic Reference）——用字符串描述"我需要一个名叫 `java/io/PrintStream` 的类，它有一个签名为 `(Ljava/lang/String;)V` 的 `println` 方法"，而不是这个方法实际的入口地址。只有在类加载的**解析（Resolution）**阶段（详见第 4 章），JVM 才会把这些符号引用替换为**直接引用**（Direct Reference，即指向方法区中方法元数据的指针或偏移量）。
+第一个问题是**编译期与运行期的解耦**。`javac` 编译 `HelloWorld.java` 时，`System`、`PrintStream` 这些类可能还没有被加载，甚至它们的实际内存地址在编译期根本不存在（地址是运行期才分配的）。如果字节码里直接写死内存地址，这份 `.class` 文件就无法在任意一次 JVM 启动之间复用。常量池里存的是**符号引用**（Symbolic Reference）——用字符串描述"我需要一个名叫 `java/io/PrintStream` 的类，它有一个签名为 `(Ljava/lang/String;)V` 的 `println` 方法"，而不是这个方法实际的入口地址。只有在类加载的解析（Resolution）阶段（详见第 4 章），JVM 才会把这些符号引用替换为**直接引用**（Direct Reference，即指向方法区中方法元数据的指针或偏移量）。
 
 第二个问题是**字节码的紧凑性与去重**。一个类中如果有十次调用同一个方法，字节码指令只需要十次引用同一个常量池索引（比如都写 `#10`），常量池本身只存一份完整的方法描述符字符串。这对包含大量重复符号引用的大型类（尤其是生成的代理类、Lambda 相关的合成类）而言，是显著的空间优化。
 
@@ -213,7 +213,7 @@ Class 文件由以下几部分构成（按顺序）：
 | JDK 21 | 65 | Record 相关属性进一步稳定；模式匹配（Pattern Matching for switch）引入新的字节码序列支持 |
 
 > [!warning] 生产避坑：`--release` 与 `-source`/`-target` 不是一回事
-> 用 `javac -source 8 -target 8` 编译，只保证生成的字节码版本号是 JDK 8 对应值，但**编译时仍然会链接当前 JDK 的标准库**（比如可能误用了 JDK 11 才有的 API，编译不报错，运行期才 `NoSuchMethodError`）。正确做法是使用 `javac --release 8`，它会强制使用对应版本的 API 签名文件（`ct.sym`）做编译期校验，从根源上避免这类版本不匹配问题——这是多版本兼容发布场景（尤其是给老版本 JDK 用户提供兼容 JAR）中最容易被忽视的一个坑。
+> 用 `javac -source 8 -target 8` 编译，只保证生成的字节码版本号是 JDK 8 对应值，但编译时仍然会链接当前 JDK 的标准库（比如可能误用了 JDK 11 才有的 API，编译不报错，运行期才 `NoSuchMethodError`）。正确做法是使用 `javac --release 8`，它会强制使用对应版本的 API 签名文件（`ct.sym`）做编译期校验，从根源上避免这类版本不匹配问题——这是多版本兼容发布场景（尤其是给老版本 JDK 用户提供兼容 JAR）中最容易被忽视的一个坑。
 
 ---
 
@@ -221,7 +221,7 @@ Class 文件由以下几部分构成（按顺序）：
 
 ### 4.1 类加载的五个阶段
 
-JVM 不会在启动时把所有类都加载到内存——它采用**懒加载（Lazy Loading）** 策略：只在第一次使用某个类时才加载它。
+JVM 不会在启动时把所有类都加载到内存——它采用懒加载（Lazy Loading） 策略：只在第一次使用某个类时才加载它。
 
 一个类从 `.class` 文件到可以被程序使用，要经历五个阶段：
 
@@ -231,17 +231,17 @@ JVM 不会在启动时把所有类都加载到内存——它采用**懒加载�
 
 **加载（Loading）**：通过类加载器（ClassLoader）将 `.class` 文件的字节流读入内存，在**方法区**中创建对应的 `Class` 对象（`java.lang.Class` 实例），并在**堆**中创建一个代表这个类型的 `Class` 对象供反射使用。
 
-**验证（Verification）**：检查字节码是否符合 JVM 规范，防止恶意字节码破坏 JVM。包括：
+验证（Verification）：检查字节码是否符合 JVM 规范，防止恶意字节码破坏 JVM。包括：
 - 文件格式验证（魔数、版本号、常量池格式）
 - 元数据验证（父类是否存在、是否继承了 `final` 类、接口方法是否都有实现）
 - 字节码验证（操作数栈类型合法性、跳转指令目标合法性）
 - 符号引用验证（引用的类、字段、方法是否实际存在）
 
-**准备（Preparation）**：为类的**静态变量**分配内存，并设置初始零值（`int` → 0，`boolean` → false，`Object` → null）。注意：这里设置的是零值，不是代码中写的初始值。`public static int value = 100` 在准备阶段 `value` 是 0，`100` 在初始化阶段才赋上。
+准备（Preparation）：为类的**静态变量**分配内存，并设置初始零值（`int` → 0，`boolean` → false，`Object` → null）。注意：这里设置的是零值，不是代码中写的初始值。`public static int value = 100` 在准备阶段 `value` 是 0，`100` 在初始化阶段才赋上。
 
-**解析（Resolution）**：将常量池中的**符号引用**替换为**直接引用**。符号引用是字符串形式的（`java/lang/String`），直接引用是 JVM 内部的指针/偏移量。解析的目标是类、接口、字段、方法。
+解析（Resolution）：将常量池中的**符号引用**替换为**直接引用**。符号引用是字符串形式的（`java/lang/String`），直接引用是 JVM 内部的指针/偏移量。解析的目标是类、接口、字段、方法。
 
-**初始化（Initialization）**：执行类的 `<clinit>()` 方法（由 `javac` 将所有静态变量赋值语句和静态代码块合并生成），这里静态变量才被赋予真正的初始值。
+初始化（Initialization）：执行类的 `<clinit>()` 方法（由 `javac` 将所有静态变量赋值语句和静态代码块合并生成），这里静态变量才被赋予真正的初始值。
 
 ### 4.1.1 主动引用与被动引用：什么时候才会真正触发初始化
 
@@ -254,7 +254,7 @@ JVM 不会在启动时把所有类都加载到内存——它采用**懒加载�
 
 ### 4.2 双亲委派模型
 
-Java 的类加载器构成一个层次结构，采用**双亲委派模型（Parent Delegation Model）**：
+Java 的类加载器构成一个层次结构，采用双亲委派模型（Parent Delegation Model）：
 
 ```
 Bootstrap ClassLoader（启动类加载器）
@@ -273,7 +273,7 @@ Application ClassLoader（应用程序类加载器）
 不这样设计会有什么后果？如果没有双亲委派、允许应用程序类加载器优先加载，那么一个恶意的第三方 JAR 完全可以在自己的 classpath 里放一个自定义的 `java.lang.String`，篡改字符串的行为，进而攻击整个 JVM 内运行的其他代码——这是双亲委派最初被设计出来时（面向 Applet 沙箱场景）要防范的核心安全风险。双亲委派把"核心类的加载权"锁定在信任链的顶端（Bootstrap ClassLoader，只从 `$JAVA_HOME/lib` 等受信任路径加载），从根本上堵住了这类攻击面。
 
 > [!info] 核心概念：Class 对象的身份由 `(全限定名, ClassLoader)` 二元组决定
-> JVM 判断两个 `Class` 对象是否代表"同一个类"，不只看类名，还要看加载它的 `ClassLoader` 实例是否相同。这意味着同一份 `.class` 字节码，被两个不同的类加载器分别加载后，会得到两个**互不相等、无法相互类型转换**的 `Class` 对象——即使类名完全一致，`instanceof` 判断也会失败，抛出令人费解的 `ClassCastException: com.foo.Bar cannot be cast to com.foo.Bar`（看起来像同一个类却转换失败）。这正是 Tomcat 为每个 Web 应用配备独立类加载器、实现"应用间类隔离"的底层原理，具体机制在 [[10 类加载机制——双亲委派模型与打破它的场景]] 中有完整展开。
+> JVM 判断两个 `Class` 对象是否代表"同一个类"，不只看类名，还要看加载它的 `ClassLoader` 实例是否相同。这意味着同一份 `.class` 字节码，被两个不同的类加载器分别加载后，会得到两个互不相等、无法相互类型转换的 `Class` 对象——即使类名完全一致，`instanceof` 判断也会失败，抛出令人费解的 `ClassCastException: com.foo.Bar cannot be cast to com.foo.Bar`（看起来像同一个类却转换失败）。这正是 Tomcat 为每个 Web 应用配备独立类加载器、实现"应用间类隔离"的底层原理，具体机制在 [[10 类加载机制——双亲委派模型与打破它的场景]] 中有完整展开。
 
 > [!warning] 生产避坑：双亲委派并非不可打破，但打破需要理由
 > JDBC 驱动加载（`DriverManager` 由 Bootstrap 加载，却需要加载 Application ClassLoader 路径下的第三方驱动实现类）、JNDI、OSGi 模块化、Tomcat 的 Web 应用隔离，都是需要主动"打破"双亲委派的典型场景，通常借助**线程上下文类加载器**（Thread Context ClassLoader）实现——由子加载器反向委托父加载器去调用子加载器完成加载。滥用打破双亲委派（比如业务代码里手写 `ClassLoader` 去绕过双亲委派"抢跑"加载核心类）容易引发类版本冲突、内存泄漏（自定义 ClassLoader 未被正确回收会导致方法区/元空间对应的类元数据无法卸载），这也是很多容器化环境里"重复部署几次后 Metaspace 持续增长"故障的根源之一，第 5 章会继续讨论元空间的这类风险。
@@ -285,7 +285,7 @@ Application ClassLoader（应用程序类加载器）
 JVM 在运行时将内存划分为若干区域（对应 JVM 规范的 "Run-Time Data Areas"），每个区域有各自的用途和生命周期：
 
 ```mermaid
-%%{init: {'theme': 'dark', 'themeVariables': {'primaryColor': '#6272a4', 'primaryTextColor': '#f8f8f2', 'primaryBorderColor': '#bd93f9', 'lineColor': '#ff79c6', 'secondaryColor': '#44475a', 'tertiaryColor': '#282a36'}}}%%
+%%{init: {'theme': 'dracula', 'themeVariables': {'primaryColor': '#6272a4', 'primaryTextColor': '#f8f8f2', 'primaryBorderColor': '#bd93f9', 'lineColor': '#ff79c6', 'secondaryColor': '#44475a', 'tertiaryColor': '#282a36'}}}%%
 graph TD
     subgraph "线程共享区域"
         HEAP["堆（Heap）\n对象实例 / 数组"]
@@ -308,9 +308,9 @@ graph TD
     class PC,STACK,NATIVE private
 ```
 
-**程序计数器（PC Register）**：记录当前线程正在执行的字节码指令的地址。是 JVM 中唯一不会发生 OutOfMemoryError 的区域。执行本地（native）方法时，PC 为 undefined（因为本地代码不是字节码）。
+程序计数器（PC Register）：记录当前线程正在执行的字节码指令的地址。是 JVM 中唯一不会发生 OutOfMemoryError 的区域。执行本地（native）方法时，PC 为 undefined（因为本地代码不是字节码）。
 
-**虚拟机栈（JVM Stack）**：每个方法调用时创建一个**栈帧（Stack Frame）**，方法返回时栈帧出栈。栈帧包含：
+虚拟机栈（JVM Stack）：每个方法调用时创建一个栈帧（Stack Frame），方法返回时栈帧出栈。栈帧包含：
 - **局部变量表**：存储方法参数和局部变量
 - **操作数栈**：字节码指令的计算"草稿纸"（JVM 是基于栈的虚拟机）
 - **动态链接**：指向当前方法所属类的运行时常量池引用
@@ -318,7 +318,7 @@ graph TD
 
 **堆（Heap）**：JVM 中最大的内存区域，**所有对象实例和数组**都在这里分配。GC 管理的就是这块区域。分为**新生代**（Young Generation：Eden + S0 + S1）和**老年代**（Old Generation）。
 
-**方法区（元空间）**：存储已被加载的**类型信息**（类名、父类、接口列表、字段描述符、方法字节码、运行时常量池等）。JDK 8 之前叫**永久代（PermGen）**，位于 JVM 堆内；JDK 8 开始改为**元空间（Metaspace）**，存储在本地内存（Native Memory），由操作系统管理，彻底消除了 `java.lang.OutOfMemoryError: PermGen space`。
+**方法区（元空间）**：存储已被加载的**类型信息**（类名、父类、接口列表、字段描述符、方法字节码、运行时常量池等）。JDK 8 之前叫**永久代（PermGen）**，位于 JVM 堆内；JDK 8 开始改为元空间（Metaspace），存储在本地内存（Native Memory），由操作系统管理，彻底消除了 `java.lang.OutOfMemoryError: PermGen space`。
 
 ### 5.1 为什么方法区要从堆里搬到本地内存
 
@@ -349,11 +349,11 @@ HotSpot 团队的解法是把类元数据挪到操作系统直接管理的本地
 
 字节码进入执行引擎后，有两种执行方式：
 
-**解释执行（Interpreter）**：将字节码指令逐条翻译为机器码并立即执行。启动快（无需等待编译），但每次执行都需要翻译，性能较低（约为 C 代码的 1/10 到 1/5）。
+解释执行（Interpreter）：将字节码指令逐条翻译为机器码并立即执行。启动快（无需等待编译），但每次执行都需要翻译，性能较低（约为 C 代码的 1/10 到 1/5）。
 
-**JIT 编译执行（Just-In-Time Compilation）**：将热点方法的整个字节码编译为本地机器码缓存起来，后续调用直接执行机器码。编译有启动延迟（"预热期"），但一旦完成，性能与静态编译代码相当。
+JIT 编译执行（Just-In-Time Compilation）：将热点方法的整个字节码编译为本地机器码缓存起来，后续调用直接执行机器码。编译有启动延迟（"预热期"），但一旦完成，性能与静态编译代码相当。
 
-HotSpot VM 采用**分层编译（Tiered Compilation，JDK 8 起默认）**策略，综合两者优点：
+HotSpot VM 采用分层编译（Tiered Compilation，JDK 8 起默认）策略，综合两者优点：
 
 ```
 Level 0: 解释器         → 解释执行，收集基础计数统计
@@ -367,12 +367,12 @@ Level 4: C2            → 基于 profile 的深度优化编译（最终目标�
 
 ### 6.2 C1 与 C2 的分工
 
-**C1 编译器（Client Compiler）**：
+C1 编译器（Client Compiler）：
 - 编译速度快（适合快速让方法"比解释快"）
 - 优化相对保守：方法内联、常量折叠、基本死代码消除
 - 输出含有 profile 桩的机器码（用于收集运行时统计）
 
-**C2 编译器（Server Compiler）**：
+C2 编译器（Server Compiler）：
 - 编译速度慢，但优化深度远超 C1
 - 核心优化：**逃逸分析**（Escape Analysis）→ 栈上分配 + 标量替换 + 锁消除；**内联缓存**（Inline Cache）+ 虚方法去虚化；**循环展开**；**向量化**（SIMD）
 
@@ -382,17 +382,17 @@ C1 与 C2 的分工不是"两个平行的编译器各挑一部分方法编译"�
 
 JVM 通过两个计数器来判断一个方法是否"热"：
 
-**方法调用计数器（Invocation Counter）**：每次方法被调用时 +1，超过阈值（`-XX:CompileThreshold`，默认 10000 次）触发 JIT 编译请求。
+方法调用计数器（Invocation Counter）：每次方法被调用时 +1，超过阈值（`-XX:CompileThreshold`，默认 10000 次）触发 JIT 编译请求。
 
-**回边计数器（Back-Edge Counter）**：在方法内部，每执行一次循环回跳（loop back-edge）时 +1，用于触发**OSR（On-Stack Replacement）编译**——对于一个正在解释执行的循环，JIT 可以将其在循环进行到一半时"替换"为编译版本，不需要等下次调用。
+回边计数器（Back-Edge Counter）：在方法内部，每执行一次循环回跳（loop back-edge）时 +1，用于触发OSR（On-Stack Replacement）编译——对于一个正在解释执行的循环，JIT 可以将其在循环进行到一半时"替换"为编译版本，不需要等下次调用。
 
-回边计数器存在的必要性在于：如果只有方法调用计数器，一个"只被调用一次但内部循环执行了几百万次"的方法（典型如启动阶段的批处理任务、单次调用但循环体巨大的数据处理逻辑）永远不会被判定为热点，因为方法调用计数器只在方法入口 +1 一次。回边计数器让 JVM 能够识别"方法本身冷、但循环体极热"这种场景，并且允许 JIT 在**不等待方法返回、不等待下一次调用**的情况下，直接把当前正在执行的这次调用从解释执行"平滑替换"为已编译的机器码继续执行——这正是 OSR 名字里"On-Stack"的含义：替换发生在当前调用栈还未退出的情况下。
+回边计数器存在的必要性在于：如果只有方法调用计数器，一个"只被调用一次但内部循环执行了几百万次"的方法（典型如启动阶段的批处理任务、单次调用但循环体巨大的数据处理逻辑）永远不会被判定为热点，因为方法调用计数器只在方法入口 +1 一次。回边计数器让 JVM 能够识别"方法本身冷、但循环体极热"这种场景，并且允许 JIT 在不等待方法返回、不等待下一次调用的情况下，直接把当前正在执行的这次调用从解释执行"平滑替换"为已编译的机器码继续执行——这正是 OSR 名字里"On-Stack"的含义：替换发生在当前调用栈还未退出的情况下。
 
 ### 6.4 逃逸分析与去虚化：C2 优化效果最显著的两把武器
 
-**逃逸分析（Escape Analysis）**判断一个对象的引用是否会"逃出"当前方法或线程的作用域。如果编译器能证明一个对象既不会被其他方法持有引用（未发生方法逃逸），也不会被其他线程访问（未发生线程逃逸），就可以对它做三类激进优化：**栈上分配**（对象直接分配在栈帧里，随栈帧一起回收，完全绕开堆和 GC）；**标量替换**（Scalar Replacement，把对象拆解为若干个基本类型的局部变量，对象这个"整体"甚至可能都不存在，直接消除分配行为）；**锁消除**（如果一个 `synchronized` 锁的对象被证明不会被其他线程访问，锁操作可以直接去掉，因为不存在竞争）。这三项优化在大量创建短生命周期小对象的场景（如高频的 DTO 转换、Stream 链式调用中间对象）中效果显著，能大幅降低 GC 压力——这也是很多人误以为"Java 里所有对象都必须在堆上分配"这一陈旧结论，在现代 JVM 上已经不完全准确的原因。逃逸分析与标量替换的判定条件、局限（多态调用、反射、大对象超过内联深度阈值时逃逸分析失效）在 [[12 JIT 编译与逃逸分析——从解释执行到本地代码]] 中有完整的源码级剖析。
+逃逸分析（Escape Analysis）判断一个对象的引用是否会"逃出"当前方法或线程的作用域。如果编译器能证明一个对象既不会被其他方法持有引用（未发生方法逃逸），也不会被其他线程访问（未发生线程逃逸），就可以对它做三类激进优化：**栈上分配**（对象直接分配在栈帧里，随栈帧一起回收，完全绕开堆和 GC）；**标量替换**（Scalar Replacement，把对象拆解为若干个基本类型的局部变量，对象这个"整体"甚至可能都不存在，直接消除分配行为）；**锁消除**（如果一个 `synchronized` 锁的对象被证明不会被其他线程访问，锁操作可以直接去掉，因为不存在竞争）。这三项优化在大量创建短生命周期小对象的场景（如高频的 DTO 转换、Stream 链式调用中间对象）中效果显著，能大幅降低 GC 压力——这也是很多人误以为"Java 里所有对象都必须在堆上分配"这一陈旧结论，在现代 JVM 上已经不完全准确的原因。逃逸分析与标量替换的判定条件、局限（多态调用、反射、大对象超过内联深度阈值时逃逸分析失效）在 [[12 JIT 编译与逃逸分析——从解释执行到本地代码]] 中有完整的源码级剖析。
 
-**去虚化（Devirtualization）**针对 Java 中大量存在的虚方法调用（多态调用在运行期才能确定实际目标方法）。C2 通过**内联缓存（Inline Cache）**先假设调用点只会遇到一种具体类型（Monomorphic），生成一段"类型检查通过则直接跳转到具体实现"的高速路径；如果实际观测到调用点确实只有一种类型出现过，C2 甚至可以进一步把这个虚调用直接内联展开为具体方法体（彻底消除虚调用的间接跳转开销）。这类基于运行期观测做的"激进假设"优化，一旦假设被打破（比如后续出现了第二种实现类型），JVM 必须执行**逆优化（Deoptimization）**——退回解释执行重新收集 profile，这个过程有实际的性能代价。
+去虚化（Devirtualization）针对 Java 中大量存在的虚方法调用（多态调用在运行期才能确定实际目标方法）。C2 通过内联缓存（Inline Cache）先假设调用点只会遇到一种具体类型（Monomorphic），生成一段"类型检查通过则直接跳转到具体实现"的高速路径；如果实际观测到调用点确实只有一种类型出现过，C2 甚至可以进一步把这个虚调用直接内联展开为具体方法体（彻底消除虚调用的间接跳转开销）。这类基于运行期观测做的"激进假设"优化，一旦假设被打破（比如后续出现了第二种实现类型），JVM 必须执行逆优化（Deoptimization）——退回解释执行重新收集 profile，这个过程有实际的性能代价。
 
 > [!warning] 生产避坑：接口的实现类数量会显著影响 JIT 优化效果
 > 一个被高频调用的接口方法，如果运行期只存在一到两个实现类（Monomorphic/Bipolymorphic），内联缓存命中率高，去虚化和内联效果好；一旦实现类数量达到三个以上（Megamorphic），内联缓存退化为查表分发，C2 通常放弃内联优化，性能会出现台阶式下降。这是"面向接口编程"在追求可扩展性与追求极致性能之间的一个真实权衡点——策略模式、责任链模式等设计模式如果在热路径上引入了过多实现类，需要额外关注这类"多态膨胀"对 JIT 优化效果的影响，详见 [[Java/OOP设计模式/00 专栏导览|OOP 设计模式]] 专栏中对应模式的性能讨论。
@@ -416,9 +416,9 @@ GC 自动处理这些问题，代价是：不确定的暂停（Stop-The-World）
 
 现代 GC 的设计基于两个分代假说：
 
-**弱分代假说（Weak Generational Hypothesis）**：大多数对象生命周期极短（"朝生暮死"），只有少数对象能存活很长时间。统计数据表明，超过 95% 的对象在第一次 GC 前就死亡。
+弱分代假说（Weak Generational Hypothesis）：大多数对象生命周期极短（"朝生暮死"），只有少数对象能存活很长时间。统计数据表明，超过 95% 的对象在第一次 GC 前就死亡。
 
-**强分代假说（Strong Generational Hypothesis）**：经历过越多次 GC 仍然存活的对象，未来也越可能继续存活（越"老"越难死）。
+强分代假说（Strong Generational Hypothesis）：经历过越多次 GC 仍然存活的对象，未来也越可能继续存活（越"老"越难死）。
 
 基于这两个假说，JVM 将堆划分为新生代和老年代，分别采用不同的回收策略：
 
@@ -434,7 +434,7 @@ GC 自动处理这些问题，代价是：不确定的暂停（Stop-The-World）
 
 **Minor GC**（Young GC）：只回收新生代，频率高，停顿短（通常几毫秒到几十毫秒）。
 
-**Major GC / Full GC**：回收老年代（或整个堆），频率低，停顿长（可能几百毫秒到数秒）。Full GC 是性能调优的重点关注对象。
+Major GC / Full GC：回收老年代（或整个堆），频率低，停顿长（可能几百毫秒到数秒）。Full GC 是性能调优的重点关注对象。
 
 ### 7.3 GC 收集器家族一览
 
@@ -449,13 +449,13 @@ Serial Old   →    Parallel Old       →    ZGC (JDK 11+)
 STW = Stop-The-World（全线暂停）
 ```
 
-- **Serial/Serial Old**：单线程 STW，适合客户端小应用
-- **Parallel Scavenge/Old**：多线程并行 STW，吞吐量优先
+- Serial/Serial Old：单线程 STW，适合客户端小应用
+- Parallel Scavenge/Old：多线程并行 STW，吞吐量优先
 - **CMS**：并发标记减少停顿，但碎片化严重，JDK 9 废弃
 - **G1**：Region 化堆，可预测停顿，JDK 9+ 默认
-- **ZGC/Shenandoah**：亚毫秒停顿目标，并发转移，延迟敏感型场景
+- ZGC/Shenandoah：亚毫秒停顿目标，并发转移，延迟敏感型场景
 
-这条演进路线背后有一条清晰的主线：GC 算法始终在"降低 STW 停顿"与"控制吞吐量/实现复杂度损耗"之间寻找新的平衡点。CMS 是第一次尝试把标记阶段挪到与用户线程并发执行，但它的整理（Compact）阶段仍然是 STW 的，且并发标记依赖的写屏障和"增量更新"策略会产生浮动垃圾，长期运行下碎片化问题最终导致它在 JDK 9 被标记废弃、JDK 14 移除。G1 把堆划分为大量等大小的 Region，用"停顿预测模型"（基于历史回收耗时的衰减平均值）主动挑选一组 Region 做"混合回收"（Mixed GC），第一次把"停顿时间目标"（`-XX:MaxGCPauseMillis`）作为可配置的调优目标而不是被动接受。ZGC 与 Shenandoah 则更进一步，把**转移（Evacuation，即移动对象到新地址）**这个传统认为必须 STW 的阶段也做成了并发的——ZGC 靠**着色指针（Colored Pointer）**+ **读屏障（Load Barrier）**，Shenandoah 靠 **Brooks 转发指针** + 写屏障，路线不同但目标一致：把 STW 时间从"和堆大小/存活对象数量成正比"降低到"和 GC Roots 数量成正比"，从而实现与堆大小基本无关的亚毫秒级停顿。这条主线的详细算法原理和三色标记法的具体实现，在 [[05 垃圾回收算法——标记清除、复制、标记整理与分代假说]] 与 [[07 G1 收集器——Region 化内存与混合回收]]、[[08 ZGC——亚毫秒停顿的着色指针与读屏障]]、[[09 Shenandoah——与 ZGC 殊途同归的并发压缩]] 中逐篇展开。
+这条演进路线背后有一条清晰的主线：GC 算法始终在"降低 STW 停顿"与"控制吞吐量/实现复杂度损耗"之间寻找新的平衡点。CMS 是第一次尝试把标记阶段挪到与用户线程并发执行，但它的整理（Compact）阶段仍然是 STW 的，且并发标记依赖的写屏障和"增量更新"策略会产生浮动垃圾，长期运行下碎片化问题最终导致它在 JDK 9 被标记废弃、JDK 14 移除。G1 把堆划分为大量等大小的 Region，用"停顿预测模型"（基于历史回收耗时的衰减平均值）主动挑选一组 Region 做"混合回收"（Mixed GC），第一次把"停顿时间目标"（`-XX:MaxGCPauseMillis`）作为可配置的调优目标而不是被动接受。ZGC 与 Shenandoah 则更进一步，把转移（Evacuation，即移动对象到新地址）这个传统认为必须 STW 的阶段也做成了并发的——ZGC 靠着色指针（Colored Pointer）+ 读屏障（Load Barrier），Shenandoah 靠 **Brooks 转发指针** + 写屏障，路线不同但目标一致：把 STW 时间从"和堆大小/存活对象数量成正比"降低到"和 GC Roots 数量成正比"，从而实现与堆大小基本无关的亚毫秒级停顿。这条主线的详细算法原理和三色标记法的具体实现，在 [[05 垃圾回收算法——标记清除、复制、标记整理与分代假说]] 与 [[07 G1 收集器——Region 化内存与混合回收]]、[[08 ZGC——亚毫秒停顿的着色指针与读屏障]]、[[09 Shenandoah——与 ZGC 殊途同归的并发压缩]] 中逐篇展开。
 
 ### 7.4 GC 收集器的默认值演进：JDK 8/11/17/21 对照
 
@@ -480,7 +480,7 @@ STW = Stop-The-World（全线暂停）
 将以上所有阶段整合为一张完整的架构图：
 
 ```mermaid
-%%{init: {'theme': 'dark', 'themeVariables': {'primaryColor': '#6272a4', 'primaryTextColor': '#f8f8f2', 'primaryBorderColor': '#bd93f9', 'lineColor': '#ff79c6', 'secondaryColor': '#44475a', 'tertiaryColor': '#282a36'}}}%%
+%%{init: {'theme': 'dracula', 'themeVariables': {'primaryColor': '#6272a4', 'primaryTextColor': '#f8f8f2', 'primaryBorderColor': '#bd93f9', 'lineColor': '#ff79c6', 'secondaryColor': '#44475a', 'tertiaryColor': '#282a36'}}}%%
 graph TD
     SRC["HelloWorld.java\n源代码"] -->|"javac 前端编译"| CLASS["HelloWorld.class\n字节码文件"]
     
@@ -520,11 +520,11 @@ graph TD
     JIT -->|"输出本地机器码"| CPU["CPU\n执行机器指令"]
 
     classDef source fill:#50fa7b,stroke:#50fa7b,color:#282a36
-    classDef class fill:#8be9fd,stroke:#8be9fd,color:#282a36
+    classDef classCls fill:#8be9fd,stroke:#8be9fd,color:#282a36
     classDef jvm fill:#6272a4,stroke:#bd93f9,color:#f8f8f2
     classDef cpu fill:#ff79c6,stroke:#ff79c6,color:#282a36
     class SRC source
-    class CLASS class
+    class CLASS classCls
     class CPU cpu
 ```
 
@@ -543,7 +543,7 @@ graph TD
 
 需要区分两个概念：
 
-**JVM 规范（JVM Specification）**：由 Oracle 维护的《The Java Virtual Machine Specification》，定义了 JVM 的抽象行为——字节码格式、类型系统、运行时数据区的语义、异常处理语义等。这是一个**规范文档**，不是代码。
+JVM 规范（JVM Specification）：由 Oracle 维护的《The Java Virtual Machine Specification》，定义了 JVM 的抽象行为——字节码格式、类型系统、运行时数据区的语义、异常处理语义等。这是一个**规范文档**，不是代码。
 
 **JVM 实现**：符合规范的具体实现。只要通过 TCK（Technology Compatibility Kit）测试，任何组织都可以实现自己的 JVM。
 
@@ -552,20 +552,20 @@ graph TD
 | 实现 | 维护者 | 特点 |
 | :--- | :--- | :--- |
 | **HotSpot** | Oracle/OpenJDK | 最主流，JDK 自带，C1+C2 分层编译 |
-| **GraalVM Native Image** | Oracle | AOT 编译为本地二进制，启动极快，但失去动态特性 |
-| **OpenJ9（Eclipse）** | IBM/Eclipse | 内存占用低，适合容器化部署 |
-| **Azul Zing/Zulu** | Azul Systems | C4 GC（无 STW），商业支持 |
+| GraalVM Native Image | Oracle | AOT 编译为本地二进制，启动极快，但失去动态特性 |
+| OpenJ9（Eclipse） | IBM/Eclipse | 内存占用低，适合容器化部署 |
+| Azul Zing/Zulu | Azul Systems | C4 GC（无 STW），商业支持 |
 | **Android ART** | Google | Android 专用，DEX 字节码，AOT + JIT 混合 |
 
 ### 9.2 GraalVM 的意义
 
 GraalVM 是近年来 JVM 生态最重要的创新之一，它做了两件事：
 
-**Graal JIT 编译器**：用 Java 编写的 C2 替代品，支持插件化（Truffle 框架），可以让 JVM 高效执行 Python、Ruby、JavaScript 等非 Java 语言（将其编译为 Graal 能理解的中间表示）。
+Graal JIT 编译器：用 Java 编写的 C2 替代品，支持插件化（Truffle 框架），可以让 JVM 高效执行 Python、Ruby、JavaScript 等非 Java 语言（将其编译为 Graal 能理解的中间表示）。
 
 **Native Image**：将 Java 程序提前（AOT）编译为本地可执行文件，无需 JVM 运行时。启动时间从秒级降到毫秒级，内存占用大幅降低，非常适合 Serverless/FaaS 和微服务容器化场景。代价是：无法使用动态类加载、反射使用受限，失去了 JIT 的运行时自适应优化。
 
-Native Image 的工作方式与本文第 1.4 节提到的 Go 编译模型高度相似——都是在编译期把"能确定的东西"全部确定下来，生成单一静态二进制。区别在于 Native Image 的实现代价要高得多：它需要在构建期做**全程序静态分析（Points-to Analysis）**，穷举程序运行期可能到达的所有代码路径（这也是为什么反射、动态代理、`Class.forName` 等运行期动态行为在 Native Image 下需要显式注册配置，否则会在运行期直接找不到类而报错）。这本质上是把 Java "运行期动态特性丰富"的优势，部分让位于"启动快、镜像小、内存占用低"的部署友好性，是容器化和 Serverless 场景下真实的工程取舍，而不是简单的"新技术替代旧技术"。Spring Boot 3.x 对 GraalVM Native Image 的一等公民支持，正是这条演进路线在主流框架层面落地的体现，可参考 [[Java/SpringBoot/10 3.x新特性——GraalVM Native Image与虚拟线程]] 的具体实践细节。
+Native Image 的工作方式与本文第 1.4 节提到的 Go 编译模型高度相似——都是在编译期把"能确定的东西"全部确定下来，生成单一静态二进制。区别在于 Native Image 的实现代价要高得多：它需要在构建期做全程序静态分析（Points-to Analysis），穷举程序运行期可能到达的所有代码路径（这也是为什么反射、动态代理、`Class.forName` 等运行期动态行为在 Native Image 下需要显式注册配置，否则会在运行期直接找不到类而报错）。这本质上是把 Java "运行期动态特性丰富"的优势，部分让位于"启动快、镜像小、内存占用低"的部署友好性，是容器化和 Serverless 场景下真实的工程取舍，而不是简单的"新技术替代旧技术"。Spring Boot 3.x 对 GraalVM Native Image 的一等公民支持，正是这条演进路线在主流框架层面落地的体现，可参考 [[Java/SpringBoot/10 3.x新特性——GraalVM Native Image与虚拟线程]] 的具体实践细节。
 
 ### 9.3 关键特性在 JDK 主流 LTS 版本上的演进全景
 
@@ -582,7 +582,7 @@ Native Image 的工作方式与本文第 1.4 节提到的 Go 编译模型高度�
 | 并发模型 | 平台线程为主 | 平台线程为主 | 平台线程为主 | 虚拟线程（Project Loom）正式特性 |
 | 是否为 LTS | 是 | 是 | 是 | 是 |
 
-这张表最大的价值不是记住每一格具体内容，而是建立一个认知：**JVM 不是一个静态不变的黑盒，它的默认行为、内存模型细节、并发原语的底层实现都在持续演进**。做性能调优或者故障排查时，第一步永远应该先确认当前运行的 JDK 具体版本和发行商（Oracle JDK / OpenJDK / Amazon Corretto / Azul Zulu 等发行版之间也存在细节差异），而不是照搬网上某篇针对特定旧版本写的调优参数。
+这张表最大的价值不是记住每一格具体内容，而是建立一个认知：JVM 不是一个静态不变的黑盒，它的默认行为、内存模型细节、并发原语的底层实现都在持续演进。做性能调优或者故障排查时，第一步永远应该先确认当前运行的 JDK 具体版本和发行商（Oracle JDK / OpenJDK / Amazon Corretto / Azul Zulu 等发行版之间也存在细节差异），而不是照搬网上某篇针对特定旧版本写的调优参数。
 
 ---
 
@@ -600,7 +600,7 @@ Native Image 的工作方式与本文第 1.4 节提到的 Go 编译模型高度�
 
 **GC 子系统** → 基于分代假说管理堆内存，从 Serial → Parallel → CMS → G1 → ZGC/Shenandoah，停顿时间从秒级降至亚毫秒。
 
-如果把这五个环节的关系提炼成一句话：**javac 决定"写什么"，类加载决定"怎么变成 JVM 认识的东西"，运行时数据区决定"东西放在哪"，执行引擎决定"怎么跑得快"，GC 子系统决定"怎么把不用的东西收回来"**。这五者不是相互独立的黑盒，而是紧密耦合、相互影响的一个系统：字节码的设计（`invokedynamic`）为执行引擎的动态优化留出了空间；运行时数据区的堆分代布局，直接决定了 GC 算法的设计取向（分代假说）；执行引擎的逃逸分析结果，又会反过来影响到底需不需要在堆上分配对象、需不需要触发 GC。理解 JVM 的正确姿势不是把这五章当作互不相干的知识点背下来，而是理解它们之间的因果链条——这也是本文反复用"是什么 → 为什么 → 不这样会怎样 → 具体如何落地 → 边界与反例"这套逻辑展开每个概念的原因。
+如果把这五个环节的关系提炼成一句话：javac 决定"写什么"，类加载决定"怎么变成 JVM 认识的东西"，运行时数据区决定"东西放在哪"，执行引擎决定"怎么跑得快"，GC 子系统决定"怎么把不用的东西收回来"。这五者不是相互独立的黑盒，而是紧密耦合、相互影响的一个系统：字节码的设计（`invokedynamic`）为执行引擎的动态优化留出了空间；运行时数据区的堆分代布局，直接决定了 GC 算法的设计取向（分代假说）；执行引擎的逃逸分析结果，又会反过来影响到底需不需要在堆上分配对象、需不需要触发 GC。理解 JVM 的正确姿势不是把这五章当作互不相干的知识点背下来，而是理解它们之间的因果链条——这也是本文反复用"是什么 → 为什么 → 不这样会怎样 → 具体如何落地 → 边界与反例"这套逻辑展开每个概念的原因。
 
 后续各篇文章将沿着这张地图深入每个子系统，读者可以按自己当下最迫切的问题选择切入点，不必严格按顺序阅读：
 

@@ -181,7 +181,7 @@ HTTP 状态码在 API Server 里的语义比一般 Web 服务更窄也更硬：�
 - Webhook 调用失败且 `failurePolicy: Ignore`：请求放行，`apiserver_admission_webhook_fail_open_count` 加一。这个计数长期非零意味着有一条安全策略在静默失效，属于安全侧的高优先级信号。
 - Webhook 超过 `timeoutSeconds`（默认 10 秒）未响应：等同调用失败，按 `failurePolicy` 处理，同时把整条请求的延迟推高，最终可能以 504 收场。
 
-审计侧的价值在于能还原「对象被谁改过」。`requestObject` 记录的是**转换版本之前、默认值填充与准入之前**的对象，`responseObject` 是准入之后回给客户端的对象，两者一对比就是准入干的事。若改动来自 Mutating Webhook，事件的 `annotations` 里会出现 `mutation.webhook.admission.k8s.io/round_0_index_0` 与 `patch.webhook.admission.k8s.io/round_0_index_0` 一类的键，直接点名哪个 Webhook 在第几轮改了哪些字段。这条能力在排查「为什么部署出来的 Pod 多了一个 sidecar」时比翻 Webhook 日志快一个数量级。准入机制与策略引擎选型见 [[云原生/Kubernetes/kubernetes之API Server/04 准入控制器深度解析|04 准入控制器]]。
+审计侧的价值在于能还原「对象被谁改过」。`requestObject` 记录的是转换版本之前、默认值填充与准入之前的对象，`responseObject` 是准入之后回给客户端的对象，两者一对比就是准入干的事。若改动来自 Mutating Webhook，事件的 `annotations` 里会出现 `mutation.webhook.admission.k8s.io/round_0_index_0` 与 `patch.webhook.admission.k8s.io/round_0_index_0` 一类的键，直接点名哪个 Webhook 在第几轮改了哪些字段。这条能力在排查「为什么部署出来的 Pod 多了一个 sidecar」时比翻 Webhook 日志快一个数量级。准入机制与策略引擎选型见 [[云原生/Kubernetes/kubernetes之API Server/04 准入控制器深度解析|04 准入控制器]]。
 
 ### 3.5 段 4 校验：只读错误文本的一段
 

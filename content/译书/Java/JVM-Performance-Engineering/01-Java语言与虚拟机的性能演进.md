@@ -170,9 +170,9 @@ Java 9 对代码缓存引入了一项重大变更：它根据代码类型将代�
 
 当前分段代码缓存的实现包括以下区域：
 
-- **非方法代码堆区域（Non-method code heap region）**：此区域保留给与 Java 方法无关的 VM 内部数据结构。例如，TemplateTable（一种 VM 内部数据结构）就位于此处。此区域不包含已编译的 Java 方法。
-- **非性能分析 nmethod 代码堆（Non-profiled nmethod code heap）**：此区域包含由 JIT 编译器编译但不含性能分析信息的 Java 方法。这些方法是完全优化的，预期是长生命周期的，意味着它们不会被频繁重新编译，并且可能很少需要被清扫器回收。
-- **性能分析 nmethod 代码堆（Profiled nmethod code heap）**：此区域包含带有性能分析信息编译的 Java 方法。这些方法不像非性能分析区域中的方法那样高度优化。它们被认为是临时性的，因为它们可以被重新编译为更优化的版本，并在获得更多性能分析信息后移至非性能分析区域。它们也可以根据需要被清扫器频繁回收。
+- 非方法代码堆区域（Non-method code heap region）：此区域保留给与 Java 方法无关的 VM 内部数据结构。例如，TemplateTable（一种 VM 内部数据结构）就位于此处。此区域不包含已编译的 Java 方法。
+- 非性能分析 nmethod 代码堆（Non-profiled nmethod code heap）：此区域包含由 JIT 编译器编译但不含性能分析信息的 Java 方法。这些方法是完全优化的，预期是长生命周期的，意味着它们不会被频繁重新编译，并且可能很少需要被清扫器回收。
+- 性能分析 nmethod 代码堆（Profiled nmethod code heap）：此区域包含带有性能分析信息编译的 Java 方法。这些方法不像非性能分析区域中的方法那样高度优化。它们被认为是临时性的，因为它们可以被重新编译为更优化的版本，并在获得更多性能分析信息后移至非性能分析区域。它们也可以根据需要被清扫器频繁回收。
 
 每个区域都有一个固定大小，可以通过各自的命令行选项设置：
 
@@ -348,7 +348,7 @@ OpenJDK 提供了多种分代 GC，它们采用不同的策略来管理内存，
 
 OpenJDK GC 采用了几种不同的 GC 算法：
 
-- **Stop-the-world（STW）算法**：STW 算法在垃圾收集工作的整个持续时间内暂停应用程序线程。Serial、Parallel、（主要）并发标记清除（CMS）和 Garbage First（G1）GC 在其收集周期的特定阶段使用 STW 算法。当堆被填满且分配空间耗尽时，STW 方法可能导致更长的暂停时间，特别是在非分代堆中（非分代堆将堆视为单一连续空间，不划分为代）。
+- Stop-the-world（STW）算法：STW 算法在垃圾收集工作的整个持续时间内暂停应用程序线程。Serial、Parallel、（主要）并发标记清除（CMS）和 Garbage First（G1）GC 在其收集周期的特定阶段使用 STW 算法。当堆被填满且分配空间耗尽时，STW 方法可能导致更长的暂停时间，特别是在非分代堆中（非分代堆将堆视为单一连续空间，不划分为代）。
 - **并发算法**：这些算法旨在通过与应用程序线程并发执行大部分工作来最小化暂停时间。CMS 是使用并发算法的收集器的一个例子。然而，由于 CMS 不执行压缩，碎片化可能随时间成为问题。这可能导致更长的暂停时间，甚至导致回退到使用 Serial Old 收集器执行完全 GC（包含压缩）。
 - **增量压缩算法**：G1 GC 引入了增量压缩以处理 CMS 中的碎片化问题。G1 将堆划分为更小的区域，并在收集周期中对一部分区域执行垃圾收集。这种方法有助于在保持可预测暂停时间的同时处理压缩。
 - **线程本地握手**：较新的 GC（如 Shenandoah 和 ZGC）利用线程本地握手来最小化 STW 暂停。通过采用这种机制，它们可以逐线程执行某些 GC 操作，允许应用程序线程在 GC 工作时继续运行。这种方法有助于减少垃圾收集对应用程序性能的整体影响。
@@ -516,6 +516,7 @@ public class GenericExample {
 Figure 1.3 展示了一个类图，以帮助可视化这些类之间的关系。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 classDiagram
     class FreshmenAdmissions~K, V~ {
         -K key
@@ -608,6 +609,7 @@ public class CompilerExample {
 Figure 1.4 是两个类及其关系的可视化表示。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 classDiagram
     class FreshmenAdmissions~K, V~ {
         -K key
@@ -698,6 +700,7 @@ class AverageGPATask extends RecursiveTask<Double> {
 Figure 1.5 展示了类及其关系的可视化表示。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 classDiagram
     class FreshmenAdmissions~K, V~ {
         +admissionInformation(K name, V value)

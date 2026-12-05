@@ -153,7 +153,7 @@ flowchart TD
 | 反向 DNS 拖慢 | 新建连接耗时（客户端计时） | 单次建连稳定多出毫秒级，且开销与新连接数成正比 | 客户端计时、`Aborted_connects` |
 | TLS 握手开销 | `Ssl_accepts`、`Ssl_finished_accepts` | 两者差值大说明握手失败；`Ssl_accepts` 增速等于新建连接增速，说明每条连接都在做完整握手 | `global_status` |
 
-`max_connections` 打满这条线的判据最清晰：**`Connection_errors_max_connections` 一旦非零**，就是已经打满，不必算比例。此时 `Threads_connected` 贴着 `max_connections` 形成高位平台，`Threads_running` 却未必高——大量连接只是占着位置。两个指标是否分离，正是「连接数不够」与「执行能力不够」的分界。
+`max_connections` 打满这条线的判据最清晰：`Connection_errors_max_connections` 一旦非零，就是已经打满，不必算比例。此时 `Threads_connected` 贴着 `max_connections` 形成高位平台，`Threads_running` 却未必高——大量连接只是占着位置。两个指标是否分离，正是「连接数不够」与「执行能力不够」的分界。
 
 线程模型只留一句结论：社区版一连接一线程，线程栈与连接缓冲随连接数线性增长，机制见 [[中间件/MySQL/读书笔记-Mysql内核架构/01. MySQL总体架构：Server层与存储引擎的插件化设计|读书笔记 01]] 的「连接管理」一节。
 
@@ -250,7 +250,7 @@ ORDER BY created_at DESC
 LIMIT 100;
 ```
 
-输出里每个迭代器都带 `(cost=... rows=...)` 与 `(actual time=... rows=... loops=...)` 两段（措辞以对应版本文档为准）。**`actual rows` 与 `rows` 相差十倍以上**时，统计信息就应当列为不可信，此时讨论加索引、改写法都没有意义，优化器根本没看到真实分布。十倍是经验门槛：三到五倍在小表上常见，不构成结论；十倍以上通常意味着把走索引误判成走全表，或者相反。
+输出里每个迭代器都带 `(cost=... rows=...)` 与 `(actual time=... rows=... loops=...)` 两段（措辞以对应版本文档为准）。`actual rows` 与 `rows` 相差十倍以上时，统计信息就应当列为不可信，此时讨论加索引、改写法都没有意义，优化器根本没看到真实分布。十倍是经验门槛：三到五倍在小表上常见，不构成结论；十倍以上通常意味着把走索引误判成走全表，或者相反。
 
 要打开完整决策链，`optimizer_trace` 先看 `join_optimization` 下的 `rows_estimation`（每张表的 `rows` 与 `cost`），再看 `considered_execution_plans` 里被放弃方案的 `cost_info`。被放弃方案只贵一点点，说明是临界误判，修统计信息或调代价常量都可能翻转；差一个数量级，说明估算已彻底失真。追踪缓冲有上限（`optimizer_trace_max_mem_size`，默认 1 MB），超限会被截断并标出，残缺的追踪不能用来下结论。
 
@@ -292,7 +292,7 @@ MySQL 8.0 里 `Handler_read_*` 一共有七个计数器，经典教材常提其�
 | `Handler_read_rnd` | 按行位置随机读 | 排序后回读 | `filesort` 与临时表 |
 | `Handler_read_rnd_next` | 读数据文件下一条 | 全表扫描 | `type=ALL`、缺索引 |
 
-读这组计数器的关键是比例结构而不是单个值。语句 A 的增量应几乎全落在 `Handler_read_key` 上，`rnd_next` 为零；语句 B 因 `status` 无索引，增量大量落在 `rnd_next` 上。**按主键点查却让 `Handler_read_rnd_next` 增长**，说明索引或计划出了问题，先看 `EXPLAIN` 的 `type` 与 `key`，不要急着改语句。
+读这组计数器的关键是比例结构而不是单个值。语句 A 的增量应几乎全落在 `Handler_read_key` 上，`rnd_next` 为零；语句 B 因 `status` 无索引，增量大量落在 `rnd_next` 上。按主键点查却让 `Handler_read_rnd_next` 增长，说明索引或计划出了问题，先看 `EXPLAIN` 的 `type` 与 `key`，不要急着改语句。
 
 ### 6.3 三个可直接用的判据
 
@@ -391,7 +391,7 @@ flowchart LR
 
 判据是 `SUM_ROWS_SENT` 的绝对值与它相对 `SUM_ROWS_EXAMINED` 的比值。返回行数本身很大，说明结果集没被收敛——缺 `LIMIT`、分页过宽，或者导出查询打到了线上库；返回行数小而 `rows_examined` 极大，问题在执行环节。两者分工不分清，就会出现「结果集才一百行怎么会慢」与「扫了一百万行结果集却很小」这两种互斥判断。
 
-这一环最容易踩的坑是 `State` 的语义。线程停在 `Sending data` 看着像网络卡住，其实这个阶段包含从引擎读行并处理，真正卡在网络发送的是 `Sending to client`。**把 `Sending data` 当网络问题查网卡**，是这里的经典误判。两条判据：`Sending data` 占比高且 Handler 读放大严重，问题在执行；`Sending to client` 占比高而 `Bytes_sent` 增速不匹配带宽，问题在客户端消费或网络。
+这一环最容易踩的坑是 `State` 的语义。线程停在 `Sending data` 看着像网络卡住，其实这个阶段包含从引擎读行并处理，真正卡在网络发送的是 `Sending to client`。把 `Sending data` 当网络问题查网卡，是这里的经典误判。两条判据：`Sending data` 占比高且 Handler 读放大严重，问题在执行；`Sending to client` 占比高而 `Bytes_sent` 增速不匹配带宽，问题在客户端消费或网络。
 
 客户端消费慢被严重低估：服务端每写一行都要等 socket 可写，客户端读得慢就占住一个线程，表现为「CPU 不高、磁盘不忙、连接全在超时」。判据是连接数与吞吐量不匹配、`Sending to client` 线程数偏高、`Aborted_clients` 增长。
 

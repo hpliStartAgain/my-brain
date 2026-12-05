@@ -72,7 +72,7 @@ GROUP BY r.region_name
 
 第三层最容易被忽略：即使表和列的统计都齐全，从叶子节点到根节点的路上，行数是靠每个算子自己算出来并往上递的。入口在 `LogicalPlanStats.stats`，它按 `spark.sql.cbo.enabled` 分岔：开则走 `BasicStatsPlanVisitor`，产出带 `rowCount` 与 `attributeStats` 的 `Statistics`；关则走 `SizeInBytesOnlyStatsPlanVisitor`，只产出 `sizeInBytes`，`rowCount` 恒为 `None`。
 
-`BasicStatsPlanVisitor` 对每个节点调用对应的估算器：Filter 交给 `FilterEstimation`，Join 交给 `JoinEstimation`，Aggregate 交给 `AggregateEstimation`，Project 交给 `ProjectEstimation`，其余节点落到 `default`——非叶节点把子节点的行数相乘、字节数相乘。每个估算器返回的都是 `Option`，一旦返回 `None`，该节点会 fallback 到只算字节数的版本，而那个版本**不会保留子节点的 `rowCount`**。于是传播链上出现一个断点，断点之上所有节点的行数都变成未知，无论它们本身的估算逻辑多精细。
+`BasicStatsPlanVisitor` 对每个节点调用对应的估算器：Filter 交给 `FilterEstimation`，Join 交给 `JoinEstimation`，Aggregate 交给 `AggregateEstimation`，Project 交给 `ProjectEstimation`，其余节点落到 `default`——非叶节点把子节点的行数相乘、字节数相乘。每个估算器返回的都是 `Option`，一旦返回 `None`，该节点会 fallback 到只算字节数的版本，而那个版本不会保留子节点的 `rowCount`。于是传播链上出现一个断点，断点之上所有节点的行数都变成未知，无论它们本身的估算逻辑多精细。
 
 这条机制解释了生产上一种很难理解的症状：某些查询的 `EXPLAIN COST` 里叶子节点明明有行数，往上两层却全空。原因往往不是统计没收集，而是中间夹了一个估算器不支持的节点——一个 `WINDOW`、一个 `GENERATE`、一个子查询展开后的 `UNION`，就足以让行数断在那里。把三层来源与三条消费路径画在一起，链路关系会清楚得多：
 
@@ -150,7 +150,7 @@ ANALYZE TABLE fact_order COMPUTE STATISTICS FOR ALL COLUMNS;
 
 直方图的收集另外走一次 `Aggregate`：先对可生成直方图的列跑 `ApproximatePercentile` 拿 255 个分位点，再在主聚合里用 `ApproxCountDistinctForIntervals` 统计每个分位区间内的 NDV，拼成 `HistogramBin` 序列。这也是配置注释里"收集列统计通常一次扫描，生成等高直方图会多一次扫描"的来源。有两点容易被忽略：分位近似用的是 `percentile.accuracy`（默认 10000），误差量级是它的倒数；而直方图只为数值、Decimal 与时间类型生成，`nanosecond` 时间戳被显式排除，因为 `percentile_approx` 不接受它。
 
-列级命令还有一个副作用值得记住：它在写完列统计之后，会**顺带重算并写回表级的 `rowCount` 与 `sizeInBytes`**，源码注释说的是"保持表级与列级统计一致"。所以 `FOR COLUMNS` 实际上是最彻底的一次分析，代价也最高。
+列级命令还有一个副作用值得记住：它在写完列统计之后，会顺带重算并写回表级的 `rowCount` 与 `sizeInBytes`，源码注释说的是"保持表级与列级统计一致"。所以 `FOR COLUMNS` 实际上是最彻底的一次分析，代价也最高。
 
 ### 3.4 写入会清掉统计
 
@@ -158,7 +158,7 @@ ANALYZE TABLE fact_order COMPUTE STATISTICS FOR ALL COLUMNS;
 
 `spark.sql.statistics.size.autoUpdate.enabled` 关闭（默认）时，如果表已有统计，代码直接 `alterTableStats(identifier, None)`——**把统计整个删掉**。理由是数据变了，旧的行数不可信；但后果是行数与列统计一起消失，下一次查询只能靠文件列表算字节数，行数回到未知。
 
-开关打开时，代码重算总大小，然后写入一个只含 `sizeInBytes` 的新 `CatalogStatistics`；而 `HiveExternalCatalog.alterTableStats` 的实现是先 `filterNot(_.startsWith(STATISTICS_PREFIX))` 清掉所有统计属性，再按传入对象重新生成。新对象里没有 `rowCount`，也没有列统计，于是属性被删而不被重建。也就是说，**打开自动大小更新的直接效果是把行数和列统计一起抹掉**，只留下字节数。
+开关打开时，代码重算总大小，然后写入一个只含 `sizeInBytes` 的新 `CatalogStatistics`；而 `HiveExternalCatalog.alterTableStats` 的实现是先 `filterNot(_.startsWith(STATISTICS_PREFIX))` 清掉所有统计属性，再按传入对象重新生成。新对象里没有 `rowCount`，也没有列统计，于是属性被删而不被重建。也就是说，打开自动大小更新的直接效果是把行数和列统计一起抹掉，只留下字节数。
 
 > [!warning] autoUpdate 不是自动维护统计
 > 这个结论反直觉，但完全可以从源码推出来，也是"开了 CBO 却越跑越差"的一类真实成因：ETL 每天写一次，统计每天被清一次，而 ANALYZE 每周才跑一次，中间的查询全都处在无行数状态。想靠 autoUpdate 自动维护统计，恰好维护掉了最不该维护的那部分。
@@ -237,7 +237,7 @@ ANALYZE TABLE fact_order COMPUTE STATISTICS FOR ALL COLUMNS;
 
 等值连接的基数公式是 `左行数 × 右行数 / max(左NDV, 右NDV)`。推导不复杂：假设键值域被较大的一侧覆盖，每个键在两侧的平均行数分别是 `T(A)/V` 与 `T(B)/V`，两边的笛卡尔积再除以键的数量。
 
-真实实现比这个公式多两条约束，源码注释都交代了。第一，多键连接不把分母连乘，而是对每个键对单独算一次基数、取最小值。注释给的理由很实在：连乘会让分母爆炸，结果被压得过小，所以改用"最选择性键"的保守策略。第二，不同统计来源（NDV 与直方图）给出的基数也取最小，同样是为了避免低估。这两条约束合起来说明 Spark 的取舍方向：**宁可高估连接结果，也不轻易低估**。
+真实实现比这个公式多两条约束，源码注释都交代了。第一，多键连接不把分母连乘，而是对每个键对单独算一次基数、取最小值。注释给的理由很实在：连乘会让分母爆炸，结果被压得过小，所以改用"最选择性键"的保守策略。第二，不同统计来源（NDV 与直方图）给出的基数也取最小，同样是为了避免低估。这两条约束合起来说明 Spark 的取舍方向：宁可高估连接结果，也不轻易低估。
 
 另有一条容易被误读的逻辑：当两侧都声明了唯一性（`distinctKeys` 覆盖了连接键）时，基数取两侧行数的较小值；一侧唯一时取另一侧的行数。唯一性信息来自数据源约束而不是 ANALYZE，所以带主键声明的表格式在这一点上占便宜。
 
@@ -498,7 +498,7 @@ graph TD
 
 CBO 的估算维度里没有"分布形状"的完整信息。`1/NDV` 假设每个值一样多，直方图把均匀假设缩到桶内，254 个桶对于"少数值占据一半数据"的长尾分布仍然太粗：一个占 50% 数据量的热点值，在直方图里只占一个桶、约 1/254 的宽度，估算器看到的是一个普通的高频值，而不是压倒性的热点。
 
-所以倾斜这一类的特殊之处在于：**估算可能完全正确，计划依然很糟**。连接基数按平均值算出来是准的，中间结果总量也是准的，但物理执行时某一个 shuffle 分区承载了绝大部分数据，长尾任务把整个 stage 拖住。指望 CBO 处理倾斜是方向性错误，它没有能力为倾斜改计划，能处理的是 AQE 的运行时倾斜拆分。
+所以倾斜这一类的特殊之处在于：估算可能完全正确，计划依然很糟。连接基数按平均值算出来是准的，中间结果总量也是准的，但物理执行时某一个 shuffle 分区承载了绝大部分数据，长尾任务把整个 stage 拖住。指望 CBO 处理倾斜是方向性错误，它没有能力为倾斜改计划，能处理的是 AQE 的运行时倾斜拆分。
 
 倾斜还有一种更隐蔽的变体，出在值域判断上。5.4 节说过两侧值域不相交时连接基数直接置 0，这个结论依赖 min/max 与类型一致；一旦 join 键做过类型转换、或者一侧 `distinctCount` 为 0（全为 NULL），区间判断可能给出"不相交"的错误结论，连接被估成空结果，计划随之走上一条完全不同的路径。这种错误极其难查，因为 `EXPLAIN COST` 上那个 0 看起来很合理。四类成因错在不同的层，但都沿着同一棵树向上传播，而且误差在传播中不是相加而是相乘：
 
@@ -602,7 +602,7 @@ graph TD
     class K,M out
 ```
 
-这条流程的核心思想是**先确认估算层是否可信，再讨论计划层是否合理**。顺序反过来就会陷入"猜优化器为什么选它"的无底洞，而多数情况下优化器只是在忠实地执行一份错误的估算。
+这条流程的核心思想是先确认估算层是否可信，再讨论计划层是否合理。顺序反过来就会陷入"猜优化器为什么选它"的无底洞，而多数情况下优化器只是在忠实地执行一份错误的估算。
 
 ---
 

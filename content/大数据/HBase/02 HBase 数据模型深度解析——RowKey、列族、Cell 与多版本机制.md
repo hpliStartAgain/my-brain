@@ -441,7 +441,7 @@ flowchart TD
 
 墓碑只是标记，真正把数据从磁盘上抹掉的是 compaction。这里有一条容易误解的规则：不是所有 compaction 都能丢墓碑。
 
-丢墓碑的前提是"这次合并的输入文件集合，覆盖了所有可能包含被删数据的文件"。只有满足这个前提，才能保证被墓碑遮住的数据不会在某个没参与合并的文件里"复活"。minor compaction 只挑一部分文件合并，通常无法保证这一点；major compaction 把该 Store 下的所有文件合成一个，才满足前提。所以墓碑的清理事实上要等到 **major compaction**，这也是"删了数据磁盘不降"的直接原因。下图把墓碑从写入到被清除的路径串起来。
+丢墓碑的前提是"这次合并的输入文件集合，覆盖了所有可能包含被删数据的文件"。只有满足这个前提，才能保证被墓碑遮住的数据不会在某个没参与合并的文件里"复活"。minor compaction 只挑一部分文件合并，通常无法保证这一点；major compaction 把该 Store 下的所有文件合成一个，才满足前提。所以墓碑的清理事实上要等到 major compaction，这也是"删了数据磁盘不降"的直接原因。下图把墓碑从写入到被清除的路径串起来。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -531,7 +531,7 @@ Region 分裂是按文件切的，切点落在某两个键之间。如果一个 
 
 ### 11.1 默认由服务端生成
 
-客户端构造 `Put` 时如果不指定时间戳，Cell 的时间戳字段是 `HConstants.LATEST_TIMESTAMP`，取值 `Long.MAX_VALUE`。这是一个哨兵值，表示"请服务端填写当前时间"。RegionServer 在处理写入时，把 **LATEST_TIMESTAMP** 替换成自己的当前时间（通过 `EnvironmentEdgeManager`，可被测试用的假时钟替换），然后落 WAL、进 MemStore。
+客户端构造 `Put` 时如果不指定时间戳，Cell 的时间戳字段是 `HConstants.LATEST_TIMESTAMP`，取值 `Long.MAX_VALUE`。这是一个哨兵值，表示"请服务端填写当前时间"。RegionServer 在处理写入时，把 LATEST_TIMESTAMP 替换成自己的当前时间（通过 `EnvironmentEdgeManager`，可被测试用的假时钟替换），然后落 WAL、进 MemStore。
 
 这个默认行为保证了时间戳在集群内的单调性大致可控：同一台 RegionServer 上，后写入的 Cell 时间戳不会小于先写入的。跨 RegionServer 时，靠的是机器时钟同步；客户端时钟不在 HBase 的校验范围内，2.x 的实现也没有为这一点提供开关。
 

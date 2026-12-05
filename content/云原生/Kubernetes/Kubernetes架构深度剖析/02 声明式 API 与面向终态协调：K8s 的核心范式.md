@@ -163,10 +163,10 @@ ObjectMeta 是所有 K8s 对象共享的元数据结构，每个字段都有明�
 
 | 字段 | 说明 |
 |------|------|
-| **resourceVersion** | etcd 中的版本号，每次修改递增，乐观并发控制的核心 |
+| resourceVersion | etcd 中的版本号，每次修改递增，乐观并发控制的核心 |
 | **generation** | spec 部分被修改的次数，只有 spec 变更递增 |
 
-**resourceVersion** 的乐观并发控制流程：
+resourceVersion 的乐观并发控制流程：
 
 ```
 时刻1：Client A 读取 Pod（resourceVersion=100）
@@ -189,7 +189,7 @@ resourceVersion 的底层实现是 etcd 的 ModRevision——etcd 对每个 key 
 |------|------|
 | **labels** | 键值对，用于 Selector 查询过滤 |
 | **annotations** | 键值对，用于附加任意非查询元数据 |
-| **ownerReferences** | 拥有者列表，用于垃圾回收和级联删除 |
+| ownerReferences | 拥有者列表，用于垃圾回收和级联删除 |
 
 ```yaml
 # ReplicaSet 拥有 Pod 的 OwnerReference 示例
@@ -209,7 +209,7 @@ ownerReferences 的设计是 K8s 垃圾回收机制的基石。当 ReplicaSet �
 
 ### 2.4 Spec：期望状态（用户契约）
 
-**Spec 是用户与 K8s 签订的"契约"**——用户在 spec 中描述期望状态，K8s 承诺持续将实际状态向 spec 对齐。这个"契约"比喻并非修辞——spec 一旦写入 etcd，K8s 的控制器就会持续工作直到 status 与 spec 一致，即使中间经历控制器崩溃、节点故障、网络分区，最终也会收敛。这种"承诺"的强度是声明式 API 区别于命令式 API 的根本特征：命令式 API 执行完就结束了，不保证最终状态；声明式 API 持续工作直到期望状态达成，是一种"持续承诺"，而非一次性的执行动作。
+Spec 是用户与 K8s 签订的"契约"——用户在 spec 中描述期望状态，K8s 承诺持续将实际状态向 spec 对齐。这个"契约"比喻并非修辞——spec 一旦写入 etcd，K8s 的控制器就会持续工作直到 status 与 spec 一致，即使中间经历控制器崩溃、节点故障、网络分区，最终也会收敛。这种"承诺"的强度是声明式 API 区别于命令式 API 的根本特征：命令式 API 执行完就结束了，不保证最终状态；声明式 API 持续工作直到期望状态达成，是一种"持续承诺"，而非一次性的执行动作。
 
 spec 的几个关键特性：
 
@@ -227,7 +227,7 @@ spec 的另一个设计细节是它的不可变性约束。虽然 spec 在技术
 
 ### 2.5 Status：当前状态（系统汇报）
 
-**Status 是 K8s 向用户的"汇报"**——控制器更新 status，描述系统当前的真实状态。status 与 spec 的分离构成了 K8s 声明式 API 的核心契约：spec 是"期望"，status 是"现实"，控制器的职责是消除两者之间的差距。这个分离的工程意义在于，它使得"期望"和"现实"可以被独立观察和修改——用户修改 spec 表达新意图，控制器修改 status 反映新现实，两者通过 resourceVersion 的乐观并发控制协调，不会互相干扰。这种分离是声明式 API 能够支撑多组件协作的技术基础。
+Status 是 K8s 向用户的"汇报"——控制器更新 status，描述系统当前的真实状态。status 与 spec 的分离构成了 K8s 声明式 API 的核心契约：spec 是"期望"，status 是"现实"，控制器的职责是消除两者之间的差距。这个分离的工程意义在于，它使得"期望"和"现实"可以被独立观察和修改——用户修改 spec 表达新意图，控制器修改 status 反映新现实，两者通过 resourceVersion 的乐观并发控制协调，不会互相干扰。这种分离是声明式 API 能够支撑多组件协作的技术基础。
 
 status 的几个关键特性：
 
@@ -235,7 +235,7 @@ status 的几个关键特性：
 |------|------|
 | **控制器可写** | 控制器更新 status 反映协调结果 |
 | **用户只读** | 用户不直接修改 status（除非有特殊权限） |
-| **observedGeneration** | 控制器已处理的 spec generation 值 |
+| observedGeneration | 控制器已处理的 spec generation 值 |
 | **conditions** | 标准化的状态条件列表 |
 
 #### observedGeneration：控制器进度的衡量
@@ -268,7 +268,7 @@ conditions 是 K8s 资源状态的**标准化表达方式**——不同资源定
 conditions 的一个设计细节是 `lastTransitionTime`——它记录条件最后一次从一种状态转变为另一种状态的时间。这个字段在故障排查中极其重要：如果一个 Pod 的 Ready 条件从 True 变为 False，`lastTransitionTime` 告诉你"什么时候开始不 Ready"，结合 Events 可以还原故障发生的精确时间线。但 conditions 的设计也有一个局限：它是"状态快照"而非"事件流"——conditions 只记录当前状态，不记录状态变化的历史。如果需要回溯"过去一小时 Ready 条件变化了几次"，conditions 无法提供，需要依赖 Events 或外部监控系统。
 
 > [!info] 核心概念：Spec/Status 分离是 K8s 的核心工程契约
-> Spec/Status 分离不是简单的字段组织——它是一个工程契约：**用户拥有 spec，系统拥有 status**。用户不直接修改 status，控制器不直接修改 spec（除了自动扩缩容等特殊场景）。这种分离使得多个组件可以同时观察一个对象——用户看 spec 知道"期望什么"，控制器看 status 知道"现在是什么"，监控看 status 判断"系统是否健康"。理解这个契约，是理解所有 K8s 控制器行为的关键——无论多么复杂的控制器，核心逻辑都是"读 spec，比较 status，采取行动让 status 向 spec 收敛"。但这个契约并非没有例外：HPA（HorizontalPodAutoscaler）控制器会修改 Deployment 的 spec.replicas，这是一个被刻意设计的"契约破坏"——HPA 代表用户做扩缩容决策，因此它有权修改 spec。理解这些例外，才能理解契约的边界。
+> Spec/Status 分离不是简单的字段组织——它是一个工程契约：用户拥有 spec，系统拥有 status。用户不直接修改 status，控制器不直接修改 spec（除了自动扩缩容等特殊场景）。这种分离使得多个组件可以同时观察一个对象——用户看 spec 知道"期望什么"，控制器看 status 知道"现在是什么"，监控看 status 判断"系统是否健康"。理解这个契约，是理解所有 K8s 控制器行为的关键——无论多么复杂的控制器，核心逻辑都是"读 spec，比较 status，采取行动让 status 向 spec 收敛"。但这个契约并非没有例外：HPA（HorizontalPodAutoscaler）控制器会修改 Deployment 的 spec.replicas，这是一个被刻意设计的"契约破坏"——HPA 代表用户做扩缩容决策，因此它有权修改 spec。理解这些例外，才能理解契约的边界。
 
 ---
 
@@ -442,7 +442,7 @@ kubectl apply ──→ API Server 存储 spec ──→ Controller Watch 到变
 
 ### 4.3 Last-Write-Wins 的冲突解决
 
-当多个组件同时修改同一对象时，K8s 采用乐观并发控制——resourceVersion 不匹配的更新被拒绝，客户端需要重试。但重试时的合并策略是 **Last-Write-Wins**（最后写入胜出）——后写入的版本覆盖先写入的。这个策略的工程逻辑是：在乐观并发控制下，冲突是概率性的而非确定性的，重试时基于最新版本重新计算 diff，最终所有客户端的修改都会被串行化应用。但"串行化应用"不等于"所有修改都被保留"——如果两个客户端修改的是同一字段，后写入的会覆盖先写入的，先写入的修改丢失。
+当多个组件同时修改同一对象时，K8s 采用乐观并发控制——resourceVersion 不匹配的更新被拒绝，客户端需要重试。但重试时的合并策略是 Last-Write-Wins（最后写入胜出）——后写入的版本覆盖先写入的。这个策略的工程逻辑是：在乐观并发控制下，冲突是概率性的而非确定性的，重试时基于最新版本重新计算 diff，最终所有客户端的修改都会被串行化应用。但"串行化应用"不等于"所有修改都被保留"——如果两个客户端修改的是同一字段，后写入的会覆盖先写入的，先写入的修改丢失。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -483,7 +483,7 @@ sequenceDiagram
 
 ### 5.2 Server-Side Apply 的解决方案
 
-**Server-Side Apply**（SSA，K8s 1.18+）将 apply 逻辑从客户端移到服务器端，并引入**字段所有权**（Field Ownership）概念——每个字段记录"谁管理这个字段"，冲突时 API Server 可以智能合并。SSA 的核心思想是把"谁管理哪个字段"这个信息从客户端的隐式约定提升为 API Server 的显式记录——每个字段的 managedFields 中记录了管理者（manager）、操作类型（operation）和字段路径（fieldsV1），API Server 在处理 apply 请求时检查这些信息，只有当新请求的 manager 与字段当前 manager 一致时才允许更新，否则返回 409 Conflict。
+Server-Side Apply（SSA，K8s 1.18+）将 apply 逻辑从客户端移到服务器端，并引入**字段所有权**（Field Ownership）概念——每个字段记录"谁管理这个字段"，冲突时 API Server 可以智能合并。SSA 的核心思想是把"谁管理哪个字段"这个信息从客户端的隐式约定提升为 API Server 的显式记录——每个字段的 managedFields 中记录了管理者（manager）、操作类型（operation）和字段路径（fieldsV1），API Server 在处理 apply 请求时检查这些信息，只有当新请求的 manager 与字段当前 manager 一致时才允许更新，否则返回 409 Conflict。
 
 ```yaml
 # Server-Side Apply 请求
@@ -589,7 +589,7 @@ sequenceDiagram
 最后值得指出的是，声明式 API 的这些技术细节并非孤立的工程实现，而是 K8s 设计哲学（第 01 篇讨论的六大原则）在 API 层面的具体落地。RESTful 对应"可扩展性优先"——标准 API 降低采用门槛；统一结构对应"松耦合"——工具链可以通用化；Spec/Status 分离对应"面向终态"——期望与现实分离；resourceVersion 对应"Level-triggered"——基于当前状态做并发控制；Informer/WorkQueue/Reconcile 对应"控制器模式"——观察-比较-行动的协调循环。理解了设计哲学，再来看这些技术细节，会发现它们不是随意的设计选择，而是哲学原则的工程映射。后续章节将逐一展开这些技术细节在具体组件中的实现，读者不妨带着"这个机制如何体现设计哲学"的视角继续阅读。
 
 > [!info] 专栏导航
-> 本文是 [[00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 02 篇，深入声明式 API 的技术实现。上一篇 [[01 Kubernetes 的设计哲学：从 Borg 到云原生操作系统]] 建立了设计哲学认知，本文在此基础上讲透声明式 API 的工程落地。下一篇 [[03 架构全景：控制平面、数据平面与一个 Pod 的完整生命周期]] 将从组件视角拆解 K8s 的整体架构——每个组件的职责、内部工作机制和交互方式。
+> 本文是 [[云原生/Kubernetes/Kubernetes架构深度剖析/00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 02 篇，深入声明式 API 的技术实现。上一篇 [[01 Kubernetes 的设计哲学：从 Borg 到云原生操作系统]] 建立了设计哲学认知，本文在此基础上讲透声明式 API 的工程落地。下一篇 [[03 架构全景：控制平面、数据平面与一个 Pod 的完整生命周期]] 将从组件视角拆解 K8s 的整体架构——每个组件的职责、内部工作机制和交互方式。
 
 ---
 

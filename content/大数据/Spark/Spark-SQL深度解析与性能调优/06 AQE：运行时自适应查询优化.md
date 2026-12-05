@@ -50,15 +50,15 @@ sequenceDiagram
     participant ASP as AdaptiveSparkPlanExec
     participant QS as QueryStage
     participant DS as DAGScheduler
-    participant OPT as AQEOptimizer
+    participant AQO as AQEOptimizer
     participant CE as SimpleCostEvaluator
 
     ASP->>QS: 提交本轮新建的 stage（可并行）
     QS->>DS: 提交物化 job
     DS-->>QS: 完成，shuffle 文件与分区大小就绪
     QS-->>ASP: StageSuccess 事件
-    ASP->>OPT: 把物化子树替换为 LogicalQueryStage 后重优化
-    OPT-->>ASP: 候选逻辑计划
+    ASP->>AQO: 把物化子树替换为 LogicalQueryStage 后重优化
+    AQO-->>ASP: 候选逻辑计划
     ASP->>ASP: 重新物理规划得到候选物理计划
     ASP->>CE: 比较候选计划与当前计划的代价
     alt 候选更优
@@ -79,7 +79,7 @@ sequenceDiagram
 | `BroadcastQueryStageExec` | 显式广播、join 构建侧被判定可广播 | 广播结果的总字节数 | 决定构建侧是否仍然成立，必要时反向降级 |
 | `ResultQueryStageExec` | 剩余计划的末尾 | 无（不再产生新 stage） | 只做最后一次读侧优化，不再重规划 |
 
-这张表也说明了 AQE 的信息来源有多窄：它所有的判断都建立在"已经落盘的那一段有多大"之上，对落盘之前的算子、对没有落盘机会的算子，一律没有运行时信息。**信息的边界，就是能力的边界。**
+这张表也说明了 AQE 的信息来源有多窄：它所有的判断都建立在"已经落盘的那一段有多大"之上，对落盘之前的算子、对没有落盘机会的算子，一律没有运行时信息。信息的边界，就是能力的边界。
 
 ## 第 2 章 重规划循环：一个 stage 完成之后
 

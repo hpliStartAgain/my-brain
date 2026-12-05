@@ -36,11 +36,11 @@ BGP-4 由 RFC 4271 于 2006 年正式标准化（其前身可追溯至 1989 年�
 
 在前一篇 [[03 Flannel深度解析——VXLAN、Host-GW与UDP模式|Flannel 深度解析]]中我们看到，Flannel 用最小复杂度打通了跨节点连通性，但也在工程上欠下了三笔必须有人偿还的账：
 
-**第一笔是封包开销的账。** VXLAN 模式每包固定付出 50 字节的头部与一次内核封包/解包的成本，在 RPC 密集型微服务场景下，这笔税会在 PPS 与有效载荷比上同时体现；UDP 模式的用户态转发则更为昂贵。
+第一笔是封包开销的账。 VXLAN 模式每包固定付出 50 字节的头部与一次内核封包/解包的成本，在 RPC 密集型微服务场景下，这笔税会在 PPS 与有效载荷比上同时体现；UDP 模式的用户态转发则更为昂贵。
 
-**第二笔是安全策略的账。** Flannel 只管"通不通"，不管"该不该通"。多租户集群要求的 NetworkPolicy 隔离，在纯 Flannel 部署中只能依靠外挂 Canal 这类缝合方案，把 Calico 的 Felix 策略引擎嫁接进来——这本身就已经暗示了 Calico 在策略侧的不可替代性。
+第二笔是安全策略的账。 Flannel 只管"通不通"，不管"该不该通"。多租户集群要求的 NetworkPolicy 隔离，在纯 Flannel 部署中只能依靠外挂 Canal 这类缝合方案，把 Calico 的 Felix 策略引擎嫁接进来——这本身就已经暗示了 Calico 在策略侧的不可替代性。
 
-**第三笔是规模收敛的账。** Flannel 的每个节点依赖控制面全量推送的静态路由与 ARP/FDB 表项，节点上下线引发的表项刷新要遍历全网；而 BGP 天生就是为"增量通告、按需收敛"设计的协议，节点加入时只需向 Peer 通告几条 UPDATE，离开时有标准的撤销与保活探测机制。
+第三笔是规模收敛的账。 Flannel 的每个节点依赖控制面全量推送的静态路由与 ARP/FDB 表项，节点上下线引发的表项刷新要遍历全网；而 BGP 天生就是为"增量通告、按需收敛"设计的协议，节点加入时只需向 Peer 通告几条 UPDATE，离开时有标准的撤销与保活探测机制。
 
 Calico 的全部设计，可以视为对这三笔账的一次系统性清算。它选择正面回答一个被隧道方案绕开的问题：如果物理网络本来就会路由，为什么不直接让 Pod 流量被路由？在笔者看来，这个问题之所以值得问，是因为它逼出了 CNI 选型中最根本的分歧点——你究竟信不信任自己的 Underlay。
 
@@ -60,7 +60,7 @@ Calico 的核心主张用一句话即可概括：**每个节点就是一台路�
 
 ### 2.2 放弃网桥：/32 主机路由与 cali 接口
 
-Calico 与 Flannel 在单机数据面上最直观的分歧，在于是否使用 Linux Bridge（Flannel 体系中所有 Pod 的 veth 外端都插入 `cni0` 网桥）。Calico 的答案是彻底放弃网桥，代之以**每个 Pod 一条 /32 主机路由**：
+Calico 与 Flannel 在单机数据面上最直观的分歧，在于是否使用 Linux Bridge（Flannel 体系中所有 Pod 的 veth 外端都插入 `cni0` 网桥）。Calico 的答案是彻底放弃网桥，代之以每个 Pod 一条 /32 主机路由：
 
 ```bash
 # Calico 节点上的路由表（节选）
@@ -147,7 +147,7 @@ Felix 是 Calico 真正的灵魂组件，它的职责清单读起来像一份内
 
 Felix 生成的规则体系远不止转发链：除了后文详述的 `cali-from-*`/`cali-to-*` 工作负载链，它还会搭建 `cali-INPUT` 与 `cali-OUTPUT` 两条宿主机保护链——当管理员为节点本身配置了 HostEndpoint 策略时，进出宿主机协议栈（而非仅仅路过转发面）的报文也会进入 Calico 的裁决范围，这让"保护节点 sshd 只允许堡垒机访问"这类诉求与工作负载策略复用同一套语义。规则落地载体上，Felix 传统走 iptables，较新版本亦提供了 nftables 数据面选项以跟进发行版的去 iptables 化潮流，而 eBPF 则是另一条更彻底的技术路线，留待第 8 章展开。
 
-Felix 一个极易被低估的工程决策，是它**从不逐条调用 `iptables -A` 修改规则**。iptables 的每次变更都伴随内核锁与规则链重建，Pod 高频生灭的大集群里，逐条修改会让内核态操作次数爆炸。Felix 的做法是把本节点的目标规则集在内存中整体计算出来，周期性 diff 后用 `iptables-restore` 一次性原子替换——这是声明式思想在内核编程层面的贯彻：不修补现状，而是陈述终态。
+Felix 一个极易被低估的工程决策，是它从不逐条调用 `iptables -A` 修改规则。iptables 的每次变更都伴随内核锁与规则链重建，Pod 高频生灭的大集群里，逐条修改会让内核态操作次数爆炸。Felix 的做法是把本节点的目标规则集在内存中整体计算出来，周期性 diff 后用 `iptables-restore` 一次性原子替换——这是声明式思想在内核编程层面的贯彻：不修补现状，而是陈述终态。
 
 ### 3.2 BIRD 与 confd：成熟守护进程和它的配置木偶师
 
@@ -169,7 +169,7 @@ Typha 是为此引入的**扇出代理层**：它作为 Deployment 部署 2-3 �
 
 ### 3.5 数据存储与部署形态：藏在选项里的自由度
 
-Calico 的"数据存储"层有两个可互换的后端：默认的 **Kubernetes 数据存储（KDD）**把 Calico 的全部状态存为 apiserver 中的 CRD，与 K8s 共用一个 etcd，省去独立存储的运维成本；独立的 **etcd 数据存储**模式则让 Calico 直接持有自己的 etcd 集群——后者多见于超大规模、非 K8s 环境（Calico 本身也能给裸主机、OpenStack 虚机做网络）或对 apiserver 负载极度敏感的集群。部署形态上，手工 manifest 与 tigera-operator（基于 Operator 模式，用 `Installation` CR 声明数据面、IPPool、BGP 拓扑）并存，新集群一律推荐后者——把网络插件自身的生命周期也纳入声明式管理，而不是留在一份越来越难维护的 YAML 大合订本里。
+Calico 的"数据存储"层有两个可互换的后端：默认的 Kubernetes 数据存储（KDD）把 Calico 的全部状态存为 apiserver 中的 CRD，与 K8s 共用一个 etcd，省去独立存储的运维成本；独立的 **etcd 数据存储**模式则让 Calico 直接持有自己的 etcd 集群——后者多见于超大规模、非 K8s 环境（Calico 本身也能给裸主机、OpenStack 虚机做网络）或对 apiserver 负载极度敏感的集群。部署形态上，手工 manifest 与 tigera-operator（基于 Operator 模式，用 `Installation` CR 声明数据面、IPPool、BGP 拓扑）并存，新集群一律推荐后者——把网络插件自身的生命周期也纳入声明式管理，而不是留在一份越来越难维护的 YAML 大合订本里。
 
 ---
 
@@ -177,13 +177,13 @@ Calico 的"数据存储"层有两个可互换的后端：默认的 **Kubernetes 
 
 ### 4.1 iBGP、私有 AS 与 Full-Mesh 的平方困局
 
-Calico 默认让所有节点同属一个私有自治系统——AS 64512（取自 RFC 6996 保留的 64512-65534 私有 AS 段），节点之间运行 **iBGP（internal BGP）**。
+Calico 默认让所有节点同属一个私有自治系统——AS 64512（取自 RFC 6996 保留的 64512-65534 私有 AS 段），节点之间运行 iBGP（internal BGP）。
 
-这里立刻会撞上 iBGP 的一条祖训：为防止路由环路，从一个 iBGP Peer 学到的路由**不得**再通告给其他 iBGP Peer（即水平分割规则）。这意味着路由信息无法像洪水一样逐跳扩散，每个节点必须与集群内所有其他节点直接建立 BGP 会话——**Full-Mesh 全互联**。N 个节点需要 N×(N-1)/2 条 TCP 179 会话：10 节点 45 条尚可一笑置之，100 节点 4950 条就已触目惊心，每条会话都要消耗文件描述符、内存与保活定时器。
+这里立刻会撞上 iBGP 的一条祖训：为防止路由环路，从一个 iBGP Peer 学到的路由**不得**再通告给其他 iBGP Peer（即水平分割规则）。这意味着路由信息无法像洪水一样逐跳扩散，每个节点必须与集群内所有其他节点直接建立 BGP 会话——Full-Mesh 全互联。N 个节点需要 N×(N-1)/2 条 TCP 179 会话：10 节点 45 条尚可一笑置之，100 节点 4950 条就已触目惊心，每条会话都要消耗文件描述符、内存与保活定时器。
 
 ### 4.2 Route Reflector：把平方压回线性
 
-RFC 4456 早就为这个问题准备好了标准答案——**Route Reflector（路由反射器，RR）**。指定少数节点作为 RR，其余节点只需与 RR 建立会话；RR 收到一条 iBGP 路由后，被授予了打破水平分割规则的特权，把它"反射"给所有客户端 Peer。会话数从 O(N²) 降回 O(N)，收敛路径却只多了一跳控制面转发——数据面流量依旧直连，因为 BGP 通告的 NEXT_HOP 始终是路由的原始产生者。
+RFC 4456 早就为这个问题准备好了标准答案——Route Reflector（路由反射器，RR）。指定少数节点作为 RR，其余节点只需与 RR 建立会话；RR 收到一条 iBGP 路由后，被授予了打破水平分割规则的特权，把它"反射"给所有客户端 Peer。会话数从 O(N²) 降回 O(N)，收敛路径却只多了一跳控制面转发——数据面流量依旧直连，因为 BGP 通告的 NEXT_HOP 始终是路由的原始产生者。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -252,11 +252,11 @@ sequenceDiagram
 
 Calico 的 IP 地址管理（calico-ipam）与 Flannel 的"每节点一段大子网"思路形似而神不同，其间的差别在大规模下才会显形。
 
-calico-ipam 以 `IPPool` 定义地址总池（如 `10.244.0.0/16`），但分配的最小单位不是单个 IP，而是**块（Block）**——IPv4 默认 `/26`，即 64 个地址为一块。块通过 `IPAMBlock` CRD 记录在数据存储中，并带有**节点亲和（Block Affinity）**属性：一个块被某个节点申领后，该块内的地址原则上只服务该节点上的 Pod，对外通告时也以 `/26` 为粒度汇聚成一条块路由。
+calico-ipam 以 `IPPool` 定义地址总池（如 `10.244.0.0/16`），但分配的最小单位不是单个 IP，而是**块（Block）**——IPv4 默认 `/26`，即 64 个地址为一块。块通过 `IPAMBlock` CRD 记录在数据存储中，并带有节点亲和（Block Affinity）属性：一个块被某个节点申领后，该块内的地址原则上只服务该节点上的 Pod，对外通告时也以 `/26` 为粒度汇聚成一条块路由。
 
 块设计的收益是双重的。对路由面而言，绝大多数跨节点流量靠 `/26` 块路由命中，BGP 通告量从"每 Pod 一条"降为"每 64 个 Pod 一条"，路由表规模与收敛风暴被压缩了两个数量级；对数据存储而言，地址簿从逐 IP 记录变为逐块位图（bitmap），etcd 里的对象数量同样锐减。
 
-但生活从不安分：某个节点上 Pod 数超过其名下所有块的容量时，calico-ipam 允许**跨块借用（Borrowing）**——从其他节点名下尚有富余的块里借出单个 IP。借来的地址不能被原块路由覆盖，Felix 便为它单独下发并通告一条 /32 主机路由。于是 Calico 的 BGP 路由域里实际流淌着两种粒度的前缀：常态的 `/26` 块路由，与借用产生的零散 `/32` 路由——后者是效率为局部碎片付出的代价，数量通常可控，却也解释了为何在超大规模集群中要关注 `IPAMBlock` 的碎片化监控。
+但生活从不安分：某个节点上 Pod 数超过其名下所有块的容量时，calico-ipam 允许跨块借用（Borrowing）——从其他节点名下尚有富余的块里借出单个 IP。借来的地址不能被原块路由覆盖，Felix 便为它单独下发并通告一条 /32 主机路由。于是 Calico 的 BGP 路由域里实际流淌着两种粒度的前缀：常态的 `/26` 块路由，与借用产生的零散 `/32` 路由——后者是效率为局部碎片付出的代价，数量通常可控，却也解释了为何在超大规模集群中要关注 `IPAMBlock` 的碎片化监控。
 
 `IPPool` 本身还携带几个后文要用的旋钮：`ipipMode` 与 `vxlanMode` 控制隧道策略，`natOutgoing` 决定 Pod 出访集群外时是否做 SNAT，`nodeSelector` 则能把不同 IP 池钉在不同机架或可用区上——譬如给 ARM 节点池单独划一段 Pod CIDR，或为需经专线出网的一批 Pod 指定特定出口网段，让下游防火墙得以按源网段放行。`natOutgoing` 的语义值得单独记一笔：开启后 Pod 访问集群外地址时，报文出节点前被 SNAT 成宿主机 IP，这对外部防火墙白名单友好，却再次模糊了客户端身份——数据中心内若有"直连不伪装"的合规要求，应将其关闭并依靠 BGP 把 Pod 路由发布给物理网络，让 Pod IP 以真实身份抵达企业内网。
 
@@ -276,7 +276,7 @@ calico-ipam 以 `IPPool` 定义地址总池（如 `10.244.0.0/16`），但分配
 
 ### 6.2 IPIP：二十字节的最小隧道
 
-面对这条边界，Calico 的回应不是投降式地全面 VXLAN 化，而是拿出了一件更贴身的武器——**IPIP（IP-in-IP，RFC 2003，1996）**。它把一个完整的 IP 包原样塞进另一个 IP 包的载荷里，没有 UDP 层，没有 VNI，没有二层以太帧头，外层仅仅多出一个 20 字节的 IP 头：
+面对这条边界，Calico 的回应不是投降式地全面 VXLAN 化，而是拿出了一件更贴身的武器——IPIP（IP-in-IP，RFC 2003，1996）。它把一个完整的 IP 包原样塞进另一个 IP 包的载荷里，没有 UDP 层，没有 VNI，没有二层以太帧头，外层仅仅多出一个 20 字节的 IP 头：
 
 ```
 外层 IP 头：src=10.0.1.10 (Node A)  dst=10.0.2.11 (Node B)  protocol=4
@@ -366,7 +366,7 @@ Kubernetes 的 `NetworkPolicy` 是一个纯声明式 API 对象——它躺在 e
 
 `policyTypes` 字段决定了这个"门"装在哪一面：只声明 `Ingress` 则出站依旧敞开，只声明 `Egress` 则入站不受影响，两个都写才是全方向白名单。流量匹配的原子单位有三种选择器——`podSelector` 选同域 Pod、`namespaceSelector` 选整个域、`ipBlock` 直接圈 CIDR（对外部数据库、集群外服务的出站管控全靠它）；一条 `from`/`to` 数组里的多个选择器项是"或"的关系，同一项内部的多个字段则是"与"，这个组合语义写错一次就足以把预期外的流量放进来。
 
-还有一个在 default-deny 之后几乎必踩的坑：**Egress 全拒会连 DNS 一起掐死**。Pod 的域名解析要出站访问 kube-dns 的 UDP/TCP 53，一旦配置了全量 Egress 拒绝而没有放行 DNS 的规则，整个 Namespace 的服务发现会静默瘫痪——应用日志里只剩一堆 "no such host"，却看不到任何拒绝记录。零信任基线落地时，放行 `kube-system` 中 DNS 端点的 Egress 规则必须与 default-deny 同时下发，这几乎成了集群安全加固的第一课。
+还有一个在 default-deny 之后几乎必踩的坑：Egress 全拒会连 DNS 一起掐死。Pod 的域名解析要出站访问 kube-dns 的 UDP/TCP 53，一旦配置了全量 Egress 拒绝而没有放行 DNS 的规则，整个 Namespace 的服务发现会静默瘫痪——应用日志里只剩一堆 "no such host"，却看不到任何拒绝记录。零信任基线落地时，放行 `kube-system` 中 DNS 端点的 Egress 规则必须与 default-deny 同时下发，这几乎成了集群安全加固的第一课。
 
 ### 7.2 Felix 的翻译术：cali-* 链与 ipset
 
@@ -416,11 +416,11 @@ frontend 扩容缩容、Pod 重建换 IP，只需 Felix 往 ipset 里增删成�
 
 `order` 与 `Pass` 的存在让策略有了"先匹配兜底、再逐层细化"的流水线能力——譬如先用一条高优先级全局策略无条件 Deny 掉已知恶意 CIDR，再把判决权 Pass 给各业务 Namespace 自己的 NetworkPolicy。
 
-在匹配维度上，Calico 的策略模型还有几处超越原生 API 的表达力：选择器可以直接匹配 **ServiceAccount**（按服务身份而非按易变的 IP 设防）、可以引用 **NetworkSet**（一组具名 CIDR 的集合，一处维护多处引用）、支持**具名端口**（按 `port: http` 这样的端口名而非裸数字匹配，端口漂移时不用改策略）；另有一类 `StagedNetworkPolicy`，规则照常下发但只记录"若执行会放行/拒绝什么"而不真正执行——新策略上线前先以 staged 形态灰度观察日志，是把安全变更的试错成本降到最低的设计。
+在匹配维度上，Calico 的策略模型还有几处超越原生 API 的表达力：选择器可以直接匹配 ServiceAccount（按服务身份而非按易变的 IP 设防）、可以引用 **NetworkSet**（一组具名 CIDR 的集合，一处维护多处引用）、支持**具名端口**（按 `port: http` 这样的端口名而非裸数字匹配，端口漂移时不用改策略）；另有一类 `StagedNetworkPolicy`，规则照常下发但只记录"若执行会放行/拒绝什么"而不真正执行——新策略上线前先以 staged 形态灰度观察日志，是把安全变更的试错成本降到最低的设计。
 
 ### 7.4 三个典型的隔离姿势
 
-**零信任基线——全默认拒绝：**
+零信任基线——全默认拒绝：
 
 ```yaml
 spec:
@@ -430,7 +430,7 @@ spec:
 
 先关门，再逐项开窗，是任何安全审计的起点配置。
 
-**Namespace 间硬隔离——只放本域：**
+Namespace 间硬隔离——只放本域：
 
 ```yaml
 spec:
@@ -441,7 +441,7 @@ spec:
         matchLabels: {kubernetes.io/metadata.name: team-a}
 ```
 
-**监控例外——放行 Prometheus 抓取：**
+监控例外——放行 Prometheus 抓取：
 
 ```yaml
 spec:
@@ -454,7 +454,7 @@ spec:
 ```
 
 > [!warning] 生产避坑：两个语义不同的"空"
-> `podSelector: {}` 选中的是**本 Namespace 的所有 Pod**；而 `namespaceSelector: {}` 选中的是**集群所有 Namespace**。前者是"本域全员"，后者是"全世界"——一字之差，隔离强度天壤之别。这是 NetworkPolicy 排障中最高频的误配来源，写完策略务必用 `calicoctl get networkpolicy -o yaml` 核对 Felix 实际生成的规则。
+> `podSelector: {}` 选中的是本 Namespace 的所有 Pod；而 `namespaceSelector: {}` 选中的是集群所有 Namespace。前者是"本域全员"，后者是"全世界"——一字之差，隔离强度天壤之别。这是 NetworkPolicy 排障中最高频的误配来源，写完策略务必用 `calicoctl get networkpolicy -o yaml` 核对 Felix 实际生成的规则。
 
 ---
 
@@ -464,7 +464,7 @@ spec:
 
 Calico 在 3.13 版本（2020 年 2 月）引入可选的 eBPF 数据面，动机是 iptables 在大规模下的两宗原罪。
 
-**其一，线性匹配。** kube-proxy 用 iptables 做 Service DNAT，KUBE-SERVICES 链随 Service 数量线性增长，每个报文都要顺序过链——万级 Service 集群里这是每个新建连接都必须支付的 O(N) 税。**其二，整表刷新的抖动。** Endpoint 一变，kube-proxy 就要重算全量规则集、持锁原子替换，规则集越大，锁持有越久，新旧规则交叠窗口内的流量行为越不可预测。
+其一，线性匹配。 kube-proxy 用 iptables 做 Service DNAT，KUBE-SERVICES 链随 Service 数量线性增长，每个报文都要顺序过链——万级 Service 集群里这是每个新建连接都必须支付的 O(N) 税。其二，整表刷新的抖动。 Endpoint 一变，kube-proxy 就要重算全量规则集、持锁原子替换，规则集越大，锁持有越久，新旧规则交叠窗口内的流量行为越不可预测。
 
 eBPF 的答案是把查表换成查哈希：BPF Map（`BPF_MAP_TYPE_HASH`）的查找是 O(1)，与 Service 规模无关；规则的增删改是 Map 元素的增删改，没有"整表重建"这个动作。官方公开数据称两万 Service 规模下 Service 访问延迟从 iptables 模式的数十毫秒级压回毫秒以内——量级参考即可，不必当作合同条款。
 
@@ -472,9 +472,9 @@ eBPF 的答案是把查表换成查哈希：BPF Map（`BPF_MAP_TYPE_HASH`）的�
 
 Calico eBPF 数据面在每个 `cali` 接口（以及物理网卡）的 TC（Traffic Control）ingress/egress 钩子上挂 BPF 程序，报文一进接口就完成全部裁决：查 Service Map 判定是否 ClusterIP 并作 DNAT 选端点，查 Conntrack Map 识别已有连接，查 Policy Map 执行 NetworkPolicy——同一个程序里一次走完，不再像 iptables 时代那样在多条链、多个表之间辗转。连接状态不再依赖内核全局 conntrack 表，而是落在 Calico 自管的 BPF Conntrack Map 中，大并发节点上连内核连接跟踪表被打爆这条经典故障路径也一并绕开了。
 
-比 TC 更靠前的是 **XDP（eXpress Data Path）** 钩子——它在网卡驱动收包路径的最前端执行，早于 skb 分配，Calico 将其用于 DoS 缓解类的早期丢弃（譬如命中黑名单 CIDR 的报文以最小代价就地销毁）以及对宿主机流量的预策略过滤。Service 转发方面，eBPF 模式除常规 SNAT 外还支持 **DSR（Direct Server Return）**：回程报文由后端 Pod 所在节点直接回给客户端而不再折返入口节点，配合 `externalTrafficPolicy: Local` 保留真实客户端 IP 的同时省掉一跳转发——这是 iptables 数据面给不出的路径优化。
+比 TC 更靠前的是 XDP（eXpress Data Path） 钩子——它在网卡驱动收包路径的最前端执行，早于 skb 分配，Calico 将其用于 DoS 缓解类的早期丢弃（譬如命中黑名单 CIDR 的报文以最小代价就地销毁）以及对宿主机流量的预策略过滤。Service 转发方面，eBPF 模式除常规 SNAT 外还支持 DSR（Direct Server Return）：回程报文由后端 Pod 所在节点直接回给客户端而不再折返入口节点，配合 `externalTrafficPolicy: Local` 保留真实客户端 IP 的同时省掉一跳转发——这是 iptables 数据面给不出的路径优化。
 
-值得强调的是连续性：eBPF 模式下**Felix 还是那个 Felix**，策略计算、Selector 解析、声明式语义原封不动，变的只是执行载体从 iptables/ipset 换成 BPF Map。启用时 Operator 将 `linuxDataplane` 切为 `BPF`、按需驱逐 kube-proxy，并由 `bpfKubeProxyIptablesCleanupEnabled` 清理遗留规则。这是"基础设施替应用隐藏复杂性"命题的又一次演示——上层 API 纹丝不动，底下的执行引擎已经换了代。
+值得强调的是连续性：eBPF 模式下Felix 还是那个 Felix，策略计算、Selector 解析、声明式语义原封不动，变的只是执行载体从 iptables/ipset 换成 BPF Map。启用时 Operator 将 `linuxDataplane` 切为 `BPF`、按需驱逐 kube-proxy，并由 `bpfKubeProxyIptablesCleanupEnabled` 清理遗留规则。这是"基础设施替应用隐藏复杂性"命题的又一次演示——上层 API 纹丝不动，底下的执行引擎已经换了代。
 
 两套数据面的取舍并非全优替全劣，工程上至少有三个维度的不对称：
 
@@ -570,9 +570,9 @@ calicoctl get bgppeer -A                     # BGP 邻居配置
 
 **路径一**：跨节点 Pod 不通，同节点正常。 证据链依次是：`calicoctl node status` 看 BGP 会话 → `ip route` 在双方节点核对块路由是否存在 → 若跨子网则确认 IPPool 隧道模式与 `tunl0`/`vxlan.calico` 状态 → 抓包确认报文出了哪一侧网卡。八成以上的此类故障落在 BGP 会话未建立或隧道被安全组拦截。
 
-**路径二：策略配了但行为不对。** `kubectl describe networkpolicy` 确认声明 → `calicoctl get networkpolicy -o yaml` 看 Calico 侧翻译结果 → 目标节点 `iptables -L cali-to-<iface> -n -v` 核对实际规则与命中计数 → `kubectl logs calico-node-xxx -c calico-node` 找 Felix 报错。命中计数是判断"规则在不在、有没有被流量踩到"的直接物证。
+路径二：策略配了但行为不对。 `kubectl describe networkpolicy` 确认声明 → `calicoctl get networkpolicy -o yaml` 看 Calico 侧翻译结果 → 目标节点 `iptables -L cali-to-<iface> -n -v` 核对实际规则与命中计数 → `kubectl logs calico-node-xxx -c calico-node` 找 Felix 报错。命中计数是判断"规则在不在、有没有被流量踩到"的直接物证。
 
-**路径三：新建 Pod 拿不到 IP。** `kubectl describe pod` 看 CNI 报错 → `calicoctl ipam show --show-blocks` 查该节点块是否耗尽或泄漏 → 若为泄漏，对照 kube-controllers 日志中的回收记录定位——块泄漏多发于节点非正常摘除（直接删 Node 对象而未走优雅下线）。
+路径三：新建 Pod 拿不到 IP。 `kubectl describe pod` 看 CNI 报错 → `calicoctl ipam show --show-blocks` 查该节点块是否耗尽或泄漏 → 若为泄漏，对照 kube-controllers 日志中的回收记录定位——块泄漏多发于节点非正常摘除（直接删 Node 对象而未走优雅下线）。
 
 > [!warning] 排障心法
 > Calico 的故障面天然分成三层且互不混淆：控制面（BGP 会话、Felix 到 apiserver/Typha 的 Watch）、配置面（IPPool/BGPPeer/Policy 声明与翻译）、数据面（路由表、iptables/ipset、隧道口）。排障的铁律是先定位层再动手——`node status` 管第一层，`calicoctl get` 管第二层，`ip route`/`iptables -L` 管第三层。在错误的层里找证据，是 Calico 排障最常见的自我消耗。
@@ -611,7 +611,7 @@ calicoctl get bgppeer -A                     # BGP 邻居配置
 ### 11.3 什么场景下不选 Calico
 
 - **团队完全没有网络工程储备**：BGP、RR、MTU、安全组协议号这些概念一旦成为排障门槛，Flannel 的傻瓜式确定性反而更划算；
-- **需要 L7 策略与深度可观测**：基于 HTTP 路径、Kafka Topic 的七层策略是 Cilium 的主场，Calico 的 L3/L4 鞭长莫及；
+- 需要 L7 策略与深度可观测：基于 HTTP 路径、Kafka Topic 的七层策略是 Cilium 的主场，Calico 的 L3/L4 鞭长莫及；
 - 底层网络彻底不可控且拒绝一切隧道：极端受限环境没有纯路由空间，只能全量 VXLAN，此时 Calico 与隧道插件的差异被抹平；
 - **超大规模且绑定托管服务**：万节点级超大规模或深度托管场景，云厂商 CNI（如 AWS VPC CNI）与 Cilium 的组合往往更顺滑。
 
@@ -631,7 +631,7 @@ calicoctl get bgppeer -A                     # BGP 邻居配置
    - [RFC 4456: BGP Route Reflection: An Alternative to Full Mesh Internal BGP (IBGP)](https://datatracker.ietf.org/doc/html/rfc4456)
    - [RFC 2003: IP Encapsulation within IP](https://datatracker.ietf.org/doc/html/rfc2003)
    - [RFC 6996: Autonomous System (AS) Reservation for Private Use](https://datatracker.ietf.org/doc/html/rfc6996)
-2. **Calico 官方文档与代码库**：
+2. Calico 官方文档与代码库：
    - [Project Calico Documentation](https://docs.tigera.io/calico/latest/about/)
    - [projectcalico/calico GitHub Repository](https://github.com/projectcalico/calico)
    - [BIRD Internet Routing Daemon](https://bird.network.cz/)

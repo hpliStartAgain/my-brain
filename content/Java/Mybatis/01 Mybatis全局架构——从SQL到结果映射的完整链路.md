@@ -93,7 +93,7 @@ try {
 这段代码暴露了七个结构性痛点，注意它们不是"写得丑"，而是每一处都会在生产环境以具体故障形态出现：
 
 1. **连接管理繁琐**：遗漏 `close()` 导致连接泄漏，最终耗尽连接池，症状是应用在低峰期也报 `Connection is not available`；
-2. **SQL 与 Java 代码耦合**：SQL 硬编码在字符串里，IDE 不做语法检查，改一个字段要在字符串和实体类两处同步；
+2. SQL 与 Java 代码耦合：SQL 硬编码在字符串里，IDE 不做语法检查，改一个字段要在字符串和实体类两处同步；
 3. **参数设置机械重复**：`ps.setString(1, ...)` 的序号手工维护，SQL 中间插入一个条件，后面所有索引都要重排，错位后报的是"参数类型不匹配"而不是"索引写错了"；
 4. **结果集映射冗长**：每列一次 `rs.getXxx()`，新增字段必须同步改映射代码，漏改的表现是字段静默为 `null`；
 5. **异常处理割裂**：`SQLException` 是受检异常，业务代码被 try-catch 淹没，真正的业务语义被埋在 `finally` 块后面；
@@ -383,8 +383,8 @@ Mapper 的定义有两个来源，注解与 XML。注解由 `MapperAnnotationBui
 
 - **命名空间拼写不一致**：接口是 `com.acme.order.mapper.OrderMapper`，XML 写成 `com.acme.order.mapper.orderMapper`（大小写）或少了某一段包名。启动无异常。
 - **XML 没被打包进产物**：Maven 默认只把 `src/main/java` 下的 `.java` 编译进 `target/classes`，`*.xml` 除非放在 `src/main/resources` 或配置了 `resource` 过滤，否则被丢弃。本地 IDE 直接读源码目录能跑，打成 jar 之后失效。
-- **`mapper-locations` 通配符用错**：`classpath:mapper/**/*.xml` 只会取第一个匹配的 classpath 根，多模块工程里其余 jar 中的同名目录不会被扫描；必须写 `classpath*:mapper/**/*.xml`。
-- **`@MapperScan` 包范围不含**：`MapperRegistry` 里没有这个接口，`MapperProxyFactory` 也就没被创建，注入点会先报 `NoSuchBeanDefinitionException`。
+- `mapper-locations` 通配符用错：`classpath:mapper/**/*.xml` 只会取第一个匹配的 classpath 根，多模块工程里其余 jar 中的同名目录不会被扫描；必须写 `classpath*:mapper/**/*.xml`。
+- `@MapperScan` 包范围不含：`MapperRegistry` 里没有这个接口，`MapperProxyFactory` 也就没被创建，注入点会先报 `NoSuchBeanDefinitionException`。
 
 四种形态的运行期症状高度相似，排查时先看启动日志里有没有这个 namespace 的解析记录，再看 jar 里有没有对应的 XML 文件，最后才去怀疑代码。这个顺序能省掉大部分无谓的调试。
 
@@ -449,7 +449,7 @@ public final class MappedStatement {
 }
 ```
 
-这份字段清单是理解"启动期"的钥匙，因为它们的共同点是**全部在构造时定值、此后只读**。`statementType` 决定了运行期创建哪一个 `StatementHandler` 实现，`resultSetType` 与 `fetchSize` 会被直接传给 `Connection.prepareStatement`，`timeout` 会成为 `Statement` 的查询超时，`statementLog` 在构造时就绑定了 logger——换句话说，日志对象的选取发生在解析期而非执行期，一条语句用哪个 logger 从它被解析那一刻就定了。
+这份字段清单是理解"启动期"的钥匙，因为它们的共同点是全部在构造时定值、此后只读。`statementType` 决定了运行期创建哪一个 `StatementHandler` 实现，`resultSetType` 与 `fetchSize` 会被直接传给 `Connection.prepareStatement`，`timeout` 会成为 `Statement` 的查询超时，`statementLog` 在构造时就绑定了 logger——换句话说，日志对象的选取发生在解析期而非执行期，一条语句用哪个 logger 从它被解析那一刻就定了。
 
 `id` 的格式是 `namespace.statementId`。它不是给开发者用的标识符，而是运行期查表的唯一键：`sqlSession.selectOne("com.acme.order.mapper.OrderMapper.selectById", 1L)` 的整个语义就是拿这个字符串去 `mappedStatements` 里取对象。所有命名空间冲突问题的本质，都是"两条不同的语句产出了同一个字符串键"。
 

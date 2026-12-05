@@ -68,6 +68,24 @@
           "value": "public, max-age=86400"
         }
       ]
+    },
+    {
+      "source": "/_vault-assets/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=2592000"
+        }
+      ]
+    },
+    {
+      "source": "/og/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=2592000"
+        }
+      ]
     }
   ],
   "routes": [
@@ -78,7 +96,7 @@
           "type": "header",
           "key": "user-agent",
           "value": {
-            "re": "(?i).*(GPTBot|ChatGPT-User|OAI-SearchBot|ClaudeBot|PerplexityBot|Perplexity-User|CCBot|Bytespider|Diffbot|Amazonbot|meta-externalagent|meta-externalfetcher|Google-Extended|Applebot-Extended).*"
+            "re": "(?i).*(GPTBot|CCBot|Bytespider|Diffbot|Amazonbot|meta-externalagent|Google-Extended|Applebot-Extended).*"
           }
         }
       ],

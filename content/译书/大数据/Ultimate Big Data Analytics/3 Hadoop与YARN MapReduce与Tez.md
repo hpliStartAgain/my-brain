@@ -55,7 +55,7 @@ aliases: []
 - Tez 的优势
 - Tez 在 Hadoop 技术栈中的位置
 
-**Part III：动手实践部分**
+Part III：动手实践部分
 
 - 在伪分布式模式下搭建单节点集群
 - 前置条件
@@ -87,15 +87,15 @@ Docker 是一个平台，允许你在轻量级、可移植的容器中开发、�
 
 Docker 将容器化的概念提升到了一个新的水平，使其易于访问且用户友好。它提供了一个用于构建、共享和运行容器的综合平台。该平台由几个关键组件和工具组成，简化了整个流程：
 
-- **Docker 镜像（Docker Images）**：这是容器的构建块。Docker 镜像是文件系统的快照，包含应用程序代码、运行时、库和设置。镜像使用 Dockerfile 定义，该文件指定了创建镜像的步骤。
+- Docker 镜像（Docker Images）：这是容器的构建块。Docker 镜像是文件系统的快照，包含应用程序代码、运行时、库和设置。镜像使用 Dockerfile 定义，该文件指定了创建镜像的步骤。
 
-- **Docker 容器（Docker Containers）**：Docker 容器是 Docker 镜像的实例。它们封装了应用程序的运行时环境，以及其隔离的文件系统、网络和进程空间。容器在从开发者笔记本电脑到生产服务器的各种环境中一致运行。
+- Docker 容器（Docker Containers）：Docker 容器是 Docker 镜像的实例。它们封装了应用程序的运行时环境，以及其隔离的文件系统、网络和进程空间。容器在从开发者笔记本电脑到生产服务器的各种环境中一致运行。
 
 - **Docker Hub**：Docker Hub 是 Docker 镜像的中央仓库。它允许开发者公开或私下共享其镜像，从而方便分发应用程序和服务。
 
-- **Docker Compose**：Docker Compose 是一个简化多容器应用程序编排的工具。它使用简单的 YAML 文件来定义应用程序所需的服务、网络和卷。该工具在开发和测试环境中特别有用。
+- Docker Compose：Docker Compose 是一个简化多容器应用程序编排的工具。它使用简单的 YAML 文件来定义应用程序所需的服务、网络和卷。该工具在开发和测试环境中特别有用。
 
-- **Docker Swarm 和 Kubernetes**：这些是容器编排平台，帮助管理在机器集群中容器的部署、扩展和运行。它们提供高级功能，确保高可用性、负载均衡和自动扩展。
+- Docker Swarm 和 Kubernetes：这些是容器编排平台，帮助管理在机器集群中容器的部署、扩展和运行。它们提供高级功能，确保高可用性、负载均衡和自动扩展。
 
 ## 安装 Docker
 
@@ -109,7 +109,7 @@ Docker 提供了一个在 Windows 笔记本上设置其平台的简单过程。�
 
 在开始安装过程之前，确保你的 Windows 笔记本满足 Docker 的系统要求。Docker Desktop for Windows 要求 Windows 10 专业版、企业版或教育版（64 位），并启用 Hyper-V。同时，确保在笔记本的 BIOS 设置中启用了虚拟化。
 
-**步骤 2：下载 Docker Desktop**
+步骤 2：下载 Docker Desktop
 
 访问 Docker 官方网站，点击下载按钮启动下载。
 
@@ -161,17 +161,17 @@ Hadoop 分布式文件系统（HDFS）的架构是其高效管理和检索跨 co
 
 ### 假设与目标
 
-- **硬件故障（Hardware Failure）**：HDFS 在硬件故障普遍发生的环境中运行。在由众多服务器机器组成的集群中，硬件故障是预料之中的，需要强大的故障检测和自动恢复机制。
+- 硬件故障（Hardware Failure）：HDFS 在硬件故障普遍发生的环境中运行。在由众多服务器机器组成的集群中，硬件故障是预料之中的，需要强大的故障检测和自动恢复机制。
 
-- **流式数据访问（Streaming Data Access）**：HDFS 专为需要流式访问其数据集的应用而设计。与传统文件系统不同，HDFS 优化了批处理，强调高吞吐量数据访问而非低延迟。系统围绕一次写入、多次读取的范式构建，在数据集被创建或导入一次后，随后进行多次分析的场景中效率最高。这些分析通常涉及处理数据集的很大一部分（如果不是全部），因此读取整个数据集的总时间比访问单个记录的延迟更为关键。
+- 流式数据访问（Streaming Data Access）：HDFS 专为需要流式访问其数据集的应用而设计。与传统文件系统不同，HDFS 优化了批处理，强调高吞吐量数据访问而非低延迟。系统围绕一次写入、多次读取的范式构建，在数据集被创建或导入一次后，随后进行多次分析的场景中效率最高。这些分析通常涉及处理数据集的很大一部分（如果不是全部），因此读取整个数据集的总时间比访问单个记录的延迟更为关键。
 
-- **大数据集（Large Data Sets）**：利用 HDFS 的应用程序处理大量数据。HDFS 优化了处理大文件的能力，支持 GB 到 TB 级别的文件，同时保持高数据吞吐量并支持数百万个文件。
+- 大数据集（Large Data Sets）：利用 HDFS 的应用程序处理大量数据。HDFS 优化了处理大文件的能力，支持 GB 到 TB 级别的文件，同时保持高数据吞吐量并支持数百万个文件。
 
-- **简单一致性模型（Simple Coherency Model）**：HDFS 采用一次写入多次读取模型。文件通常被写入、关闭，除了追加或截断外很少被修改。这种方法简化了数据一致性问题，实现了高吞吐量数据访问。
+- 简单一致性模型（Simple Coherency Model）：HDFS 采用一次写入多次读取模型。文件通常被写入、关闭，除了追加或截断外很少被修改。这种方法简化了数据一致性问题，实现了高吞吐量数据访问。
 
-- **"移动计算比移动数据更便宜"（Moving Computation is Cheaper than Moving Data）**：为了获得最佳效率，计算应尽可能在数据附近执行，特别是对于大数据集。HDFS 通过允许应用程序靠近数据来促进这一点，最大限度地减少跨网络的数据传输。
+- "移动计算比移动数据更便宜"（Moving Computation is Cheaper than Moving Data）：为了获得最佳效率，计算应尽可能在数据附近执行，特别是对于大数据集。HDFS 通过允许应用程序靠近数据来促进这一点，最大限度地减少跨网络的数据传输。
 
-- **跨异构平台的便携性（Portability Across Heterogeneous Platforms）**：HDFS 被设计为可跨多种硬件和软件平台移植。这种灵活性鼓励了广泛的采用，并使其成为各种应用的合适选择。
+- 跨异构平台的便携性（Portability Across Heterogeneous Platforms）：HDFS 被设计为可跨多种硬件和软件平台移植。这种灵活性鼓励了广泛的采用，并使其成为各种应用的合适选择。
 
 ### Hadoop 架构的关键组件
 
@@ -263,7 +263,7 @@ Hadoop 使用 HDFS URI 来定位和访问存储在分布式文件系统中的数
 
 Hadoop 具有抽象的文件系统概念，HDFS 只是其中一种实现。Java 抽象类 `org.apache.hadoop.fs.FileSystem` 表示 Hadoop 中文件系统的客户端接口，针对不同的文件系统有多种具体实现。这些文件系统提供了灵活性和与各种存储解决方案的兼容性，使 Hadoop 成为处理不同数据源的多功能平台。支持的文件系统描述如下：
 
-**本地文件系统（Local File System）**
+本地文件系统（Local File System）
 
 - URI：`file:///path/to/your/local/file`
 - 这是用于本地连接磁盘的文件系统，带有客户端校验和。通常用于本地文件操作，支持校验和以确保数据完整性。
@@ -278,17 +278,17 @@ Hadoop 具有抽象的文件系统概念，HDFS 只是其中一种实现。Java 
 - URI：`webhdfs://namenode:port/path/to/hdfs/file`
 - WebHDFS 通过 HTTP 提供对 HDFS 的认证读写访问。它提供了一个 RESTful API 与 HDFS 交互，使其可通过基于 Web 的客户端访问。
 
-**Secure WebHDFS**
+Secure WebHDFS
 
 - URI：`swebhdfs://namenode:port/path/to/hdfs/file`
 - Secure WebHDFS 是 WebHDFS 的 HTTPS 版本。它提供与 WebHDFS 相同的功能，但确保通过 SSL/TLS 进行安全数据传输。
 
-**HAR（Hadoop Archives）**
+HAR（Hadoop Archives）
 
 - URI：`har://path/to/har/file#path/inside/har`
 - Hadoop Archives（HAR）文件系统是在另一个文件系统之上用于归档文件的层。它用于将 HDFS 中的许多文件打包成单个归档文件（HAR 文件），以减少 NameNode 的内存使用。你可以使用 `hadoop archive` 命令创建 HAR 文件。
 
-**View（ViewFileSystem）**
+View（ViewFileSystem）
 
 - URI：`viewfs://(view-name)/path/to/hdfs/file`
 - ViewFileSystem 是其他 Hadoop 文件系统的客户端挂载表。通常用于为联邦 NameNode 创建挂载点，允许你通过单一接口访问来自多个 HDFS 集群的数据。
@@ -317,19 +317,19 @@ Hadoop 具有抽象的文件系统概念，HDFS 只是其中一种实现。Java 
 
 以下是使用 Hadoop 的一些关键优势：
 
-- **可扩展性（Scalability）**：HDFS 构建为可水平扩展，可容纳跨多个服务器的 PB 级数据。它通过将大文件分成较小的块（通常为 128 MB 或 256 MB）、将这些块分布到多个节点上，并允许轻松添加新节点到集群来实现。
+- 可扩展性（Scalability）：HDFS 构建为可水平扩展，可容纳跨多个服务器的 PB 级数据。它通过将大文件分成较小的块（通常为 128 MB 或 256 MB）、将这些块分布到多个节点上，并允许轻松添加新节点到集群来实现。
 
-- **容错性（Fault Tolerance）**：为了确保数据可靠性，HDFS 将每个数据块在集群中的不同节点上复制多次。如果某个节点发生故障，系统可以从副本无缝检索数据。这种容错机制最大限度地减少了数据丢失的风险。
+- 容错性（Fault Tolerance）：为了确保数据可靠性，HDFS 将每个数据块在集群中的不同节点上复制多次。如果某个节点发生故障，系统可以从副本无缝检索数据。这种容错机制最大限度地减少了数据丢失的风险。
 
-- **数据局部性（Data Locality）**：HDFS 通过将计算放置在数据附近来优化数据处理。当调度作业时，最好在所需数据已经存储的节点上执行它。这种方法最大限度地减少了网络数据传输，提高了性能。
+- 数据局部性（Data Locality）：HDFS 通过将计算放置在数据附近来优化数据处理。当调度作业时，最好在所需数据已经存储的节点上执行它。这种方法最大限度地减少了网络数据传输，提高了性能。
 
-- **流式数据访问（Streaming Data Access）**：HDFS 优化了顺序数据访问模式而非随机访问。它非常适合以线性或批处理方式处理大数据集的应用程序，如 MapReduce 作业。
+- 流式数据访问（Streaming Data Access）：HDFS 优化了顺序数据访问模式而非随机访问。它非常适合以线性或批处理方式处理大数据集的应用程序，如 MapReduce 作业。
 
-- **单主节点（Single Master）**：HDFS 遵循主从架构，一个 NameNode 作为主节点，多个 DataNode 作为从节点。NameNode 管理文件系统命名空间，维护元数据，跟踪数据块位置，而 DataNode 存储实际的数据块。
+- 单主节点（Single Master）：HDFS 遵循主从架构，一个 NameNode 作为主节点，多个 DataNode 作为从节点。NameNode 管理文件系统命名空间，维护元数据，跟踪数据块位置，而 DataNode 存储实际的数据块。
 
-- **高吞吐量（High Throughput）**：HDFS 设计用于高吞吐量数据访问而非低延迟操作。它牺牲低延迟读取以换取高效的数据流和批处理，使其适合大数据分析。
+- 高吞吐量（High Throughput）：HDFS 设计用于高吞吐量数据访问而非低延迟操作。它牺牲低延迟读取以换取高效的数据流和批处理，使其适合大数据分析。
 
-- **一次写入多次读取（WORM）**：HDFS 优化了数据写入一次后多次读取的场景。它支持追加操作，但由于其数据不可变性的设计，修改现有数据不那么直接。
+- 一次写入多次读取（WORM）：HDFS 优化了数据写入一次后多次读取的场景。它支持追加操作，但由于其数据不可变性的设计，修改现有数据不那么直接。
 
 总之，HDFS 的架构旨在处理跨分布式集群存储、管理和访问海量数据的挑战，同时优先考虑容错性、可靠性和可扩展性。这一设计使 HDFS 成为大数据处理和存储解决方案的关键组件。
 
@@ -350,20 +350,20 @@ Hadoop 具有抽象的文件系统概念，HDFS 只是其中一种实现。Java 
 
 YARN 的关键组件包括：
 
-**ResourceManager（资源管理器）**：
+ResourceManager（资源管理器）：
 
 - ResourceManager 是 YARN 中资源分配和管理的中央权威。
 - 它由两个主要组件组成：Scheduler（调度器）和 Application Manager（应用程序管理器）。
 - Scheduler 负责将资源分配给集群上运行的各种应用程序，确保最佳的资源利用率。
 - Application Manager 处理作业提交，为应用程序从 ResourceManager 协商资源，并监控这些应用程序的进度和执行。
 
-**NodeManager（节点管理器）**：
+NodeManager（节点管理器）：
 
 - NodeManager 在集群内的各个节点上运行，负责监控其各自节点上的资源使用情况。
 - 它们还管理容器的生命周期，容器是运行应用程序的隔离执行环境。
 - NodeManager 与 ResourceManager 通信，提供每个节点的资源可用性和利用率信息。
 
-**Container（容器）**：
+Container（容器）：
 
 - 容器是 YARN 框架中资源分配的基本单元。
 - 它们封装了特定应用程序的资源需求，如 CPU、内存和其他必要配置。
@@ -378,35 +378,35 @@ YARN 的设计将资源管理和作业调度功能解耦，允许各种数据处
 
 以下是 YARN 如何运行的更详细概述：
 
-1. **应用程序提交（Application Submission）**：应用程序（可以是 MapReduce 作业、Spark 应用程序或其他数据处理任务）通过 Application Manager 提交到 YARN ResourceManager。
+1. 应用程序提交（Application Submission）：应用程序（可以是 MapReduce 作业、Spark 应用程序或其他数据处理任务）通过 Application Manager 提交到 YARN ResourceManager。
 
-2. **资源协商（Resource Negotiation）**：ResourceManager 与位于集群内各个节点上的 NodeManager 协商资源。此协商旨在分配满足应用程序资源需求的容器。
+2. 资源协商（Resource Negotiation）：ResourceManager 与位于集群内各个节点上的 NodeManager 协商资源。此协商旨在分配满足应用程序资源需求的容器。
 
-3. **容器分配（Container Allocation）**：一旦资源协商成功，ResourceManager 将容器分配给应用程序。每个容器代表一个隔离的资源单元供应用程序使用。
+3. 容器分配（Container Allocation）：一旦资源协商成功，ResourceManager 将容器分配给应用程序。每个容器代表一个隔离的资源单元供应用程序使用。
 
-4. **容器启动（Container Launch）**：NodeManager 在其各自的节点上启动分配的容器，确保每个应用程序的资源隔离和分离。
+4. 容器启动（Container Launch）：NodeManager 在其各自的节点上启动分配的容器，确保每个应用程序的资源隔离和分离。
 
-5. **应用程序执行（Application Execution）**：在分配的容器内，应用程序的任务运行，利用分配的 CPU、内存和其他资源。这种隔离确保不同的应用程序不会相互干扰。
+5. 应用程序执行（Application Execution）：在分配的容器内，应用程序的任务运行，利用分配的 CPU、内存和其他资源。这种隔离确保不同的应用程序不会相互干扰。
 
-6. **资源监控（Resource Monitoring）**：NodeManager 持续监控容器内的资源使用情况，并将此信息报告给 ResourceManager。
+6. 资源监控（Resource Monitoring）：NodeManager 持续监控容器内的资源使用情况，并将此信息报告给 ResourceManager。
 
-7. **资源管理（Resource Management）**：ResourceManager 跟踪集群中的资源可用性和分配。它可以根据运行中应用程序不断变化的需求动态调整资源分配。
+7. 资源管理（Resource Management）：ResourceManager 跟踪集群中的资源可用性和分配。它可以根据运行中应用程序不断变化的需求动态调整资源分配。
 
-8. **资源释放（Resource Release）**：一旦应用程序完成任务或不再使用分配的资源，ResourceManager 将释放这些资源，使其可供其他应用程序使用。
+8. 资源释放（Resource Release）：一旦应用程序完成任务或不再使用分配的资源，ResourceManager 将释放这些资源，使其可供其他应用程序使用。
 
 ### YARN 的优势
 
 YARN 的优势如下：
 
-- **多租户（Multi-Tenancy）**：YARN 支持多租户，允许多个应用程序和框架共存并同时高效利用集群资源。
+- 多租户（Multi-Tenancy）：YARN 支持多租户，允许多个应用程序和框架共存并同时高效利用集群资源。
 
-- **可扩展性（Scalability）**：YARN 的模块化架构可以随着集群规模无缝扩展，即使在大集群中也能高效管理资源。为了将 YARN 扩展到超过数千个节点，YARN 通过 YARN Federation 功能支持联邦的概念。联邦允许你透明地将多个 yarn（子）集群连接在一起，使它们看起来像一个单一的大规模集群。这可用于实现更大规模，和/或允许多个独立集群一起用于非常大的作业，或在所有集群中都有容量的租户。
+- 可扩展性（Scalability）：YARN 的模块化架构可以随着集群规模无缝扩展，即使在大集群中也能高效管理资源。为了将 YARN 扩展到超过数千个节点，YARN 通过 YARN Federation 功能支持联邦的概念。联邦允许你透明地将多个 yarn（子）集群连接在一起，使它们看起来像一个单一的大规模集群。这可用于实现更大规模，和/或允许多个独立集群一起用于非常大的作业，或在所有集群中都有容量的租户。
 
-- **灵活性（Flexibility）**：YARN 不仅限于 MapReduce 框架。它支持各种数据处理框架，如 Apache Spark、Apache Tez 等，使 Hadoop 集群对各种工作负载具有多样性。
+- 灵活性（Flexibility）：YARN 不仅限于 MapReduce 框架。它支持各种数据处理框架，如 Apache Spark、Apache Tez 等，使 Hadoop 集群对各种工作负载具有多样性。
 
-- **增强的集群利用率（Enhanced Cluster Utilization）**：YARN 优化资源分配，确保集群得到高效使用并防止资源浪费。
+- 增强的集群利用率（Enhanced Cluster Utilization）：YARN 优化资源分配，确保集群得到高效使用并防止资源浪费。
 
-- **资源隔离（Resource Isolation）**：使用容器为应用程序提供进程隔离，增强了共享集群环境中的安全性、稳定性和可预测性。
+- 资源隔离（Resource Isolation）：使用容器为应用程序提供进程隔离，增强了共享集群环境中的安全性、稳定性和可预测性。
 
 YARN 已成为 Hadoop 集群不可或缺的基础组件，使其能够高效处理多样化和不断变化的工作负载。其资源管理能力对更广泛的 Hadoop 生态系统至关重要，是现代大数据处理和分析解决方案的重要组成部分。
 
@@ -425,19 +425,19 @@ YARN 已成为 Hadoop 集群不可或缺的基础组件，使其能够高效处�
 
 Hadoop 配置文件在 Hadoop 生态系统的设置和运行中起着关键作用。这些文件包含各种设置和参数，决定了 Hadoop 组件应该如何行为。正确配置这些文件对于确保 Hadoop 集群的正常运行至关重要。以下是一些关键的 Hadoop 配置文件：
 
-- **core-site.xml**：此文件包含 Hadoop 公共服务和库使用的核心配置设置。在此文件中设置的一些重要属性包括文件系统 URL（如 HDFS）和默认文件系统。
+- core-site.xml：此文件包含 Hadoop 公共服务和库使用的核心配置设置。在此文件中设置的一些重要属性包括文件系统 URL（如 HDFS）和默认文件系统。
 
-- **hdfs-site.xml**：HDFS 特有的配置文件，保存 Hadoop 分布式文件系统（HDFS）的设置。你可以在此文件中指定与块复制、块大小和数据节点目录相关的属性。
+- hdfs-site.xml：HDFS 特有的配置文件，保存 Hadoop 分布式文件系统（HDFS）的设置。你可以在此文件中指定与块复制、块大小和数据节点目录相关的属性。
 
-- **mapred-site.xml**：mapred-site.xml 文件用于配置 MapReduce 框架。你可以在此文件中定义设置，如作业跟踪器地址、任务跟踪器槽位和 map/reduce 任务规范。
+- mapred-site.xml：mapred-site.xml 文件用于配置 MapReduce 框架。你可以在此文件中定义设置，如作业跟踪器地址、任务跟踪器槽位和 map/reduce 任务规范。
 
-- **yarn-site.xml**：此配置文件对于配置 Apache Hadoop NextGen MapReduce（YARN）资源管理器至关重要。你可以在此处设置参数，如资源管理器和节点管理器实例的数量、内存管理和日志聚合策略。
+- yarn-site.xml：此配置文件对于配置 Apache Hadoop NextGen MapReduce（YARN）资源管理器至关重要。你可以在此处设置参数，如资源管理器和节点管理器实例的数量、内存管理和日志聚合策略。
 
-- **hadoop-env.sh**：此脚本允许你设置影响 Hadoop 行为的环境变量，如 Java 主目录、堆大小和垃圾回收选项。它对于配置 Hadoop 守护进程的运行时环境至关重要。
+- hadoop-env.sh：此脚本允许你设置影响 Hadoop 行为的环境变量，如 Java 主目录、堆大小和垃圾回收选项。它对于配置 Hadoop 守护进程的运行时环境至关重要。
 
-- **yarn-env.sh**：与 hadoop-env.sh 类似，此脚本设置特定于 YARN 资源管理器的环境变量。它用于自定义 YARN 组件的环境。
+- yarn-env.sh：与 hadoop-env.sh 类似，此脚本设置特定于 YARN 资源管理器的环境变量。它用于自定义 YARN 组件的环境。
 
-- **mapred-env.sh**：mapred-env.sh 用于专门为 MapReduce 配置环境变量。你可以定义设置，如 map 和 reduce 任务的 Java 堆大小。
+- mapred-env.sh：mapred-env.sh 用于专门为 MapReduce 配置环境变量。你可以定义设置，如 map 和 reduce 任务的 Java 堆大小。
 
 这些配置文件通常位于 Hadoop 配置目录中（例如 `/etc/hadoop/conf`），其内容可能因集群要求而异。正确配置这些文件可确保 Hadoop 组件无缝协作，高效可靠地执行分布式数据处理任务。
 
@@ -460,14 +460,14 @@ Hadoop 和 YARN 使用各种端口进行框架不同组件之间的通信。以�
 - 默认数据流传输端口：50020
 - 默认 IPC 端口：50075
 
-**ResourceManager（YARN）：**
+ResourceManager（YARN）：
 - 默认 HTTP 端口：8088（Web UI）
 - 默认资源管理器调度器地址：8030
 - 默认资源管理器资源跟踪器地址：8031
 - 默认资源管理器地址：8032
 - 默认资源管理器管理地址：8033
 
-**NodeManager（YARN）：**
+NodeManager（YARN）：
 - 默认容器管理器地址：8040
 - 默认节点管理器本地化器地址：8041
 
@@ -492,23 +492,23 @@ MapReduce 最初由 Google 开发，后来被 Hadoop 采用，它简化了分布
 
 MapReduce 的核心思想是将分布式计算分解为两个基本阶段：**映射（Mapping）**和**归约（Reducing）**。这种方法从函数式编程概念中汲取灵感，特别是映射和归约的过程，涉及将函数应用于数据然后聚合结果。
 
-- **映射阶段（Mapping Phase）**：在映射阶段，数据被分成较小的块并并行处理。每个数据片段被独立分析，对于每条相关信息，生成一个键值对。这些键值对随后根据其键进行分组和排序。
+- 映射阶段（Mapping Phase）：在映射阶段，数据被分成较小的块并并行处理。每个数据片段被独立分析，对于每条相关信息，生成一个键值对。这些键值对随后根据其键进行分组和排序。
 
-- **洗牌和排序（Shuffle and Sort）**：在映射阶段之后，框架执行洗牌和排序操作。此步骤涉及重新组织映射器创建的中间键值对，确保与同一键关联的所有值被分组。这种重新组织对后续的归约阶段至关重要。
+- 洗牌和排序（Shuffle and Sort）：在映射阶段之后，框架执行洗牌和排序操作。此步骤涉及重新组织映射器创建的中间键值对，确保与同一键关联的所有值被分组。这种重新组织对后续的归约阶段至关重要。
 
-- **归约阶段（Reducing Phase）**：在归约阶段，通过对分组和排序的键值对应用归约操作来进行进一步处理。归约操作可以根据数据处理任务的具体要求涉及多种计算、聚合或过滤。
+- 归约阶段（Reducing Phase）：在归约阶段，通过对分组和排序的键值对应用归约操作来进行进一步处理。归约操作可以根据数据处理任务的具体要求涉及多种计算、聚合或过滤。
 
 ### MapReduce 作业的解剖
 
 让我们深入了解 MapReduce 作业的关键组件：
 
-- **输入数据（Input Data）**：指定用于处理的原始数据作为 MapReduce 作业的输入。
+- 输入数据（Input Data）：指定用于处理的原始数据作为 MapReduce 作业的输入。
 
 - **分片（Splits）**：这些数据被分段，每个段分配给一个映射器。
 
 - **映射器（Mapper）**：映射器负责处理输入数据段。它们处理每个记录，执行必要的操作，并发出键值对。重要的是，映射器并发运行，处理各自分配的数据。
 
-- **洗牌和排序（Shuffle and Sort）**：在映射器完成任务后，框架协调洗牌和排序阶段。此阶段涉及对映射器产生的键值对进行排序和分组，以确保与同一键关联的所有值被分组。
+- 洗牌和排序（Shuffle and Sort）：在映射器完成任务后，框架协调洗牌和排序阶段。此阶段涉及对映射器产生的键值对进行排序和分组，以确保与同一键关联的所有值被分组。
 
 - **归约器（Reducer）**：归约器处理在洗牌和排序阶段生成的分组键值对。它们对与每个键关联的值应用归约函数。与映射器类似，归约器并发运行，同时处理不同的键组。
 
@@ -523,17 +523,17 @@ MapReduce 的核心思想是将分布式计算分解为两个基本阶段：**�
 
 以下是 MapReduce 框架的一些关键优势：
 
-- **统一的计算和存储（Unified Compute and Storage）**：在许多 MapReduce 配置中，计算节点和存储节点是共置的，意味着 MapReduce 框架和 Hadoop 分布式文件系统（HDFS）共享相同的节点集。这种安排提供了显著的优势，因为它允许框架智能地在所需数据已经存在的节点上调度任务。因此，这在整个集群中产生了极高的聚合带宽。
+- 统一的计算和存储（Unified Compute and Storage）：在许多 MapReduce 配置中，计算节点和存储节点是共置的，意味着 MapReduce 框架和 Hadoop 分布式文件系统（HDFS）共享相同的节点集。这种安排提供了显著的优势，因为它允许框架智能地在所需数据已经存在的节点上调度任务。因此，这在整个集群中产生了极高的聚合带宽。
 
-- **核心组件（Core Components）**：MapReduce 框架由几个关键组件组成，包括一个主 YARN ResourceManager、每个集群节点一个工作 YARN NodeManager，以及每个应用程序一个 MRAppMaster。
+- 核心组件（Core Components）：MapReduce 框架由几个关键组件组成，包括一个主 YARN ResourceManager、每个集群节点一个工作 YARN NodeManager，以及每个应用程序一个 MRAppMaster。
 
-- **应用程序开发（Application Development）**：至少，开发者需要指定输入和输出位置，并通过实现相关接口或抽象类提供 map 和 reduce 函数。这些规范，连同其他作业参数，构成了作业配置。随后，Hadoop 作业客户端将作业（连同必要的配置和软件）提交给 ResourceManager。ResourceManager 负责将软件和配置分发到工作节点，调度任务，监控其进度，并向作业客户端提供状态更新和诊断信息。
+- 应用程序开发（Application Development）：至少，开发者需要指定输入和输出位置，并通过实现相关接口或抽象类提供 map 和 reduce 函数。这些规范，连同其他作业参数，构成了作业配置。随后，Hadoop 作业客户端将作业（连同必要的配置和软件）提交给 ResourceManager。ResourceManager 负责将软件和配置分发到工作节点，调度任务，监控其进度，并向作业客户端提供状态更新和诊断信息。
 
-- **编程语言（Programming Language）**：虽然 Hadoop 框架本身是用 Java 实现的，但需要注意的是，MapReduce 应用程序不必只用 Java 编写。例如，Hadoop Streaming 允许用户使用各种可执行文件（如 shell 工具）作为映射器和归约器来创建和执行作业。此外，Hadoop Pipes 提供了一个 SWIG 兼容的 C++ API 来实现 MapReduce 应用程序，为基于 Java 的开发提供了替代方案。
+- 编程语言（Programming Language）：虽然 Hadoop 框架本身是用 Java 实现的，但需要注意的是，MapReduce 应用程序不必只用 Java 编写。例如，Hadoop Streaming 允许用户使用各种可执行文件（如 shell 工具）作为映射器和归约器来创建和执行作业。此外，Hadoop Pipes 提供了一个 SWIG 兼容的 C++ API 来实现 MapReduce 应用程序，为基于 Java 的开发提供了替代方案。
 
-- **输入和输出（Input and Output）**：MapReduce 框架专门操作 `<key, value>` 对。本质上，它将作业的输入视为 `<key, value>` 对的集合，并生成类似的 `<key, value>` 对作为作业的输出。这些键和值必须可由框架序列化，因此必须实现 Writable 接口。此外，键类应该实现 WritableComparable 接口，以便框架进行排序。
+- 输入和输出（Input and Output）：MapReduce 框架专门操作 `<key, value>` 对。本质上，它将作业的输入视为 `<key, value>` 对的集合，并生成类似的 `<key, value>` 对作为作业的输出。这些键和值必须可由框架序列化，因此必须实现 Writable 接口。此外，键类应该实现 WritableComparable 接口，以便框架进行排序。
 
-- **可扩展性和容错性（Scalability and Fault Tolerance）**：MapReduce 在可扩展性方面表现出色，通过将工作负载分布到集群中的多台机器上，高效地处理海量数据集。在处理过程中机器或任务发生故障时，框架会自动将任务重新分配给其他可用机器，确保容错性和可靠的执行。
+- 可扩展性和容错性（Scalability and Fault Tolerance）：MapReduce 在可扩展性方面表现出色，通过将工作负载分布到集群中的多台机器上，高效地处理海量数据集。在处理过程中机器或任务发生故障时，框架会自动将任务重新分配给其他可用机器，确保容错性和可靠的执行。
 
 ### MapReduce 的用例
 
@@ -558,7 +558,7 @@ Hadoop Streaming 允许你使用自定义脚本作为 Map 和 Reduce 函数。�
 
 - **Map 阶段**：在 Map 阶段，Hadoop 读取输入数据并将其逐行输入到你的自定义脚本。你的脚本处理每一行并将键值对作为输出发出。Hadoop 收集这些键值对并按键排序。
 
-- **洗牌和排序（Shuffle and Sort）**：在 Map 阶段之后，Hadoop 执行洗牌和排序步骤。它按键分组键值对并对它们进行排序，使特定键的所有值聚集在一起。这是减少 Reduce 阶段网络数据传输的关键步骤。
+- 洗牌和排序（Shuffle and Sort）：在 Map 阶段之后，Hadoop 执行洗牌和排序步骤。它按键分组键值对并对它们进行排序，使特定键的所有值聚集在一起。这是减少 Reduce 阶段网络数据传输的关键步骤。
 
 - **Reduce 阶段**：在 Reduce 阶段，Hadoop 将具有相同键的每组键值对发送到你的自定义 Reduce 脚本。你的脚本处理这些组并将最终的键值对作为输出发出。
 
@@ -566,11 +566,11 @@ Hadoop Streaming 允许你使用自定义脚本作为 Map 和 Reduce 函数。�
 
 以下是 Hadoop Streaming 的优势：
 
-- **易用性（Ease of Use）**：使用 Hadoop Streaming，你可以使用已经熟悉的脚本语言编写 MapReduce 作业，减少与 Java 编程相关的学习曲线。
+- 易用性（Ease of Use）：使用 Hadoop Streaming，你可以使用已经熟悉的脚本语言编写 MapReduce 作业，减少与 Java 编程相关的学习曲线。
 
-- **快速原型开发（Rapid Prototyping）**：它允许快速原型设计和 MapReduce 作业的实验，这对数据分析和探索非常有益。
+- 快速原型开发（Rapid Prototyping）：它允许快速原型设计和 MapReduce 作业的实验，这对数据分析和探索非常有益。
 
-- **集成（Integration）**：你可以将 Hadoop Streaming 作业集成到你现有的数据处理流水线中，即使它们是用不同的脚本语言编写的。
+- 集成（Integration）：你可以将 Hadoop Streaming 作业集成到你现有的数据处理流水线中，即使它们是用不同的脚本语言编写的。
 
 Hadoop Streaming 是简化 MapReduce 应用程序开发的宝贵工具，特别是对于那些更喜欢脚本语言而非 Java 的人。它使数据工程师和数据科学家能够利用 Hadoop 的强大功能，而无需大量的 Java 编程技能，使大数据处理更加可访问和高效。
 
@@ -584,13 +584,13 @@ Apache Tez 是一个强大的数据处理框架，通过提供更灵活和高效
 
 Tez 的两个主要设计主题是：
 
-**赋予最终用户能力（Empowering End Users）：**
+赋予最终用户能力（Empowering End Users）：
 - 富有表现力的数据流定义 API
 - 灵活的 Input-Processor-Output 运行时模型
 - 数据类型无关
 - 简化部署
 
-**执行性能（Execution Performance）：**
+执行性能（Execution Performance）：
 - 相对于 MapReduce 的性能提升
 - 最佳资源管理
 - 运行时计划重配置
@@ -600,7 +600,7 @@ Tez 的两个主要设计主题是：
 
 Tez 架构由几个关键组件组成，它们协同工作以实现复杂的有向无环图（DAG）数据处理。以下是 Apache Tez 架构的概述：
 
-- **Tez Application Master（Tez AM）**：此组件管理 Hadoop 集群中 Tez 应用程序的执行。它与 YARN ResourceManager 协商资源，协调任务执行，并监控应用程序的进度。
+- Tez Application Master（Tez AM）：此组件管理 Hadoop 集群中 Tez 应用程序的执行。它与 YARN ResourceManager 协商资源，协调任务执行，并监控应用程序的进度。
 
 - **有向无环图（DAG）**：Tez 将数据处理作业表示为顶点和边的 DAG。每个顶点对应一个处理任务，而边定义任务之间的数据流。Tez 应用程序可以有多个 DAG，使其适用于复杂的工作流。
 
@@ -608,17 +608,17 @@ Tez 架构由几个关键组件组成，它们协同工作以实现复杂的有�
 
 - **边（Edges）**：边表示顶点之间的数据流。它们指定数据如何从一个顶点传输到另一个顶点。边可以具有各种特征，如数据广播、一对一或一对多数据传输。
 
-- **输入/输出（I/O）处理器（Input/Output Handlers）**：这些组件管理顶点与外部数据源或接收器之间的交互。它们处理数据输入和输出操作，确保处理期间高效的数据移动。
+- 输入/输出（I/O）处理器（Input/Output Handlers）：这些组件管理顶点与外部数据源或接收器之间的交互。它们处理数据输入和输出操作，确保处理期间高效的数据移动。
 
-- **任务调度器（Task Scheduler）**：Tez 包含一个任务调度器，确定 DAG 中任务的执行顺序。它考虑数据可用性、资源约束和优化机会等因素来提高作业性能。
+- 任务调度器（Task Scheduler）：Tez 包含一个任务调度器，确定 DAG 中任务的执行顺序。它考虑数据可用性、资源约束和优化机会等因素来提高作业性能。
 
-- **用户逻辑（User Logic）**：架构的这一部分表示用户提供的实际数据处理逻辑。它包括自定义代码或应用程序，定义 DAG 中顶点的行为。
+- 用户逻辑（User Logic）：架构的这一部分表示用户提供的实际数据处理逻辑。它包括自定义代码或应用程序，定义 DAG 中顶点的行为。
 
-- **洗牌和合并（Shuffle and Merge）**：Tez 高效处理顶点之间的数据洗牌和合并，减少数据传输开销。它提供了对任务之间数据交换方式的细粒度控制。
+- 洗牌和合并（Shuffle and Merge）：Tez 高效处理顶点之间的数据洗牌和合并，减少数据传输开销。它提供了对任务之间数据交换方式的细粒度控制。
 
-- **Yet Another Resource Negotiator（YARN）**：Tez 运行在 YARN 之上，YARN 管理集群资源。YARN 确保 Tez 应用程序获得必要的计算资源以高效执行。
+- Yet Another Resource Negotiator（YARN）：Tez 运行在 YARN 之上，YARN 管理集群资源。YARN 确保 Tez 应用程序获得必要的计算资源以高效执行。
 
-- **分布式缓存（Distributed Cache）**：Tez 应用程序可以使用 Hadoop 的分布式缓存将文件、归档或其他资源分发到集群节点上运行的任务。这有助于管理跨任务的共享数据或资源。
+- 分布式缓存（Distributed Cache）：Tez 应用程序可以使用 Hadoop 的分布式缓存将文件、归档或其他资源分发到集群节点上运行的任务。这有助于管理跨任务的共享数据或资源。
 
 总体而言，Apache Tez 的架构旨在为用户提供富有表现力的数据流定义 API、灵活的运行时模型和最佳资源管理。它实现了改进的性能、高效的任务协调和动态数据流决策，使其成为大数据处理工作流的强大选择。
 
@@ -626,19 +626,19 @@ Tez 架构由几个关键组件组成，它们协同工作以实现复杂的有�
 
 Tez 的优势包括：
 
-- **相对于 MapReduce 的性能提升**：与 MapReduce 相比，Apache Tez 通过多项优化实现了显著的性能提升。它消除了连续计算之间的复制写入障碍，简化了数据流并减少了冗余。此外，Tez 减少了工作流作业的作业启动开销，确保更快的任务启动。它消除了每个工作流作业中 map 读取的额外阶段，提高了数据处理效率。此外，Tez 缓解了在前一个作业完成后启动的工作流作业所经历的队列和资源争用问题，产生了更简化、响应更快的数据处理流水线。
+- 相对于 MapReduce 的性能提升：与 MapReduce 相比，Apache Tez 通过多项优化实现了显著的性能提升。它消除了连续计算之间的复制写入障碍，简化了数据流并减少了冗余。此外，Tez 减少了工作流作业的作业启动开销，确保更快的任务启动。它消除了每个工作流作业中 map 读取的额外阶段，提高了数据处理效率。此外，Tez 缓解了在前一个作业完成后启动的工作流作业所经历的队列和资源争用问题，产生了更简化、响应更快的数据处理流水线。
 
 ![[Pasted image 20260517215247.png]]
 *图 3.10：Tez 消除了连续计算之间的复制写入障碍*
 
 Tez 管理复杂 DAG 的能力使得 Apache Hive 和 Apache Pig 等工具能够在单个 Tez 作业中处理以前需要多个 MapReduce 作业的数据，如上图所示。这里，四个 MR 作业被简化为一个作业。
 
-- **运行时计划重配置（Plan Reconfiguration at Runtime）**：Apache Tez 支持动态运行时重配置，在数据处理过程中提供增强的灵活性。它根据数据大小、用户操作资源、可用集群资源和数据局部性等因素动态调整运行时并发控制。Tez 还支持在运行中高级修改数据流图结构，允许高效地适应不断变化的处理需求。它与查询优化协作促进渐进式图构建，确保你的数据处理任务可以根据需要无缝演进和扩展。
+- 运行时计划重配置（Plan Reconfiguration at Runtime）：Apache Tez 支持动态运行时重配置，在数据处理过程中提供增强的灵活性。它根据数据大小、用户操作资源、可用集群资源和数据局部性等因素动态调整运行时并发控制。Tez 还支持在运行中高级修改数据流图结构，允许高效地适应不断变化的处理需求。它与查询优化协作促进渐进式图构建，确保你的数据处理任务可以根据需要无缝演进和扩展。
 
 ![[Pasted image 20260517215256.png]]
 *图 3.11：Tez 最佳资源管理*
 
-- **最佳资源管理（Optimal Resource Management）**：Tez 通过重用以启动新任务来高效利用 YARN 容器，从而最小化资源开销。此外，它通过利用 YARN 容器跨任务共享对象来最大化资源利用率，提高性能并减少冗余资源分配的需求。这些资源管理技术有助于提高 Tez 中数据处理任务的整体效率和可扩展性。
+- 最佳资源管理（Optimal Resource Management）：Tez 通过重用以启动新任务来高效利用 YARN 容器，从而最小化资源开销。此外，它通过利用 YARN 容器跨任务共享对象来最大化资源利用率，提高性能并减少冗余资源分配的需求。这些资源管理技术有助于提高 Tez 中数据处理任务的整体效率和可扩展性。
 
 ### Tez 在 Hadoop 技术栈中的位置
 
@@ -666,11 +666,11 @@ Apache Tez 定位为数据处理的框架，位于 YARN 之上，与其他数据
 
 现在我们对 Hadoop 架构以及 YARN 在资源管理中的角色有了高层次的理解，我们可以开始以下列三种支持的模式之一搭建 Hadoop 集群：
 
-- **本地（独立）模式（Local / Standalone Mode）**：默认情况下，Hadoop 配置为以非分布式模式运行，作为单个 Java 进程。这对调试源代码很有用。
+- 本地（独立）模式（Local / Standalone Mode）：默认情况下，Hadoop 配置为以非分布式模式运行，作为单个 Java 进程。这对调试源代码很有用。
 
-- **伪分布式模式（Pseudo-Distributed Mode）**：Hadoop 也可以在单节点上以伪分布式模式运行，其中每个 Hadoop 守护进程在单独的 Java 进程中运行。这就是我们在本书中用来学习的模式。
+- 伪分布式模式（Pseudo-Distributed Mode）：Hadoop 也可以在单节点上以伪分布式模式运行，其中每个 Hadoop 守护进程在单独的 Java 进程中运行。这就是我们在本书中用来学习的模式。
 
-- **完全分布式模式（Fully Distributed Mode）**：有关设置完全分布式、非平凡集群的信息，请参考官方文档。我们不会在本书中涵盖它，因为它是非平凡的，且一些步骤因生产环境中使用的环境类型（HA、Kerberos 等）而异。
+- 完全分布式模式（Fully Distributed Mode）：有关设置完全分布式、非平凡集群的信息，请参考官方文档。我们不会在本书中涵盖它，因为它是非平凡的，且一些步骤因生产环境中使用的环境类型（HA、Kerberos 等）而异。
 
 ### 在伪分布式模式下搭建单节点集群
 
@@ -690,7 +690,7 @@ Apache Tez 定位为数据处理的框架，位于 YARN 之上，与其他数据
 - 要使用管理远程 Hadoop 守护进程的 Hadoop 脚本，你需要安装 ssh 并运行 sshd（SSH 守护进程）。
 - 还建议安装 pdsh 以改进 SSH 资源管理。
 
-**Docker 作为替代方案**：
+Docker 作为替代方案：
 - 如果你对开发环境使用 Docker，满足这些前置条件将变得更加简单，无论你的主机操作系统是什么。
 
 **访问章节代码脚本**：
@@ -708,20 +708,20 @@ Apache Tez 定位为数据处理的框架，位于 YARN 之上，与其他数据
 - 为了简化读者的设置过程，我们在 Docker 容器中以 root 用户身份运行所有命令。
 - 请注意，在生产集群中以 root 用户身份运行是被强烈反对的，除非你对相关影响有深刻的理解。
 
-**步骤 3：更新 APT 仓库**
+步骤 3：更新 APT 仓库
 - 我们更新高级软件包工具（APT）仓库，以确保我们能够访问最新的软件包信息。
 
 **步骤 4：Java 安装**
 - 在我们的 Docker 镜像中，我们从 `openjdk-r/ppa` 安装 Java 8，因为它是 Hadoop 兼容的版本之一。
 
-**步骤 5：实用工具和 SSH 设置**
+步骤 5：实用工具和 SSH 设置
 - 为了增加便利，我们安装各种实用工具，这些工具可以在整个 Hadoop 设置和使用过程中辅助完成任务。
 
 按照以下 Dockerfile 片段所示的步骤，你将创建一个已准备好必要前置条件的 Docker 镜像，使你无论主机操作系统是什么，都能更轻松地开始使用 Hadoop。
 
 ### 搭建 Hadoop、YARN 和 MR
 
-**步骤 6：下载并解压 tar 文件**
+步骤 6：下载并解压 tar 文件
 
 要获取 Hadoop 发行版，请从 Apache 下载镜像之一下载最新的稳定版本。截至撰写本书时，最新版本是 hadoop-3.3.6。你可以从此链接获取：
 
@@ -729,7 +729,7 @@ Apache Tez 定位为数据处理的框架，位于 YARN 之上，与其他数据
 https://dlcdn.apache.org/hadoop/common/hadoop-3.3.6/hadoop-3.3.6.tar.gz
 ```
 
-**步骤 7：配置文件并复制 Bootstrap 脚本**
+步骤 7：配置文件并复制 Bootstrap 脚本
 
 下一步涉及通过编辑以下基本文件并将其复制到 Docker 容器中来配置 Hadoop 和 YARN：
 
@@ -781,18 +781,18 @@ hadoop namenode -format
 https://github.com/simhadri-g/AnalyticsWithHadoop/tree/main/Chapter-3
 ```
 
-**步骤 8：创建用户并暴露所需端口**
+步骤 8：创建用户并暴露所需端口
 
 创建 Hadoop Admin 用户并暴露必要的端口是下一个重要任务。在我们的案例中，需要暴露以下端口：
 
 - **HDFS 端口**：1004、1006、8020、9866、9867、9870、9864、50470、9000
 - **YARN 端口**：8030、8031、8032、8033、8040、8041、8042、8088、10020、19888
 - **SOCKS 端口**：1180
-- **HDFS datanode**：9866
+- HDFS datanode：9866
 
 此过程确保建立必要的网络通信和访问，以便 Hadoop 和 YARN 有效运行。
 
-**步骤 9：包含 Hadoop 和前置条件的完整 Dockerfile**
+步骤 9：包含 Hadoop 和前置条件的完整 Dockerfile
 
 ```dockerfile
 # 步骤 1：平台选择
@@ -863,7 +863,7 @@ EXPOSE 1180
 EXPOSE 9866
 ```
 
-**步骤 10：构建 Docker 镜像**
+步骤 10：构建 Docker 镜像
 
 现在，我们将使用 Dockerfile 构建一个 Docker 镜像，执行以下命令：
 
@@ -924,7 +924,7 @@ AnalyticsWithHadoop\Chapter-3\Docker-setup> docker build -t analytics-with-hadoo
 => => naming to docker.io/library/analytics-with-hadoop            0.0s
 ```
 
-**步骤 11：验证设置并登录到集群**
+步骤 11：验证设置并登录到集群
 
 完成 Hadoop 环境的 Docker 镜像设置后，验证一切是否正常至关重要。以下是确认 Docker 容器顺利运行的步骤：
 
@@ -1033,21 +1033,21 @@ root@localhost:/# jps
 
 各进程说明：
 
-- **1200 SecondaryNameNode**：SecondaryNameNode 是 Hadoop 中的辅助服务，通过定期合并 EditLog 的更改到 FsImage 来帮助主 NameNode 进行检查点操作，防止其增长过大。这有助于在发生 NameNode 故障时减少恢复时间。
+- 1200 SecondaryNameNode：SecondaryNameNode 是 Hadoop 中的辅助服务，通过定期合并 EditLog 的更改到 FsImage 来帮助主 NameNode 进行检查点操作，防止其增长过大。这有助于在发生 NameNode 故障时减少恢复时间。
 
 - **882 NameNode**：NameNode 是 Hadoop 分布式文件系统（HDFS）中的核心组件。它管理文件系统的元数据和命名空间，包括文件、目录及其各自块的信息。NameNode 对文件系统的运行至关重要。
 
-- **154 ResourceManager**：ResourceManager 是 Yet Another Resource Negotiator（YARN）的关键组件，YARN 是 Hadoop 的资源管理和作业调度系统。它将资源分配给集群上运行的各种应用程序，并监控其资源使用情况。
+- 154 ResourceManager：ResourceManager 是 Yet Another Resource Negotiator（YARN）的关键组件，YARN 是 Hadoop 的资源管理和作业调度系统。它将资源分配给集群上运行的各种应用程序，并监控其资源使用情况。
 
-- **284 NodeManager**：NodeManager 是 YARN 的另一个组件。它在集群中的各个节点上运行，负责监控该节点上的资源使用情况并将其报告给 ResourceManager。它还管理容器的执行，容器是运行应用程序任务的隔离环境。
+- 284 NodeManager：NodeManager 是 YARN 的另一个组件。它在集群中的各个节点上运行，负责监控该节点上的资源使用情况并将其报告给 ResourceManager。它还管理容器的执行，容器是运行应用程序任务的隔离环境。
 
-- **1006 DataNode**：DataNode 负责在 HDFS 中存储文件的实际数据块。每个 DataNode 管理其本地磁盘上存储的数据，并定期向 NameNode 发送心跳消息，报告其健康状况和正在存储的块列表。
+- 1006 DataNode：DataNode 负责在 HDFS 中存储文件的实际数据块。每个 DataNode 管理其本地磁盘上存储的数据，并定期向 NameNode 发送心跳消息，报告其健康状况和正在存储的块列表。
 
 在健康集群的上下文中，你应该看到这些进程如上所示正在运行。如果这些进程中的任何一个没有运行，可能表明你的 Hadoop 集群存在需要解决的问题。
 
 验证这些组件可确保你基于 Docker 的 Hadoop 环境已正确设置并准备好进行进一步使用。这是确认前置条件已满足、开发环境运行正常的步骤。
 
-**步骤 12：恭喜！你已经成功搭建了 Hadoop 集群！**
+步骤 12：恭喜！你已经成功搭建了 Hadoop 集群！
 
 给自己鼓掌。如果你能走到这一步，你太棒了。
 
@@ -1077,7 +1077,7 @@ HDFS 是 Hadoop 的分布式文件系统，专为存储和管理大数据集而�
 | `hdfs dfs -chmod` | 更改文件或目录的权限 |
 | `hdfs dfs -mv` | 移动文件/目录 |
 
-**表 3.1：Hadoop 命令**
+表 3.1：Hadoop 命令
 
 #### MapReduce 作业提交命令
 
@@ -1256,22 +1256,22 @@ Hadoop NameNode UI 是一个基于 Web 的图形界面，允许用户和管理�
 
 - **概览（Overview）**：NameNode UI 提供 HDFS 的概览，显示文件系统的总容量、已用空间和剩余空间的详细信息。用户可以快速评估 HDFS 的健康状况。
 
-- **DataNode 信息（DataNode Information）**：用户可以访问集群中各个 DataNode 的信息，包括其状态、块数量和存储容量。这有助于识别可能遇到问题的 DataNode。
+- DataNode 信息（DataNode Information）：用户可以访问集群中各个 DataNode 的信息，包括其状态、块数量和存储容量。这有助于识别可能遇到问题的 DataNode。
 
-- **文件浏览器（File Browser）**：UI 包含一个文件浏览器，允许用户导航 HDFS 目录结构、查看文件属性，并与文件和目录交互。它是探索 HDFS 内容的一个便捷工具，如下图所示。
+- 文件浏览器（File Browser）：UI 包含一个文件浏览器，允许用户导航 HDFS 目录结构、查看文件属性，并与文件和目录交互。它是探索 HDFS 内容的一个便捷工具，如下图所示。
 
 ![[Pasted image 20260517215412.png]]
 *图 3.14：HDFS 文件浏览器 UI*
 
-- **块详细信息（Block Details）**：用户可以检查存储在 HDFS 中的数据块的详细信息，包括其复制状态以及哪些 DataNode 托管副本。这对于理解数据分布和容错至关重要。
+- 块详细信息（Block Details）：用户可以检查存储在 HDFS 中的数据块的详细信息，包括其复制状态以及哪些 DataNode 托管副本。这对于理解数据分布和容错至关重要。
 
-- **实用工具（Utilities）**：一些 NameNode UI 提供触发各种管理操作的实用工具，例如启动或停止安全模式（Safemode），这是文件系统的维护模式。这些工具对集群管理很有帮助。
+- 实用工具（Utilities）：一些 NameNode UI 提供触发各种管理操作的实用工具，例如启动或停止安全模式（Safemode），这是文件系统的维护模式。这些工具对集群管理很有帮助。
 
-- **安全性（Security）**：对 NameNode UI 的访问通常是安全的，需要认证和授权。这确保只有授权用户才能访问和交互 HDFS 元数据。
+- 安全性（Security）：对 NameNode UI 的访问通常是安全的，需要认证和授权。这确保只有授权用户才能访问和交互 HDFS 元数据。
 
-- **日志和诊断（Logs and Diagnostics）**：UI 可能提供对与 NameNode 操作相关的日志文件和诊断信息的访问。这对于调试和故障排除很有价值。
+- 日志和诊断（Logs and Diagnostics）：UI 可能提供对与 NameNode 操作相关的日志文件和诊断信息的访问。这对于调试和故障排除很有价值。
 
-- **自定义（Customization）**：根据 Hadoop 发行版和集群配置，NameNode UI 可能具有管理员或开发人员提供的额外功能和自定义。
+- 自定义（Customization）：根据 Hadoop 发行版和集群配置，NameNode UI 可能具有管理员或开发人员提供的额外功能和自定义。
 
 总之，Hadoop NameNode UI 是监控和管理 HDFS 的关键工具。它提供对文件系统健康状况、DataNode 状态、文件导航和诊断信息的洞察，帮助用户和管理员维护运行良好的 Hadoop 集群。
 
@@ -1286,21 +1286,21 @@ YARN 用户界面（UI）是 Apache Hadoop Yet Another Resource Negotiator（YAR
 
 以下是 YARN UI 的一些主要特性：
 
-- **集群概览（Cluster Overview）**：YARN UI 提供整个集群的概览，显示节点、容器和应用程序等各种资源的当前状态。用户可以一目了然地看到资源如何被分配和利用。
+- 集群概览（Cluster Overview）：YARN UI 提供整个集群的概览，显示节点、容器和应用程序等各种资源的当前状态。用户可以一目了然地看到资源如何被分配和利用。
 
-- **节点信息（Node Information）**：用户可以深入到各个集群节点，查看每个节点的详细状态、可用资源以及正在运行的容器信息。这有助于诊断节点特定问题和优化资源分配。
+- 节点信息（Node Information）：用户可以深入到各个集群节点，查看每个节点的详细状态、可用资源以及正在运行的容器信息。这有助于诊断节点特定问题和优化资源分配。
 
-- **应用程序监控（Application Monitoring）**：UI 列出所有提交的 YARN 应用程序、其状态（例如运行中、已完成、失败）和资源消耗。用户可以跟踪其作业的进度并识别任何性能瓶颈。
+- 应用程序监控（Application Monitoring）：UI 列出所有提交的 YARN 应用程序、其状态（例如运行中、已完成、失败）和资源消耗。用户可以跟踪其作业的进度并识别任何性能瓶颈。
 
-- **日志和诊断（Logs and Diagnostics）**：YARN UI 提供对应用程序日志和诊断信息的访问，使得在运行应用程序时更容易排查问题。这在调试和分析作业失败时特别有用。
+- 日志和诊断（Logs and Diagnostics）：YARN UI 提供对应用程序日志和诊断信息的访问，使得在运行应用程序时更容易排查问题。这在调试和分析作业失败时特别有用。
 
-- **资源队列（Resource Queues）**：在多租户集群中，YARN UI 显示资源队列及其利用率的信息。管理员可以管理队列配置并高效分配资源。
+- 资源队列（Resource Queues）：在多租户集群中，YARN UI 显示资源队列及其利用率的信息。管理员可以管理队列配置并高效分配资源。
 
-- **作业历史（Job History）**：用户可以访问已完成应用程序和作业的历史信息，包括详细日志和资源消耗。这对性能分析和审计很有价值。
+- 作业历史（Job History）：用户可以访问已完成应用程序和作业的历史信息，包括详细日志和资源消耗。这对性能分析和审计很有价值。
 
-- **安全性（Security）**：YARN UI 通常与 Hadoop 的安全机制集成，确保只有授权用户才能访问集群信息并执行操作。
+- 安全性（Security）：YARN UI 通常与 Hadoop 的安全机制集成，确保只有授权用户才能访问集群信息并执行操作。
 
-- **自定义（Customization）**：根据 Hadoop 发行版和集群设置，YARN UI 可能具有发行版开发者或管理员提供的额外功能和自定义。
+- 自定义（Customization）：根据 Hadoop 发行版和集群设置，YARN UI 可能具有发行版开发者或管理员提供的额外功能和自定义。
 
 总之，YARN UI 是管理员和使用 Hadoop 集群工作的用户的关键工具，因为它提供对集群健康状况、资源利用率和作业状态的实时洞察，帮助确保高效的资源管理和作业调度。
 
@@ -1310,7 +1310,7 @@ YARN 用户界面（UI）是 Apache Hadoop Yet Another Resource Negotiator（YAR
 
 ### Java：Word Count MapReduce 作业
 
-**WordCount.java**：代码也可以在 GitHub 仓库中找到。
+WordCount.java：代码也可以在 GitHub 仓库中找到。
 
 ```java
 import java.io.IOException;
@@ -1382,11 +1382,11 @@ public class WordCount {
 
 - **导入语句**：这些行从 Hadoop 库中导入构建 MapReduce 作业所需的类。
 
-- **TokenizerMapper 类**：这是 Mapper 类。它扩展了 `Mapper`，后者是用于将输入数据映射为键值对的 Hadoop 类。在这个类中：
+- TokenizerMapper 类：这是 Mapper 类。它扩展了 `Mapper`，后者是用于将输入数据映射为键值对的 Hadoop 类。在这个类中：
   - 我们定义 `one` 作为值为 1 的 `IntWritable`。这将用于计算每个单词的出现次数。
   - `map` 方法接收输入键值对，将输入文本分词为单词，并发出键值对，其中单词是键，`one` 是值。例如，如果输入文本是 `"Hello World Hello"`，它将发出 `(Hello, 1)`、`(World, 1)` 和 `(Hello, 1)`。
 
-- **IntSumReducer 类**：这是 Reducer 类。它扩展了 `Reducer`，后者是用于归约（聚合）每个键的值的 Hadoop 类。在这个类中：
+- IntSumReducer 类：这是 Reducer 类。它扩展了 `Reducer`，后者是用于归约（聚合）每个键的值的 Hadoop 类。在这个类中：
   - `reduce` 方法接收 Mapper 发出的键值对，并对每个键的值求和。然后发出最终结果，如 `(Hello, 2)`。
 
 - **main 方法**：这是程序的入口点。
@@ -1487,7 +1487,7 @@ River   2
 
 在本小节中，我们将探讨如何使用 Hadoop Streaming 和 Python 实现一个简单的 Word Count 作业。Word Count 是 MapReduce 应用程序的经典示例之一，Hadoop Streaming 允许我们使用 Python 脚本实现这一点。
 
-**Mapper 脚本（mapper.py）**：
+Mapper 脚本（mapper.py）：
 
 ```python
 import sys
@@ -1508,7 +1508,7 @@ for line in sys.stdin:
 - 将每行拆分为单词。
 - 发出键值对，其中键是单词，值是 `1`。
 
-**Reducer 脚本（reducer.py）**：
+Reducer 脚本（reducer.py）：
 
 ```python
 import sys
@@ -1546,7 +1546,7 @@ if current_word:
 - 遍历输入，聚合每个单词的计数。
 - 输出带有单词及其总计数和的键值对。
 
-**使用 Hadoop Streaming 运行 Word Count 作业**：
+使用 Hadoop Streaming 运行 Word Count 作业：
 
 要使用 Hadoop Streaming 运行此 Word Count 作业，你可以使用以下 Hadoop 命令：
 
@@ -1566,7 +1566,7 @@ $HADOOP_HOME/bin/hadoop jar \
 
 要在 Perl 中使用 Hadoop Streaming API 创建 Word Count MapReduce 作业，你需要两个脚本：一个映射器和一个归约器。以下是一个示例：
 
-**Mapper（mapper.pl）**：
+Mapper（mapper.pl）：
 
 ```perl
 #!/usr/bin/perl
@@ -1580,7 +1580,7 @@ while (<>) {
 }
 ```
 
-**Reducer（reducer.pl）**：
+Reducer（reducer.pl）：
 
 ```perl
 #!/usr/bin/perl
@@ -1646,17 +1646,17 @@ $HADOOP_HOME/bin/hadoop jar \
 
 ## 要点回顾
 
-- **Hadoop 生态系统简介**：本章向你介绍了 Hadoop 生态系统，包括 HDFS、YARN、MapReduce 和 Tez。
+- Hadoop 生态系统简介：本章向你介绍了 Hadoop 生态系统，包括 HDFS、YARN、MapReduce 和 Tez。
 
 - **Docker 前置条件**：你学习了搭建 Hadoop 的前置条件，包括 Docker 的简介，Docker 用于集群部署。
 
-- **Hadoop 分布式文件系统（HDFS）**：理解 HDFS 的关键特性和架构，其组件（如 NameNode 和 DataNode）以及它在 Hadoop 中的角色。
+- Hadoop 分布式文件系统（HDFS）：理解 HDFS 的关键特性和架构，其组件（如 NameNode 和 DataNode）以及它在 Hadoop 中的角色。
 
-- **Yet Another Resource Negotiator（YARN）**：探索 YARN 的架构和组件，它是 Hadoop 中的资源管理层，及其优势。
+- Yet Another Resource Negotiator（YARN）：探索 YARN 的架构和组件，它是 Hadoop 中的资源管理层，及其优势。
 
 - **MapReduce 范式**：学习 MapReduce 范式的基础知识，其核心组件，以及处理大数据集的好处。
 
-- **Hadoop Streaming API**：了解 Hadoop Streaming 如何通过允许你使用自定义脚本（如 Python 或 Perl）作为映射器和归约器来简化 MapReduce。
+- Hadoop Streaming API：了解 Hadoop Streaming 如何通过允许你使用自定义脚本（如 Python 或 Perl）作为映射器和归约器来简化 MapReduce。
 
 - **Apache Tez**：理解 Apache Tez 的架构和优势，它提供了相对于 MapReduce 的性能提升、动态运行时并发控制和最佳资源管理。
 
@@ -1666,7 +1666,7 @@ $HADOOP_HOME/bin/hadoop jar \
 
 - **大数据分析**：记住，Hadoop 及其生态系统是大数据分析的基本工具，提供可扩展性、容错性和高效的数据处理能力。
 
-- **在 Hadoop 技术栈中的位置**：理解这些组件在 Hadoop 技术栈中的位置，它们协同工作以管理和处理大量数据。
+- 在 Hadoop 技术栈中的位置：理解这些组件在 Hadoop 技术栈中的位置，它们协同工作以管理和处理大量数据。
 
 - **优势**：认识每个组件的优势，如容错性、可扩展性和改进的性能，使其成为大数据应用的宝贵工具。
 

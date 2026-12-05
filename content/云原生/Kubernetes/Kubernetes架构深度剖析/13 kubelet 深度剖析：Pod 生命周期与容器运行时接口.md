@@ -81,11 +81,11 @@ graph TD
 | **PodManager** | 管理 Pod 配置（来自 API Server 和本地静态文件） |
 | **CRI Runtime** | 通过 gRPC 调用容器运行时 |
 | **PLEG** | 定期查询容器状态，生成生命周期事件 |
-| **StatusManager** | 向 API Server 汇报 Pod 状态 |
+| StatusManager | 向 API Server 汇报 Pod 状态 |
 | **ProbeManager** | 执行 liveness/readiness/startup 探针 |
-| **GarbageCollector** | 清理已退出容器和未使用镜像 |
-| **VolumeManager** | 管理存储卷的挂载/卸载 |
-| **EvictionManager** | 节点资源压力时驱逐 Pod |
+| GarbageCollector | 清理已退出容器和未使用镜像 |
+| VolumeManager | 管理存储卷的挂载/卸载 |
+| EvictionManager | 节点资源压力时驱逐 Pod |
 
 这些组件的协作模式是——PodManager 接收 Pod 配置（来自 API Server 的动态 Pod 与本地静态文件 Pod），SyncPod 把期望状态与实际状态对比并执行协调操作，CRI Runtime 调用容器运行时创建/启动/停止容器，PLEG 定期查询容器状态生成事件触发 SyncPod，ProbeManager 执行健康检查更新 Pod 状态，StatusManager 向 API Server 汇报 Pod 状态，GarbageCollector 清理已退出容器与未使用镜像，VolumeManager 管理存储卷挂载，EvictionManager 在资源压力时驱逐 Pod。
 
@@ -210,13 +210,13 @@ CRI 分为两类服务——RuntimeService 管理沙箱与容器生命周期，I
 
 | 方法 | 说明 |
 |------|------|
-| **RunPodSandbox** | 创建 Pod 沙箱（网络/IPC 命名空间） |
-| **StopPodSandbox** | 停止 Pod 沙箱 |
-| **CreateContainer** | 在沙箱中创建容器（不启动） |
-| **StartContainer** | 启动容器 |
-| **StopContainer** | 停止容器 |
-| **ListContainers** | 列出容器 |
-| **ContainerStats** | 获取容器资源使用 |
+| RunPodSandbox | 创建 Pod 沙箱（网络/IPC 命名空间） |
+| StopPodSandbox | 停止 Pod 沙箱 |
+| CreateContainer | 在沙箱中创建容器（不启动） |
+| StartContainer | 启动容器 |
+| StopContainer | 停止容器 |
+| ListContainers | 列出容器 |
+| ContainerStats | 获取容器资源使用 |
 | **ExecSync** | 在容器中执行命令（如 exec） |
 
 RuntimeService 的方法覆盖了容器生命周期的全部操作——沙箱创建/停止、容器创建/启动/停止/列表、资源统计、命令执行。kubelet 通过这些方法管理 Pod 的容器——SyncPod 调用 RunPodSandbox 创建沙箱，CreateContainer 创建容器，StartContainer 启动容器；PLEG 调用 ListContainers 查询容器状态；kubectl exec 调用 ExecSync 在容器中执行命令。
@@ -304,8 +304,8 @@ PLEG 有一个常见的生产故障——"PLEG is not healthy"。kubelet 定期�
 
 | 探针 | 作用 | 失败行为 |
 |------|------|---------|
-| **livenessProbe** | 容器是否存活 | 重启容器（根据 restartPolicy） |
-| **readinessProbe** | 容器是否就绪 | 从 Service Endpoints 移除（停止流量） |
+| livenessProbe | 容器是否存活 | 重启容器（根据 restartPolicy） |
+| readinessProbe | 容器是否就绪 | 从 Service Endpoints 移除（停止流量） |
 | **startupProbe** | 容器是否启动完成 | 失败前禁用 liveness/readiness 探针 |
 
 三种探针的职责清晰分离。livenessProbe 判断"容器是否需要重启"——失败时 kubelet 重启容器（根据 restartPolicy，默认 Always）。readinessProbe 判断"容器是否准备好接收流量"——失败时 Pod 从 Service 的 Endpoints 移除，流量不再发往该 Pod。startupProbe 判断"容器是否启动完成"——启动期间禁用 liveness/readiness 探针，通过后才启用。这种分离使得"存活"与"就绪"可以独立判断——一个容器可能存活（liveness 通过）但未就绪（readiness 失败），此时容器运行但不接收流量。
@@ -385,8 +385,8 @@ startupProbe 的设计体现了"启动与运行分离"的理念。应用启动�
 | 策略 | 默认值 | 说明 |
 |------|--------|------|
 | **MinAge** | 0 | 容器退出超过此时长才清理 |
-| **MaxPerPodContainer** | 1 | 每个 Pod 保留的已退出容器数 |
-| **MaxContainers** | -1 | 全节点保留的已退出容器总数 |
+| MaxPerPodContainer | 1 | 每个 Pod 保留的已退出容器数 |
+| MaxContainers | -1 | 全节点保留的已退出容器总数 |
 
 容器 GC 清理已退出的容器——容器退出后不立即删除，保留一段时间用于调试（`kubectl logs` 查看已退出容器的日志）。GC 策略控制保留策略——MinAge 控制最短保留时间，MaxPerPodContainer 控制每 Pod 保留的已退出容器数，MaxContainers 控制全节点保留总数。超过限制时，最旧的已退出容器被清理。
 
@@ -396,8 +396,8 @@ startupProbe 的设计体现了"启动与运行分离"的理念。应用启动�
 
 | 阈值 | 默认值 | 行为 |
 |------|--------|------|
-| **HighThresholdPercent** | 85% | 磁盘使用超过时开始清理镜像 |
-| **LowThresholdPercent** | 80% | 清理到此时停止 |
+| HighThresholdPercent | 85% | 磁盘使用超过时开始清理镜像 |
+| LowThresholdPercent | 80% | 清理到此时停止 |
 
 > [!info] 核心概念：镜像 GC 按 LRU 清理
 > 当磁盘使用超过 HighThresholdPercent（85%）时，kubelet 开始清理未使用的镜像——按"最近最少使用"（LRU）排序，先清理最久未用的。清理到 LowThresholdPercent（80%）停止。运行中 Pod 使用的镜像不会被清理。这是 K8s 自动管理节点磁盘空间的机制——无需人工干预。
@@ -500,10 +500,10 @@ kubelet 定期（默认 10 秒）检查这些信号，超过阈值时触发驱�
 
 | 故障 | 症状 | 排查方法 |
 |------|------|---------|
-| **Pod 一直 Pending** | 调度失败 | `kubectl describe pod` 看 Events |
-| **Pod 一直 ContainerCreating** | 镜像拉取失败/CNI 错误 | `kubectl describe pod` 看 Events |
-| **Pod CrashLoopBackOff** | 容器启动失败重启 | `kubectl logs pod` 看容器日志 |
-| **Pod Running 但不在 Endpoints** | readinessProbe 失败 | `kubectl describe pod` 看探针状态 |
+| Pod 一直 Pending | 调度失败 | `kubectl describe pod` 看 Events |
+| Pod 一直 ContainerCreating | 镜像拉取失败/CNI 错误 | `kubectl describe pod` 看 Events |
+| Pod CrashLoopBackOff | 容器启动失败重启 | `kubectl logs pod` 看容器日志 |
+| Pod Running 但不在 Endpoints | readinessProbe 失败 | `kubectl describe pod` 看探针状态 |
 | **节点 NotReady** | kubelet 心跳超时 | 检查 kubelet 进程和网络 |
 | **镜像拉取失败** | ImagePullBackOff | 检查镜像名、Registry 认证、网络 |
 | **容器 OOMKilled** | 内存超限被杀 | 检查 resources.limits.memory |
@@ -513,10 +513,10 @@ kubelet 定期（默认 10 秒）检查这些信号，超过阈值时触发驱�
 | 状态 | 说明 | 常见原因 |
 |------|------|---------|
 | **Pending** | 已提交但未调度 | 资源不足、亲和性不匹配 |
-| **ContainerCreating** | 已调度正在创建容器 | 拉镜像、CNI 配置、挂载卷 |
+| ContainerCreating | 已调度正在创建容器 | 拉镜像、CNI 配置、挂载卷 |
 | **Running** | 容器运行中 | 正常状态 |
-| **CrashLoopBackOff** | 容器反复崩溃重启 | 应用 bug、配置错误、依赖缺失 |
-| **ImagePullBackOff** | 镜像拉取失败 | 镜像名错误、Registry 认证、网络 |
+| CrashLoopBackOff | 容器反复崩溃重启 | 应用 bug、配置错误、依赖缺失 |
+| ImagePullBackOff | 镜像拉取失败 | 镜像名错误、Registry 认证、网络 |
 | **OOMKilled** | 内存超限 | resources.limits.memory 太小 |
 | **Evicted** | 被驱逐 | 节点资源压力（磁盘/内存） |
 
@@ -572,7 +572,7 @@ Pod 状态汇报是 kubelet 的另一个重要职责。StatusManager 负责把 P
 
 第四，kubelet **依赖容器运行时**——kubelet 通过 CRI 调用容器运行时，容器运行时故障会导致 kubelet 无法管理容器（PLEG not healthy）。kubelet 与容器运行时是"管理者与执行者"关系，执行者故障管理者无法工作。容器运行时的健康状况因此必须进入监控项，故障要尽早排查。
 
-第五，kubelet **依赖 cgroup 管理资源**——kubelet 通过 cgroup 限制 Pod 的 CPU/内存使用，cgroup 是 Linux 内核的资源隔离机制。kubelet 为每个 Pod 创建 cgroup，把 Pod 的容器进程放入 cgroup，通过 cgroup 限制资源使用（CPU shares、memory limit）。cgroup 驱动有两种——cgroupfs（直接写 cgroup 文件）与 systemd（通过 systemd 管理容器 cgroup）。K8s 1.24+ 推荐 systemd 驱动，因为 systemd 是大多数 Linux 发行版的 init 系统，用 systemd 管理 cgroup 与系统其他服务一致。kubelet 与容器运行时必须用相同的 cgroup 驱动，否则资源统计不一致——kubelet 用 systemd 统计，容器运行时用 cgroupfs 创建，kubelet 看不到容器运行时创建的 cgroup，导致资源统计缺失。
+第五，kubelet 依赖 cgroup 管理资源——kubelet 通过 cgroup 限制 Pod 的 CPU/内存使用，cgroup 是 Linux 内核的资源隔离机制。kubelet 为每个 Pod 创建 cgroup，把 Pod 的容器进程放入 cgroup，通过 cgroup 限制资源使用（CPU shares、memory limit）。cgroup 驱动有两种——cgroupfs（直接写 cgroup 文件）与 systemd（通过 systemd 管理容器 cgroup）。K8s 1.24+ 推荐 systemd 驱动，因为 systemd 是大多数 Linux 发行版的 init 系统，用 systemd 管理 cgroup 与系统其他服务一致。kubelet 与容器运行时必须用相同的 cgroup 驱动，否则资源统计不一致——kubelet 用 systemd 统计，容器运行时用 cgroupfs 创建，kubelet 看不到容器运行时创建的 cgroup，导致资源统计缺失。
 
 > [!note] 设计哲学：kubelet 是节点本地的协调器
 > kubelet 是 K8s 在每个节点上的"代理人"——它把声明式 API 的期望状态转化为实际的容器操作。但 kubelet 的作用域是"节点本地"——它只管理本节点的 Pod 与容器，不做跨节点协调，不保证应用可用性，不做应用级故障转移。理解 kubelet 的边界，才能正确使用 K8s——节点级管理用 kubelet，集群级协调用控制平面，应用级运维用 Operator。kubelet 的设计体现了 K8s 的分层架构——每层各司其职，通过接口解耦。
@@ -584,7 +584,7 @@ Pod 状态汇报是 kubelet 的另一个重要职责。StatusManager 负责把 P
 kubelet 是控制平面与数据平面的桥梁——把声明式 API 的期望状态转化为实际容器操作。核心组件各司其职：PodManager 接收配置，SyncPod 协调，CRI 执行，PLEG 感知变化，Probe 检查健康，Status 汇报，GC 清理，Volume 管理存储，Eviction 保护节点。SyncPod 七步（沙箱→网络→镜像→创建→启动→PostStart→健康检查）严格顺序依赖、幂等可重复，Pod 优雅终止时先 PreStop 再 SIGTERM 再 SIGKILL。CRI gRPC 接口解耦 kubelet 与容器运行时，containerd 是主流运行时，K8s 1.24 移除 dockershim，cgroup 驱动需与容器运行时一致。PLEG 用拉模型定期轮询容器状态，有固有延迟，"PLEG is not healthy" 常见根因是容器运行时卡死或节点资源耗尽。三种探针分工：liveness 决定重启，readiness 决定 Endpoints，startup 保护慢启动应用，探针结果异步上报到 API Server。VolumeManager 处理 attach/detach/mount，CSI 解耦存储插件。QoS 等级（Guaranteed/Burstable/BestEffort）影响驱逐顺序与 OOM 优先级。驱逐机制在节点资源紧张时按 QoS 优先级驱逐 Pod（硬驱逐立即、软驱逐等待 grace period），与 OOMKilled 的内核被动驱逐不同。kubelet 的边界：只管理本节点 Pod，不保证应用可用性，不做应用级故障转移——节点级用 kubelet，集群级用控制平面，应用级用 Operator。故障排查从心跳与 PLEG 入手，按 Pod 状态分类定位（Pending/ContainerCreating/CrashLoopBackOff/OOMKilled/Evicted/ImagePullBackOff），性能调优关注 max-pods、GC 阈值、驱逐阈值与资源预留。
 
 > [!info] 专栏导航
-> 本文是 [[00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 13 篇，深入 kubelet 的实现。下一篇 [[14 Service 与 kube-proxy：iptables IPVS eBPF 数据面演进]] 将详细讨论 Service 的负载均衡机制和 kube-proxy 的三种数据面模式。
+> 本文是 [[云原生/Kubernetes/Kubernetes架构深度剖析/00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 13 篇，深入 kubelet 的实现。下一篇 [[14 Service 与 kube-proxy：iptables IPVS eBPF 数据面演进]] 将详细讨论 Service 的负载均衡机制和 kube-proxy 的三种数据面模式。
 
 ---
 

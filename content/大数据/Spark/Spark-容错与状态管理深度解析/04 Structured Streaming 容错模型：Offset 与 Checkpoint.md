@@ -62,7 +62,7 @@ hdfs:///streaming/risk_events/
 
 这张图里已经能看出两个容易被忽略的事实。第一，`offsets/` 与 `commits/` 的批号并不总是对齐，图上 offset 到 1362、commit 到 1361，说明最后一次执行没有走完，重启后会重跑 1362。第二，`sources/0/0` 这个文件名里的 `0` 不是批次号，而是 Kafka Source 在第一批时写入的"初始 offset 决议"，一个作业的生命周期里只会写一次。
 
-五类记录里，`metadata` 最像"户口本"：它只在目录刚建好时写一次，用的是 `createAtomic(overwriteIfPossible = false)`，如果文件已存在就抛 `FileAlreadyExistsException`，然后被翻译成"多个查询共用同一路径"的错误。这个设计说明了一件事——**同一个 checkpoint 目录在 Spark 的设计里本来就只属于一个查询**，它没有做任何多写者协调。
+五类记录里，`metadata` 最像"户口本"：它只在目录刚建好时写一次，用的是 `createAtomic(overwriteIfPossible = false)`，如果文件已存在就抛 `FileAlreadyExistsException`，然后被翻译成"多个查询共用同一路径"的错误。这个设计说明了一件事——同一个 checkpoint 目录在 Spark 的设计里本来就只属于一个查询，它没有做任何多写者协调。
 
 `sources/` 这一类经常被误解为"和 offsets 重复了"。它重复的是内容，不重复的是用途：`offsets/` 记的是每一批读了哪一段，`sources/` 记的是 Source 自己的初始化决定。以 Kafka 为例，`startingOffsets` 在第一批被解析成具体的 partition-offset 映射之后立刻写进 `sources/<n>/0`，后续所有重启都不再重新解析。这带来一个副作用：改 `startingOffsets` 对已有 checkpoint 的作业完全无效，它只对新建目录的作业有意义。想把"从头再读一遍"作为补救手段的人，往往就是在这里被绊住的。
 
@@ -125,7 +125,7 @@ v1
 {"topic":{"risk_events":{"0":88207113,"1":88206402,"2":88209177}}}
 ```
 
-版本行只有 `v1` 与 `v2` 两种取值，`v2` 的差别在后续行的组织形式：`v1` 按 source 在计划里出现的顺序逐行排列，`v2` 改成 `sourceId:offset` 的键值对，为的是让 source 增删不再依赖位置。写入侧的默认值仍是 `v1`，由 `spark.sql.streaming.offsetLog.formatVersion`（4.2.0 引入，内部配置，默认 1）控制，只有开启了需要按名字追踪 source 的特性时才会自动抬到 `v2`。这条演进线索本身说明了一件事：**日志格式的版本号和引擎版本号不是一回事**，升级 Spark 不会自动改写已有文件。
+版本行只有 `v1` 与 `v2` 两种取值，`v2` 的差别在后续行的组织形式：`v1` 按 source 在计划里出现的顺序逐行排列，`v2` 改成 `sourceId:offset` 的键值对，为的是让 source 增删不再依赖位置。写入侧的默认值仍是 `v1`，由 `spark.sql.streaming.offsetLog.formatVersion`（4.2.0 引入，内部配置，默认 1）控制，只有开启了需要按名字追踪 source 的特性时才会自动抬到 `v2`。这条演进线索本身说明了一件事：日志格式的版本号和引擎版本号不是一回事，升级 Spark 不会自动改写已有文件。
 
 第二个细节是 `-`。某个 source 在这一批没有产生新数据时，它那一行写的不是空行也不是 `null`，而是一个减号，反序列化时被还原成"这个 source 本批没有 offset"。这是有意的：空行会让"行数等于 source 数"这个隐含约定失效，而 `-` 把位置占住了。这条约定在 2.5 节会变成一条硬断言，`-` 的存在正是为了让断言总能被检查，而不是靠猜。
 
@@ -150,7 +150,7 @@ in current session from '...RocksDBStateStoreProvider' to '...HDFSBackedStateSto
 
 我们不妨反事实地想一想：假如先算完再记 offset，那么"算完了但没来得及记"这个窗口里崩溃，重启后引擎会认为这一批没跑过，于是去问 Source"现在最新到哪了"，而 Source 给的是**现在**的最新位置，不是崩溃那一刻的位置。中间进来的数据会被这一批的边界跨过去，形成一段永远不会被处理的空洞。先记 offset 就堵住了这个洞：offset 一旦落盘，这一批的输入范围就被钉死了，无论后面崩在哪里，重启后重放的都是同一段输入。
 
-代价是另一个方向的：钉死的范围可能被重复处理。这不是缺陷，是取舍——**在"可能重复"和"可能丢失"之间，流处理引擎一律选前者**，因为重复可以由下游的幂等或去重消掉，丢失不能。后面第 4 章讲的恢复三分支，本质就是这套取舍在不同崩溃点上的表现形式。
+代价是另一个方向的：钉死的范围可能被重复处理。这不是缺陷，是取舍——在"可能重复"和"可能丢失"之间，流处理引擎一律选前者，因为重复可以由下游的幂等或去重消掉，丢失不能。后面第 4 章讲的恢复三分支，本质就是这套取舍在不同崩溃点上的表现形式。
 
 ### 2.4 写日志本身也在花时间
 
@@ -236,9 +236,9 @@ flowchart TD
 
 笔者见过的口径里，流传最广的简化说法是："恢复时取有 commit 的最大 batchId，从它后面继续"。这句话在多数时候是对的，但它把两件事揉成了一件，进而导致两个常见误判。
 
-第一，**恢复点不是 commit 决定的，offset 决定的**。代码先取 offset 的最大批号 `L`，再把 `L` 当成"候选执行批"。commit 的作用是回答"候选批是否已经跑完"，不是提供起点。所以在 `C == L - 1` 的分支里，引擎重跑的是 `offsets/L` 里记的那一批，而不是从 `C+1` 向 Source 重新要数据——这两件事在 offset 与 commit 差一批时恰好等价，在差更多批时就不等价了。
+第一，恢复点不是 commit 决定的，offset 决定的。代码先取 offset 的最大批号 `L`，再把 `L` 当成"候选执行批"。commit 的作用是回答"候选批是否已经跑完"，不是提供起点。所以在 `C == L - 1` 的分支里，引擎重跑的是 `offsets/L` 里记的那一批，而不是从 `C+1` 向 Source 重新要数据——这两件事在 offset 与 commit 差一批时恰好等价，在差更多批时就不等价了。
 
-第二，**"有 commit"不等于"结果可见"**。commit 落盘发生在 Sink 的 `addBatch` 返回之后，但"返回"只表示 Sink 认为写成功了，不表示下游读者已经能看到。Delta 的事务日志提交了，Hive Metastore 的元数据可能还没刷新；JDBC 的 `executeBatch` 返回了，MySQL 的主从同步可能还没追上。这中间的时间差里如果下游先做了一次对账，读数就会和 checkpoint 的进度对不上。这不是 checkpoint 的错，是"提交"这个词在两套系统里指的不是同一件事。
+第二，"有 commit"不等于"结果可见"。commit 落盘发生在 Sink 的 `addBatch` 返回之后，但"返回"只表示 Sink 认为写成功了，不表示下游读者已经能看到。Delta 的事务日志提交了，Hive Metastore 的元数据可能还没刷新；JDBC 的 `executeBatch` 返回了，MySQL 的主从同步可能还没追上。这中间的时间差里如果下游先做了一次对账，读数就会和 checkpoint 的进度对不上。这不是 checkpoint 的错，是"提交"这个词在两套系统里指的不是同一件事。
 
 ### 4.2 为什么还需要 `offsets/<L-1>`
 
@@ -253,7 +253,7 @@ the latest batch for commit log is equal or one batch earlier than the latest ba
 
 为什么要前一批？因为一批的输入区间是"上一批的 endOffset 到本批的 endOffset"。`offsets/<L>` 里只记了本批的 endOffset，startOffset 要靠 `offsets/<L-1>` 反推。这也解释了为什么日志文件里没有 startOffset 字段——它是推导出来的，不重复存。
 
-于是恢复对存储的要求就很清楚了：**任意时刻，存储上至少要能看到最后两个 offset 文件**。`minBatchesToRetain` 的默认值 100 远大于 2，所以正常情况下这个前提不构成问题；但一旦有人把它改成 1、或者手工删了文件、或者存储端的可见性出现偏差，这个前提就断了。断了之后的表现不是"退回到更早一批"，而是直接 `IllegalStateException` 终止——引擎没有"猜一个更早的起点"这种降级路径。
+于是恢复对存储的要求就很清楚了：任意时刻，存储上至少要能看到最后两个 offset 文件。`minBatchesToRetain` 的默认值 100 远大于 2，所以正常情况下这个前提不构成问题；但一旦有人把它改成 1、或者手工删了文件、或者存储端的可见性出现偏差，这个前提就断了。断了之后的表现不是"退回到更早一批"，而是直接 `IllegalStateException` 终止——引擎没有"猜一个更早的起点"这种降级路径。
 
 ### 4.3 那个"多调一次 getBatch"的补偿
 
@@ -355,7 +355,7 @@ Note: HDFSMetadataLog doesn't support S3-like file systems as they don't guarant
 in a directory always shows the latest files.
 ```
 
-这句话写在 2020 年之前，那时 S3 的 list 还不保证强一致；今天 S3 对 PUT/DELETE/LIST 已经提供了强一致，所以注释里指的那个具体问题基本消失了。但**注释背后的结论依然成立，只是理由换了**：真正致命的是 rename 的两步性，以及"临时文件写入与改名之间"那段窗口。哪怕 list 是强一致的，一个正在被改名的 checkpoint 文件也可能被另一个读者以"旧名字不存在、新名字也还不存在"的状态看到。
+这句话写在 2020 年之前，那时 S3 的 list 还不保证强一致；今天 S3 对 PUT/DELETE/LIST 已经提供了强一致，所以注释里指的那个具体问题基本消失了。但注释背后的结论依然成立，只是理由换了：真正致命的是 rename 的两步性，以及"临时文件写入与改名之间"那段窗口。哪怕 list 是强一致的，一个正在被改名的 checkpoint 文件也可能被另一个读者以"旧名字不存在、新名字也还不存在"的状态看到。
 
 工程上的处置有三层，可以叠加：
 
@@ -363,7 +363,7 @@ in a directory always shows the latest files.
 2. 打开 `spark.sql.streaming.checkpoint.renamedFileCheck.enabled`（3.4.0 引入，默认 `false`）。打开之后，rename 返回成功还要再 `exists` 一次，不存在就把整批判失败，而不是带着一个其实没写成的 checkpoint 继续跑。配置文档自己也说了适用场景："当 checkpoint 位置在 rename 不保证原子的对象存储上时，考虑开启"。
 3. 用 `spark.sql.streaming.checkpointFileManagerClass` 换上自己实现的 `CheckpointFileManager`，针对具体对象存储的语义写原子写（譬如利用 S3 的多段上传完成即原子、或用外部锁服务）。
 
-第 2 条的成本是一批每写一个 checkpoint 文件就多一次 `exists` 调用。一批要写 2 个进度日志文件、几十个状态文件，一个 300 节点、每天 2000 个批作业的集群，折算下来是每天几十万次额外的元数据请求——对 NameNode 是压力，对对象存储是账单。这就是它默认关闭的真实原因：**原子性检查买到的是确定性，付出的是每批固定的一次往返**。
+第 2 条的成本是一批每写一个 checkpoint 文件就多一次 `exists` 调用。一批要写 2 个进度日志文件、几十个状态文件，一个 300 节点、每天 2000 个批作业的集群，折算下来是每天几十万次额外的元数据请求——对 NameNode 是压力，对对象存储是账单。这就是它默认关闭的真实原因：原子性检查买到的是确定性，付出的是每批固定的一次往返。
 
 ### 5.4 校验和：坏文件比丢文件更难查
 
@@ -391,7 +391,7 @@ in a directory always shows the latest files.
 <checkpoint>/state/<operatorId>/<partitionId>/
 ```
 
-`operatorId` 不是算子的类名，也不是某个稳定哈希，而是 `IncrementalExecution` 在执行计划上按出现顺序自增分配的序号。这一点后面会变成一个具体的坑：**调整有状态算子的顺序，等于给状态换了房间**。
+`operatorId` 不是算子的类名，也不是某个稳定哈希，而是 `IncrementalExecution` 在执行计划上按出现顺序自增分配的序号。这一点后面会变成一个具体的坑：调整有状态算子的顺序，等于给状态换了房间。
 
 每个分区目录里的文件分三类：`<version>.delta` 增量、`<version>.snapshot` 快照、以及 `_metadata/` 目录。`_metadata/metadata` 是算子级元数据（算子 id、状态存储的名字、key 前缀列数、分区数、算子属性），`_metadata/schema` 是状态 schema 的记录，`_metadata/v2/<batchId>` 是 checkpoint format v2 下的按批算子元数据（含当批使用的 schema 文件路径）。
 
@@ -577,7 +577,7 @@ flowchart LR
 
 这是最经典的一类事故，也是 checkpoint 设计里少数几处明确设了防线的地方之一，只不过防线很浅。
 
-浅在哪：`metadata` 文件用 `createAtomic(overwriteIfPossible = false)` 写，第二个作业启动时读到文件已存在，不会报错，而是**直接沿用那个 queryId**——`StreamMetadata.read` 返回 `Some` 就当自己的身份用。真正的冲突要等两个作业开始写同一个 `offsets/<batchId>` 才会暴露：先到的写成功，后到的拿到 `FileAlreadyExistsException`，被翻译成"多个查询正在同时使用该路径"的错误。
+浅在哪：`metadata` 文件用 `createAtomic(overwriteIfPossible = false)` 写，第二个作业启动时读到文件已存在，不会报错，而是直接沿用那个 queryId——`StreamMetadata.read` 返回 `Some` 就当自己的身份用。真正的冲突要等两个作业开始写同一个 `offsets/<batchId>` 才会暴露：先到的写成功，后到的拿到 `FileAlreadyExistsException`，被翻译成"多个查询正在同时使用该路径"的错误。
 
 于是事故的形态有两种。如果两个作业的批次节奏恰好错开，它们会在很长时间里"和平共处"：各自读同一个最新 offset、各写各的批号、互相 purge 对方的文件、各自把 commit 追加进去。等某一天批次号追上，才突然大面积报错。如果节奏一致，第一次写就撞上。前者的破坏力大得多——两份进度日志混在一起之后，这个目录已经无法判断"到底谁跑到哪了"，唯一的处置是删掉重来。
 

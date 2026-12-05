@@ -21,7 +21,7 @@ aliases: [CRD, Operator 模式, Custom Resource Definition, controller-runtime, 
 
 K8s 擅长管理无状态应用——Deployment 管理副本数与滚动更新，HPA 管理自动扩缩容，Service 管理负载均衡，这些内置控制器覆盖了无状态应用的全生命周期。但有状态应用的运维远比"创建 Pod"复杂——数据库需要定时备份、故障恢复、主从切换、版本升级；消息队列需要分区再平衡、broker 扩缩容、副本同步监控；分布式存储需要节点加入/退出、数据再平衡、副本修复。这些运维操作需要"专家知识"——知道什么时候备份、如何切换主从、如何安全升级，不是简单的"创建资源"能覆盖的。
 
-在有 Operator 之前，有状态应用的运维有几种方式。第一，手动运维——运维人员手动执行备份、切换、升级，效率低且易错。第二，脚本自动化——用 Shell/Python 脚本封装运维操作，但脚本不感知集群状态，无法持续协调。第三，外部调度系统——用 Ansible/Puppet 等配置管理工具，但这些工具不与 K8s 集成，无法复用 K8s 的声明式 API 与协调循环。这些方式的共同问题是——**运维知识与 K8s 的声明式协调能力脱节**。
+在有 Operator 之前，有状态应用的运维有几种方式。第一，手动运维——运维人员手动执行备份、切换、升级，效率低且易错。第二，脚本自动化——用 Shell/Python 脚本封装运维操作，但脚本不感知集群状态，无法持续协调。第三，外部调度系统——用 Ansible/Puppet 等配置管理工具，但这些工具不与 K8s 集成，无法复用 K8s 的声明式 API 与协调循环。这些方式的共同问题是——运维知识与 K8s 的声明式协调能力脱节。
 
 这几种方式的局限值得深入。手动运维的局限是"不可重复"——不同运维人员的操作可能不同，难以标准化。脚本自动化的局限是"不感知状态"——脚本执行完就结束，不持续监控应用状态，应用出问题时脚本不知道。外部调度系统的局限是"不与 K8s 集成"——Ansible/Puppet 操作 K8s 资源需要额外配置，无法复用 K8s 的 Watch/Informer 机制，无法实时响应状态变化。
 
@@ -29,7 +29,7 @@ Operator 模式解决了这些局限——它把运维知识编码到 K8s 控制
 
 ### 1.2 CoreOS 与 Operator 模式
 
-2016 年，CoreOS（后被 Red Hat 收购）提出 Operator 模式。Operator 的核心理念是——**把运维专家的知识编码到 K8s 控制器中**。一个数据库 Operator 不仅创建 StatefulSet/Service，还持续 Watch 数据库状态，自动执行备份、故障检测、主从切换、版本升级——这些原本需要 DBA 人工操作的运维任务，由 Operator 自动完成。
+2016 年，CoreOS（后被 Red Hat 收购）提出 Operator 模式。Operator 的核心理念是——把运维专家的知识编码到 K8s 控制器中。一个数据库 Operator 不仅创建 StatefulSet/Service，还持续 Watch 数据库状态，自动执行备份、故障检测、主从切换、版本升级——这些原本需要 DBA 人工操作的运维任务，由 Operator 自动完成。
 
 Operator 的技术实现基于两个 K8s 扩展机制——CRD（Custom Resource Definition）定义新的 API 资源类型（譬如 `Database`），自定义控制器（Custom Controller）持续 Watch 这个资源并执行协调逻辑。CRD 提供"语法"——定义资源的字段结构；控制器提供"语义"——管理资源的行为逻辑。两者结合，Operator 把"Database 这个资源"的声明式 API 与"数据库运维"的协调逻辑统一到 K8s 内。
 
@@ -53,7 +53,7 @@ graph TD
     class Ops ops
 ```
 
-Operator 模式的价值在于——**运维知识可复用、可分发、可演进**。一个高质量的数据库 Operator 凝聚了 DBA 的运维经验，任何团队部署这个 Operator 就获得了这些经验，不需要自己摸索。Operator 可以版本化、开源、社区维护——譬如 Prometheus Operator、Cert-Manager、ArgoCD 都是成功的 Operator 项目，它们的运维知识被社区持续打磨，比单个团队的私有脚本更可靠。
+Operator 模式的价值在于——运维知识可复用、可分发、可演进。一个高质量的数据库 Operator 凝聚了 DBA 的运维经验，任何团队部署这个 Operator 就获得了这些经验，不需要自己摸索。Operator 可以版本化、开源、社区维护——譬如 Prometheus Operator、Cert-Manager、ArgoCD 都是成功的 Operator 项目，它们的运维知识被社区持续打磨，比单个团队的私有脚本更可靠。
 
 > [!info] 核心概念：Operator 把运维知识编码到控制器
 > Operator 的核心理念是把运维专家的知识编码到 K8s 控制器中——自动化备份、恢复、升级、扩缩容等原本需要人工操作的运维任务。这是 Operator 区别于 Helm 的本质——Helm 渲染模板创建资源，Operator 持续协调执行运维。Operator 的价值不在"创建资源"，而在"自动化运维"。
@@ -66,7 +66,7 @@ Operator 模式的价值在于——**运维知识可复用、可分发、可演
 
 ### 2.1 什么是 CRD
 
-**CRD（Custom Resource Definition）** 允许用户定义新的 K8s API 资源类型。定义 CRD 后，用户可以用 `kubectl get <custom-resource>` 操作自定义资源，就像操作内置资源一样。
+CRD（Custom Resource Definition） 允许用户定义新的 K8s API 资源类型。定义 CRD 后，用户可以用 `kubectl get <custom-resource>` 操作自定义资源，就像操作内置资源一样。
 
 ```yaml
 apiVersion: apiextensions.k8s.io/v1
@@ -122,7 +122,7 @@ spec:
 | **versions** | API 版本列表 |
 | **schema** | OpenAPI v3 Schema 验证 |
 | **subresources** | status 和 scale 子资源 |
-| **additionalPrinterColumns** | kubectl get 的额外列 |
+| additionalPrinterColumns | kubectl get 的额外列 |
 | **conversion** | 多版本间的转换策略 |
 
 CRD 的字段设计体现了 K8s API 的通用模式——group/version/kind 区分资源类型，scope 控制资源可见范围，schema 验证字段合法性，subresources 分离 spec/status/scale 的访问。这些字段与内置资源（如 Deployment、StatefulSet）的字段一致——CRD 复用 K8s API 框架，自定义资源与内置资源在 API 层面没有本质区别。
@@ -761,7 +761,7 @@ Level 1 的 Operator 只能"创建资源"——这与 Helm 没本质区别，价
 Operator 起源于 CoreOS 2016 年的运维知识编码理念——把运维专家的知识编码到 K8s 控制器中，自动化备份、恢复、升级、扩缩容等原本需要人工操作的运维任务。CRD 是语法（定义资源字段结构），Operator 是语义（管理资源行为逻辑），两者结合把声明式 API 与协调逻辑统一到 K8s。CRD 复用 K8s 全部基础设施（API/kubectl/RBAC/Watch/GC），用 OpenAPI v3 Schema 验证字段，CEL 表达式补充跨字段约束。controller-runtime 是编写控制器的标准框架（Manager/Controller/Reconciler 三层），Finalizer 管理外部资源，OwnerReference 级联控制，状态机模式处理多阶段协调，Reconcile 必须幂等。Helm 是一次性模板渲染，Operator 是持续协调——无状态应用用 Helm，有状态应用用 Operator。生产级 Operator 需要 RBAC 最小权限、Webhook 验证、监控指标、Leader Election 高可用、并发安全。Operator 不适合无状态应用与一次性部署——开发维护成本高于 Helm，只在需要持续协调时才值得。Operator 与 Helm 是分工而非替代，Operator 成熟度模型评估能力范围（Level 1 基本安装到 Level 5 自动扩缩容），真正的 Operator 应至少 Level 2+。Operator 调试比 Helm 复杂——Reconcile 逻辑分布在多次调用，状态通过 status.phase 跨调用传递，调试需追踪状态转换链，看 Reconcile 日志、status 变化、Event 记录，需要完善的可观测性支撑。
 
 > [!info] 专栏导航
-> 本文是 [[00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 12 篇，深入 CRD 和 Operator 模式。下一篇 [[13 kubelet 深度剖析：Pod 生命周期与容器运行时接口]] 将详细讨论 kubelet 的内部实现——CRI 接口、SyncPod 流程、PLEG、健康检查、垃圾回收。
+> 本文是 [[云原生/Kubernetes/Kubernetes架构深度剖析/00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 12 篇，深入 CRD 和 Operator 模式。下一篇 [[13 kubelet 深度剖析：Pod 生命周期与容器运行时接口]] 将详细讨论 kubelet 的内部实现——CRI 接口、SyncPod 流程、PLEG、健康检查、垃圾回收。
 
 ---
 

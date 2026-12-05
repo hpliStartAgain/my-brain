@@ -152,17 +152,17 @@ graph LR
 
 ### 1.6 Controller Manager：控制器集合
 
-**Controller Manager**（kube-controller-manager）是一个进程，内部运行着数十个控制器，每个负责不同类型资源的协调。Controller Manager 是 K8s 控制平面的"协调中心"——它把"期望状态"持续转化为"现实状态"，是声明式 API 范式的核心执行者。如果说 API Server 是 K8s 的"大脑"负责存储和路由，Scheduler 是"调度官"负责分配资源，那 Controller Manager 就是"执行官"负责持续协调——它确保集群的现实状态不断向期望状态收敛。这种"持续协调"的工作模式是 K8s 自愈能力的核心来源。
+Controller Manager（kube-controller-manager）是一个进程，内部运行着数十个控制器，每个负责不同类型资源的协调。Controller Manager 是 K8s 控制平面的"协调中心"——它把"期望状态"持续转化为"现实状态"，是声明式 API 范式的核心执行者。如果说 API Server 是 K8s 的"大脑"负责存储和路由，Scheduler 是"调度官"负责分配资源，那 Controller Manager 就是"执行官"负责持续协调——它确保集群的现实状态不断向期望状态收敛。这种"持续协调"的工作模式是 K8s 自愈能力的核心来源。
 
 | 控制器 | 职责 |
 |--------|------|
-| **Deployment Controller** | 管理 Deployment → ReplicaSet 的级联 |
-| **ReplicaSet Controller** | 维护 Pod 副本数 |
-| **StatefulSet Controller** | 管理 StatefulSet 的有序部署 |
-| **Node Controller** | 监控节点健康状态 |
-| **Endpoint Controller** | 维护 Service → Pod 的 Endpoints 映射 |
-| **ServiceAccount Controller** | 为 Namespace 创建默认 ServiceAccount |
-| **Garbage Collector** | 基于 OwnerReference 回收孤儿对象 |
+| Deployment Controller | 管理 Deployment → ReplicaSet 的级联 |
+| ReplicaSet Controller | 维护 Pod 副本数 |
+| StatefulSet Controller | 管理 StatefulSet 的有序部署 |
+| Node Controller | 监控节点健康状态 |
+| Endpoint Controller | 维护 Service → Pod 的 Endpoints 映射 |
+| ServiceAccount Controller | 为 Namespace 创建默认 ServiceAccount |
+| Garbage Collector | 基于 OwnerReference 回收孤儿对象 |
 
 > [!info] 核心概念：所有控制器共享一个进程但不共享状态
 > kube-controller-manager 中运行的所有控制器共享一个进程，但每个控制器有自己的 Informer 和 WorkQueue——它们不共享缓存或队列。这种"同进程不同状态"的设计使得控制器之间不会相互影响（一个控制器卡住不会阻塞其他控制器），同时减少了进程数量。每个控制器可以独立启用/禁用（通过 `--controllers` 参数）。这种设计的代价是：一个控制器的内存泄漏或 panic 可能影响整个进程，因此关键控制器（如 Node Controller）在某些生产部署中会被拆分到独立进程运行。
@@ -232,7 +232,7 @@ Service 的虚拟 IP（ClusterIP）是一个稳定的网络端点——无论后
 
 ### 2.3 容器运行时：CRI 接口
 
-**容器运行时**（containerd、CRI-O）负责实际的容器创建、启动、停止。kubelet 通过 **CRI（Container Runtime Interface）** gRPC 接口与容器运行时通信。容器运行时是 K8s 数据平面的最底层——它直接管理容器进程的生命周期，是 Pod 从"API 对象"变为"运行中进程"的最后一环。
+**容器运行时**（containerd、CRI-O）负责实际的容器创建、启动、停止。kubelet 通过 CRI（Container Runtime Interface） gRPC 接口与容器运行时通信。容器运行时是 K8s 数据平面的最底层——它直接管理容器进程的生命周期，是 Pod 从"API 对象"变为"运行中进程"的最后一环。
 
 容器运行时的层级结构也值得理解。containerd 本身不直接运行容器——它调用 OCI Runtime（通常是 runc）来创建和运行容器。runc 是 OCI Runtime 规范的参考实现，它直接操作 Linux 的 namespace 和 cgroup 来隔离和限制容器进程。这种"高层运行时（containerd）加低层运行时（runc）"的分层设计使得各层可以独立演进——containerd 负责镜像管理和容器生命周期，runc 负责容器隔离和资源限制。K8s 通过 CRI 与 containerd 通信，containerd 通过 OCI Runtime 接口与 runc 通信，每一层都有明确的职责边界。
 
@@ -257,13 +257,13 @@ CRI 接口的主要方法：
 
 | 方法 | 说明 |
 |------|------|
-| **RunPodSandbox** | 创建 Pod 的网络/IPC 命名空间 |
-| **CreateContainer** | 在 Pod 沙箱中创建容器 |
-| **StartContainer** | 启动容器 |
-| **StopContainer** | 停止容器 |
-| **RemoveContainer** | 删除容器 |
-| **ListContainers** | 列出容器 |
-| **ContainerStatus** | 获取容器状态 |
+| RunPodSandbox | 创建 Pod 的网络/IPC 命名空间 |
+| CreateContainer | 在 Pod 沙箱中创建容器 |
+| StartContainer | 启动容器 |
+| StopContainer | 停止容器 |
+| RemoveContainer | 删除容器 |
+| ListContainers | 列出容器 |
+| ContainerStatus | 获取容器状态 |
 
 > [!info] 核心概念：CRI 解耦了 kubelet 和容器运行时
 > CRI 接口使得 kubelet 不依赖特定容器运行时——你可以用 containerd、CRI-O 或任何 CRI 兼容的运行时。这是 K8s "可扩展性优先" 原则在数据平面的体现。早期 K8s 直接调用 Docker API，后来抽象出 CRI 接口解耦。Docker 由于不支持 CRI 而需要 dockershim 适配层，K8s 1.24 移除了 dockershim，现在主流运行时是 containerd。CRI 的引入是 K8s 架构演进的一个典型案例——从"直接依赖特定实现"到"通过接口抽象解耦"，这种演进模式在 K8s 的多个组件中反复出现（CSI 解耦存储、CNI 解耦网络、CRI 解耦运行时），体现了 K8s "可扩展性优先"的设计哲学。
@@ -466,7 +466,7 @@ kubelet 通过 CRI gRPC 接口与容器运行时通信。CRI 定义了两类服�
 
 | 服务 | 方法 | 说明 |
 |------|------|------|
-| **RuntimeService** | RunPodSandbox, StopPodSandbox | Pod 沙箱管理 |
+| RuntimeService | RunPodSandbox, StopPodSandbox | Pod 沙箱管理 |
 | | CreateContainer, StartContainer, StopContainer | 容器生命周期 |
 | | ListContainers, ContainerStatus | 容器查询 |
 | **ImageService** | ListImages, PullImage, RemoveImage | 镜像管理 |
@@ -499,14 +499,14 @@ CNI 的二进制调用模型也影响插件的实现方式——插件不能维�
 
 ### 5.1 多实例加 Leader Election
 
-K8s 控制平面的高可用采用**多实例加 Leader Election** 模式：
+K8s 控制平面的高可用采用多实例加 Leader Election 模式：
 
 | 组件 | 高可用方式 | 说明 |
 |------|----------|------|
 | **API Server** | 多实例 + 负载均衡 | 所有实例都活跃，无 Leader Election |
 | **etcd** | Raft 集群 | 3 或 5 节点，Raft 选主 |
 | **Scheduler** | 多实例 + Leader Election | 只有 Leader 做调度决策 |
-| **Controller Manager** | 多实例 + Leader Election | 只有 Leader 运行控制器 |
+| Controller Manager | 多实例 + Leader Election | 只有 Leader 运行控制器 |
 
 这四种高可用方式的差异反映了组件特性的差异。API Server 是无状态的，可以水平扩展——多实例并行处理请求，吞吐量随实例数线性增长。etcd 是有状态的强一致性存储，必须用 Raft 集群保证一致性——写入需要多数派确认，因此 3 节点集群只能容忍 1 节点故障，5 节点集群能容忍 2 节点故障。Scheduler 和 Controller Manager 是"有状态协调者"——如果多个实例同时运行，可能产生冲突决策（譬如两个 Scheduler 把同一个 Pod 调度到不同节点），因此用 Leader Election 确保只有一个实例工作。
 
@@ -581,7 +581,7 @@ kubelet 和 kube-proxy 运行在每个节点上，是"单节点单实例"的。�
 | 组件 | 故障影响 | 恢复方式 |
 |------|---------|---------|
 | **kubelet 故障** | 该节点上的 Pod 无法被管理（不能创建/删除容器） | 重启 kubelet，恢复管理能力 |
-| **kube-proxy 故障** | 该节点上的 Service 网络规则不更新 | 重启 kube-proxy，恢复规则同步 |
+| kube-proxy 故障 | 该节点上的 Service 网络规则不更新 | 重启 kube-proxy，恢复规则同步 |
 | **节点故障** | 该节点上所有 Pod 丢失 | Node Controller 检测后驱逐 Pod，ReplicaSet Controller 在其他节点重建 |
 
 数据平面的容错逻辑与控制平面不同。控制平面通过多实例加选举实现高可用，数据平面通过"节点故障后重建 Pod"实现容错——不试图让故障节点恢复，而是把 Pod 迁移到健康节点。这种"重建而非修复"的容错策略是 K8s 面向终态设计的体现——控制器持续比较期望状态（ReplicaSet 的 replicas）和当前状态（实际运行的 Pod 数），发现差异就采取行动消除差异，无论差异的来源是节点故障还是其他原因。
@@ -619,7 +619,7 @@ kubelet 通过 CRI 与容器运行时通信——CRI gRPC 接口解耦 kubelet �
 理解了 K8s 的架构全景，后续章节将逐一深入每个组件——从 API Server 的请求处理流水线，到 etcd 的 Raft 共识，到控制器的协调循环，到 Scheduler 的调度算法，到 kubelet 的容器管理。每一篇都是对本文某个组件的深度展开，但所有组件都遵循本文建立的"共享状态协调"架构原则。带着这个全景视角阅读后续章节，就能把每个组件的细节放在整体架构中理解，而非孤立地记忆。
 
 > [!info] 专栏导航
-> 本文是 [[00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 03 篇，建立了 K8s 架构全景认知。上一篇 [[02 声明式 API 与面向终态协调：K8s 的核心范式]] 讲透了声明式 API 的工程落地，本文从组件视角串联了整个架构。下一篇 [[04 API Server 请求链路：从 HTTP 请求到 etcd 写入]] 将深入 API Server 的内部实现——多层架构、请求处理流水线、Scheme/Codec/Converter、RESTStorage 映射。
+> 本文是 [[云原生/Kubernetes/Kubernetes架构深度剖析/00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 03 篇，建立了 K8s 架构全景认知。上一篇 [[02 声明式 API 与面向终态协调：K8s 的核心范式]] 讲透了声明式 API 的工程落地，本文从组件视角串联了整个架构。下一篇 [[04 API Server 请求链路：从 HTTP 请求到 etcd 写入]] 将深入 API Server 的内部实现——多层架构、请求处理流水线、Scheme/Codec/Converter、RESTStorage 映射。
 
 ---
 

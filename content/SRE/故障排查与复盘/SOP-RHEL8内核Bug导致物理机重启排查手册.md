@@ -13,7 +13,7 @@ severity: P0
 ## 适用范围
 
 - RHEL 8.x / CentOS 8.x / Rocky Linux 8.x / AlmaLinux 8.x
-- 物理机或虚拟机发生**非预期重启**
+- 物理机或虚拟机发生非预期重启
 - `/var/crash/` 目录存在 kdump crash dump
 
 ## 排查流程图
@@ -48,7 +48,7 @@ who -b
 uptime
 ```
 
-**判断标准**：
+判断标准：
 
 | `last reboot` 输出 | 含义 |
 |---|---|
@@ -71,7 +71,7 @@ systemctl status kdump
 ls -lh /var/crash/*/
 ```
 
-**若无 crash dump** → 跳转附录 A。
+若无 crash dump → 跳转附录 A。
 
 ---
 
@@ -98,7 +98,7 @@ grep -c "WARNING:" $CRASH_DIR/vmcore-dmesg.txt
 grep -c "refcount_t overflow" $CRASH_DIR/vmcore-dmesg.txt
 ```
 
-**记录以下关键信息**：
+记录以下关键信息：
 
 | 字段 | 示例 | 用途 |
 |------|------|------|
@@ -114,67 +114,67 @@ grep -c "refcount_t overflow" $CRASH_DIR/vmcore-dmesg.txt
 
 ### Bug #1: memcg refcount 溢出 → NULL pointer dereference
 
-**指纹**：
+指纹：
 ```log
 refcount_t overflow at mem_cgroup_id_get_online+0x7a/0xa0 in kswapd
 BUG: unable to handle kernel NULL pointer dereference at 0000000000000000
 RIP: 0010:0x0
 ```
 
-**影响版本**：`4.18.0-425.x` 及之前  
-**修复版本**：`4.18.0-477.27.1.el8_8`（RHSA-2023:5244）  
-**Red Hat Bugzilla**：BZ#2221010  
-**触发条件**：cgroup 频繁创建 + swap 活跃 + 长期运行（>200 天）  
-**修复方式**：`yum update kernel`
+影响版本：`4.18.0-425.x` 及之前  
+修复版本：`4.18.0-477.27.1.el8_8`（RHSA-2023:5244）  
+Red Hat Bugzilla：BZ#2221010  
+触发条件：cgroup 频繁创建 + swap 活跃 + 长期运行（>200 天）  
+修复方式：`yum update kernel`
 
 ### Bug #2: vmw_pvscsi 驱动 panic
 
-**指纹**：
+指纹：
 ```log
 BUG: unable to handle kernel NULL pointer dereference in vmw_pvscsi
 RIP: vmw_pvscsi_queue_lck+0x...
 ```
 
-**影响版本**：`4.18.0-372.x` ~ `4.18.0-425.x`  
-**触发条件**：VMware 虚拟化环境，高 IO 负载  
-**修复方式**：升级内核或添加 `pvscsi.ring_pages=32` 内核参数
+影响版本：`4.18.0-372.x` ~ `4.18.0-425.x`  
+触发条件：VMware 虚拟化环境，高 IO 负载  
+修复方式：升级内核或添加 `pvscsi.ring_pages=32` 内核参数
 
 ### Bug #3: nf_tables/netfilter UAF
 
-**指纹**：
+指纹：
 ```log
 BUG: KASAN: use-after-free in nft_verdict_dump
 或
 general protection fault in nf_tables_*
 ```
 
-**影响版本**：`4.18.0-425.x` 及之前  
-**修复版本**：`4.18.0-477.27.1.el8_8`（CVE-2023-3390/CVE-2023-4004）  
-**触发条件**：使用 nftables 防火墙规则  
-**修复方式**：`yum update kernel`
+影响版本：`4.18.0-425.x` 及之前  
+修复版本：`4.18.0-477.27.1.el8_8`（CVE-2023-3390/CVE-2023-4004）  
+触发条件：使用 nftables 防火墙规则  
+修复方式：`yum update kernel`
 
 ### Bug #4: OOM Killer 触发后 panic
 
-**指纹**：
+指纹：
 ```log
 Out of memory: Killed process xxx
 ...（紧随其后）
 Kernel panic - not syncing: Out of memory and no killable processes
 ```
 
-**触发条件**：内存极度紧张，OOM Killer 无法回收足够内存  
-**修复方式**：增加内存 / 调整 `vm.overcommit_memory` / 限制进程内存
+触发条件：内存极度紧张，OOM Killer 无法回收足够内存  
+修复方式：增加内存 / 调整 `vm.overcommit_memory` / 限制进程内存
 
 ### Bug #5: Hardware MCE（Machine Check Exception）
 
-**指纹**：
+指纹：
 ```log
 mce: [Hardware Error]: Machine check events logged
 CPU: xxx PID: xxx Comm: xxx Tainted: ... M ...
 ```
 
-**触发条件**：CPU/内存硬件故障  
-**修复方式**：硬件更换
+触发条件：CPU/内存硬件故障  
+修复方式：硬件更换
 
 ### 快速对照脚本
 
@@ -290,7 +290,7 @@ ipmitool sel list | tail -50
 grep -iE "shutdown|reboot|panic|error" /var/log/messages | tail -50
 ```
 
-**无 crash dump 的常见原因**：
+无 crash dump 的常见原因：
 
 | 原因 | 排查命令 |
 |------|----------|
@@ -362,8 +362,8 @@ ansible all -m shell -a "journalctl -k --since '1 week ago' | grep 'refcount_t o
 
 ---
 
-**维护人**：SRE 团队  
-**最后更新**：2026-04-21
+维护人：SRE 团队  
+最后更新：2026-04-21
 
 > [!warning] 待补充
 > 本文只覆盖排查步骤与判据，缺少操作侧的回滚约定：内核升级后若出现新问题如何回退到旧内核、临时规避措施（关闭 THP、`vm.swappiness`）在何时撤销。补写时请依据实际保留的旧内核包与变更流程核实，不要凭空补。

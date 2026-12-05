@@ -131,9 +131,9 @@ Postman（https://www.getpostman.com）是一个非常精致的用于使用RESTf
 
 以下截图显示了batch v1 API组下的可用端点：
 
-![batch v1 API组下的可用端点](images/ch15-fig01.png)
+![batch v1 API组下的可用端点](images/ch15-fig01.jpg)
 
-**图15.1：batch v1 API组下的可用端点**
+图15.1：batch v1 API组下的可用端点
 
 Postman有很多选项，并以一种非常令人愉悦的方式组织信息。试试看。
 
@@ -748,9 +748,9 @@ Kubernetes由多个组件组成：API服务器、etcd状态存储、控制器管
 
 下图显示了一些可用的扩展点以及它们如何连接到各种Kubernetes组件：
 
-![可用扩展点](images/ch15-fig02.png)
+![可用扩展点](images/ch15-fig02.jpg)
 
-**图15.2：可用扩展点**
+图15.2：可用扩展点
 
 让我们看看如何用插件扩展Kubernetes。
 
@@ -768,9 +768,9 @@ Kubernetes最终需要部署在某些节点上，并使用一些存储和网络�
 
 下图展示了Kubernetes和云提供商之间通过CCM的交互：
 
-![通过CCM的Kubernetes与云提供商交互](images/ch15-fig03.png)
+![通过CCM的Kubernetes与云提供商交互](images/ch15-fig03.jpg)
 
-**图15.3：通过CCM的Kubernetes与云提供商交互**
+图15.3：通过CCM的Kubernetes与云提供商交互
 
 如果你想了解更多关于CCM的信息，请查看我几年前写的这篇简洁文章：https://medium.com/@the.gigi/kubernetes-and-cloud-providers-b7a6227d3198。
 
@@ -805,9 +805,9 @@ Operator模式是控制器模式的另一种变体。可以将operator视为一�
 
 Kubernetes最初只支持Docker作为容器运行时。Docker支持被嵌入到核心Kubernetes代码库中。后来，又增加了对rkt的专门支持。Kubernetes开发者看到了曙光，引入了容器运行时接口（CRI），这是一个gRPC接口，使任何实现它的容器运行时都能与kubelet通信。最终，对Docker和rkt的硬编码支持被淘汰，现在kubelet只通过CRI与容器运行时通信：
 
-![kubelet通过CRI与容器运行时通信](images/ch15-fig04.png)
+![kubelet通过CRI与容器运行时通信](images/ch15-fig04.jpg)
 
-**图15.4：kubelet通过CRI与容器运行时通信**
+图15.4：kubelet通过CRI与容器运行时通信
 
 自CRI引入以来，与Kubernetes兼容的容器运行时数量激增。
 
@@ -1182,9 +1182,9 @@ Kubernetes调度器实现了控制器模式：
 
 调度器是使用可扩展的调度器框架实现的。该框架定义了多个扩展点，你可以插入这些扩展点以影响调度过程。下图显示了整个过程和扩展点：
 
-![Kubernetes调度器的工作流程](images/ch15-fig05.png)
+![Kubernetes调度器的工作流程](images/ch15-fig05.jpg)
 
-**图15.5：Kubernetes调度器的工作流程**
+图15.5：Kubernetes调度器的工作流程
 
 调度器考虑了大量的信息和配置。过滤从候选列表中移除不满足某个硬约束的节点。排序节点为每个剩余节点分配分数，并选择最佳节点。
 
@@ -1496,7 +1496,7 @@ Kubernetes提供了几种自定义访问控制的方式。在Kubernetes中，访
 
 ![访问控制工作流程](ch15-fig06.png)
 
-**图15.6：访问控制工作流程**
+图15.6：访问控制工作流程
 
 #### 使用认证Webhook
 

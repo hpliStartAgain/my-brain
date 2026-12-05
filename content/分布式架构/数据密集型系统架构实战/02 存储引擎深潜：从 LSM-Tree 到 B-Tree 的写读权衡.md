@@ -81,7 +81,7 @@ graph LR
 - 旧版本数据无法回收，磁盘空间无限增长
 - 重启时需要扫描整个日志重建哈希映射
 
-**SSTable（Sorted Strings Table）** 解决了这些问题。SSTable 是一种按键排序的文件格式，每个键只出现一次。它的核心优势：
+SSTable（Sorted Strings Table） 解决了这些问题。SSTable 是一种按键排序的文件格式，每个键只出现一次。它的核心优势：
 
 1. 稀疏索引：不需要将所有键放入内存。将键值对分组为几 KB 的块，只存储每个块的第一个键到索引中。查找时，通过稀疏索引定位到块，再在块内扫描。
 2. 范围查询高效：键有序存储，可以高效扫描键范围。
@@ -562,7 +562,16 @@ graph TD
 同一条思路在后面反复出现：列式存储把写入灵活度换成扫描的 I/O 节省，倒排索引把合并开销换成词项级精度，向量索引把精确性换成延迟。认出"这一层让谁付账"，比记住某个引擎的实现细节更有用——前者能迁移，后者两年就过期。
 
 > [!info] 专栏导航
-> 本文是 [[00 专栏导览|数据密集型系统架构实战专栏]] 的第 02 篇，深入了存储引擎的内部机制。上一篇 [[01 数据密集型系统的本质：可靠性、可扩展性与可维护性的三角]] 建立了三大目标的认知基础；下一篇 [[03 数据模型与查询语言：关系、文档与图的范式之争]] 将从"数据如何存储"上升到"数据如何建模"——关系模型、文档模型、图模型的范式之争，以及 Schema 演进对系统可演化性的影响。
+> 本文是 [[分布式架构/数据密集型系统架构实战/00 专栏导览|数据密集型系统架构实战专栏]] 的第 02 篇，深入了存储引擎的内部机制。上一篇 [[01 数据密集型系统的本质：可靠性、可扩展性与可维护性的三角]] 建立了三大目标的认知基础；下一篇 [[03 数据模型与查询语言：关系、文档与图的范式之争]] 将从"数据如何存储"上升到"数据如何建模"——关系模型、文档模型、图模型的范式之争，以及 Schema 演进对系统可演化性的影响。
+
+---
+
+## 参考资料
+
+1. Martin Kleppmann、Chris Riccomini, *Designing Data-Intensive Applications*, 2nd Edition, O'Reilly, 2026，第 3 章
+2. Patrick O'Neil et al., *The Log-Structured Merge-Tree (LSM-Tree)*, Acta Informatica, 1996
+3. Rudolf Bayer, Edward McCreight, *Organization and Maintenance of Large Ordered Indices*, Acta Informatica, 1972
+4. LevelDB Documentation, https://github.com/google/leveldb
 
 ---
 

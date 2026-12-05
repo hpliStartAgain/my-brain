@@ -7,7 +7,6 @@ const DOMAIN_OG_MAP: Record<string, string> = {
   分布式架构: "/og/distributed.png",
   大数据: "/og/bigdata.png",
   云原生: "/og/cloud-native.png",
-  可观测: "/og/observability.png",
   SRE: "/og/sre.png",
   LLM: "/og/llm.png",
   译书: "/og/books.png",

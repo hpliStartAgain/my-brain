@@ -67,7 +67,7 @@ flowchart TD
 
 线程栈的寿命以秒计：一次重试、一次超时、一次重连，锁的持有者就换人了。文件描述符表以分钟计，重启一次就归零。GC 历史按轮转策略保留，但进程一重启，历史与当前堆的对应关系就断了。容器日志的寿命取决于聚合与清理策略，Tez 的 DAG 页面在 Timeline Server 上也有保留期限。
 
-这条性质给出一条很朴素的纪律：**先留现场，再动手**。留现场不需要停机，几条只读命令就够——`jstack` 打两份、`jstat` 打一组、数一下 fd、拷出 HS2 与 HMS 的日志时间窗、存下 Tez UI 的 DAG 页面。这套动作三十秒可以完成，而它保住的，往往是后面几小时里唯一能证伪假设的证据。
+这条性质给出一条很朴素的纪律：先留现场，再动手。留现场不需要停机，几条只读命令就够——`jstack` 打两份、`jstat` 打一组、数一下 fd、拷出 HS2 与 HMS 的日志时间窗、存下 Tez UI 的 DAG 页面。这套动作三十秒可以完成，而它保住的，往往是后面几小时里唯一能证伪假设的证据。
 
 ---
 
@@ -433,7 +433,7 @@ AM 起不来常见三个原因：队列被普通容器占满，`maximum-am-resou
 
 ### 8.2 第二层：Vertex 失败
 
-第一条判据是失败类型：**OWN_TASK_FAILURE** 是真正的起点，**OTHER_VERTEX_FAILURE** 是受害者。一张 DAG 里通常只有少数几个起点，先找它们，再看第一个失败 Attempt，而不是从最后一条日志往前翻。
+第一条判据是失败类型：OWN_TASK_FAILURE 是真正的起点，OTHER_VERTEX_FAILURE 是受害者。一张 DAG 里通常只有少数几个起点，先找它们，再看第一个失败 Attempt，而不是从最后一条日志往前翻。
 
 第二条判据是退出码。137 是 SIGKILL，最常见于物理内存超限，NM 日志有 `running beyond physical memory limits` 与 `Container killed on request`；143 是 SIGTERM，常见于预占、超时、外部 kill；1 是程序异常退出，栈里有具体 Java 异常；负数是 YARN 框架侧状态，含义看 `ContainerExitStatus`。同一 Vertex 里不同 Task 的退出码可能不同，先统计分布再看占比最大的那类。
 

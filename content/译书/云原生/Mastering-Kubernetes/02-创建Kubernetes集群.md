@@ -156,7 +156,7 @@ Lens 是一个非常精致的应用程序。它也提供集群的图形视图，
 
 以下是 Lens 窗口的样子：
 
-![图 2.3: Lens 窗口](images/ch02-fig03.png)
+![图 2.3: Lens 窗口](images/ch02-fig03.jpg)
 
 查看详情：https://k8slens.dev
 
@@ -168,7 +168,7 @@ Lens 是一个非常精致的应用程序。它也提供集群的图形视图，
 
 在本节中，我们将使用 Minikube 创建一个本地单节点集群。本地集群对于希望在提交更改之前在本地机器上快速进行编辑-测试-部署-调试循环的开发人员最为有用。本地集群对于 DevOps 和运维人员也很有用，他们可以在本地使用 Kubernetes，而无需担心破坏共享环境或在云中创建昂贵的资源却忘记清理。虽然 Kubernetes 通常部署在 Linux 上用于生产环境，但许多开发人员使用 Windows PC 或 Mac。不过，如果你确实想在 Linux 上安装 Minikube，差异也不会太大。
 
-![图 2.4: minikube](images/ch02-fig04.png)
+![图 2.4: minikube](images/ch02-fig04.jpg)
 
 ### Minikube 快速介绍
 

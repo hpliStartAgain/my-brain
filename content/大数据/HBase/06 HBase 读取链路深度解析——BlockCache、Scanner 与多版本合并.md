@@ -201,7 +201,7 @@ HBase 用一个参数来兜底文件数失控：`hbase.hstore.blockingStoreFiles
 
 ### 3.1 以 Block 为粒度，是结构与 I/O 的共同选择
 
-BlockCache 缓存的对象是 **HFile 的 Block**，不是 Cell，也不是整个文件。原因有两层：HFile 的组织单位就是 Block，索引记录的是每个 Data Block 的起始 key 与偏移，读路径天然以 Block 为单位进退；HFile Block 与 HDFS 的定位读在粒度上是对齐的：一次块读在 HDFS 侧就是一次带偏移与长度的读请求，不会因为缓存粒度与它错位而多读。HBase 的块读取最终落到 HDFS 的一次定位读上，该路径见 [[04 HDFS 数据读写流程——Pipeline 写入与机架感知读取的底层路径]]。
+BlockCache 缓存的对象是 HFile 的 Block，不是 Cell，也不是整个文件。原因有两层：HFile 的组织单位就是 Block，索引记录的是每个 Data Block 的起始 key 与偏移，读路径天然以 Block 为单位进退；HFile Block 与 HDFS 的定位读在粒度上是对齐的：一次块读在 HDFS 侧就是一次带偏移与长度的读请求，不会因为缓存粒度与它错位而多读。HBase 的块读取最终落到 HDFS 的一次定位读上，该路径见 [[04 HDFS 数据读写流程——Pipeline 写入与机架感知读取的底层路径]]。
 
 Block 的类型直接决定了缓存策略，因为不同类型的块在访问频率与体积上差了一个量级：
 

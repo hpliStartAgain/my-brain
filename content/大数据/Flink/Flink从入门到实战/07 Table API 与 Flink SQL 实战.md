@@ -504,7 +504,7 @@ FROM (
 
 TTL 不是"清理缓存"，它改的是查询语义，配之前必须写清楚。对无窗口聚合，键过期之后再来的记录会让聚合从零重新开始，`SUM` 变小、`COUNT` 重计；对累计类指标（累计消费金额、累计登录天数），这意味着"一段时间不活跃之后金额归零"，通常不可接受，可接受的替代是把累计改成窗口分段，或把聚合粒度降下来（按天、按用户等级）。对 `Regular Join`，过期的行不再参与匹配，语义上等于承认"太老的记录不再关联"，若业务口径要求全历史精确匹配，TTL 就是错的。
 
-判断标准可以写得很干脆：**TTL 的长度由业务能容忍的遗忘窗口决定**，而不是由状态目录的告警阈值倒推。反过来做（先看状态多大，再把 TTL 调到刚好压住）必然会在某次对账时暴露出"数据少了"。
+判断标准可以写得很干脆：TTL 的长度由业务能容忍的遗忘窗口决定，而不是由状态目录的告警阈值倒推。反过来做（先看状态多大，再把 TTL 调到刚好压住）必然会在某次对账时暴露出"数据少了"。
 
 ### 6.3 算子级 TTL：`STATE_TTL` hint
 
@@ -550,7 +550,7 @@ ON o.product_id = p.product_id;
 
 ### 7.4 `table.local-time-zone`：默认不是 UTC
 
-这个参数被误传得最厉害。默认值是字符串 `default`，含义是**使用 JVM 的系统默认时区**，也就是 `ZoneId.systemDefault()`，而不是 UTC。容器镜像通常把系统时区设成 UTC，于是很多人以为默认值是 UTC；一旦基础镜像或宿主机改成东八区，同一份配置的行为就变了。
+这个参数被误传得最厉害。默认值是字符串 `default`，含义是使用 JVM 的系统默认时区，也就是 `ZoneId.systemDefault()`，而不是 UTC。容器镜像通常把系统时区设成 UTC，于是很多人以为默认值是 UTC；一旦基础镜像或宿主机改成东八区，同一份配置的行为就变了。
 
 作用范围可以列清楚：影响 `LOCALTIME`、`CURRENT_TIMESTAMP`、`NOW()`、`PROCTIME()` 这些时间函数的返回值；影响 `TIMESTAMP_LTZ` 与 `TIMESTAMP`、`STRING` 之间的相互转换；影响时间属性为 `TIMESTAMP_LTZ` 时的窗口切分——窗口实现里专门有一个"平移时区"的概念，只有 `TIMESTAMP_LTZ` 才按会话时区平移，`TIMESTAMP` 列上不平移。它不影响文件 sink 的 `sink.partition-commit.watermark-time-zone`，那是另一个参数，默认值确实是 UTC。
 
@@ -578,7 +578,7 @@ ON o.product_id = p.product_id;
 
 ### 8.1 五种视图各看一段
 
-`EXPLAIN` 不是一条命令，而是一族。默认输出优化后的物理计划，日常最常用；`EXPLAIN PLAN FOR` 输出逻辑计划，用来确认窗口、Rank、去重有没有被识别；`EXPLAIN PLAN WITH DETAILS` 附加每个节点的代价估计、`changelogMode` 标注与优化建议；`EXPLAIN CHANGELOG_MODE` 单独列出每个节点的变更模式，是排查"下游接不了变更"的直读工具；`EXPLAIN JSON_EXECUTION_PLAN` 给机器读的完整计划，适合进流水线做基线比对。实战里只需记住一条选择原则：**逻辑计划看识别、物理计划看状态、changelog 模式看语义**。
+`EXPLAIN` 不是一条命令，而是一族。默认输出优化后的物理计划，日常最常用；`EXPLAIN PLAN FOR` 输出逻辑计划，用来确认窗口、Rank、去重有没有被识别；`EXPLAIN PLAN WITH DETAILS` 附加每个节点的代价估计、`changelogMode` 标注与优化建议；`EXPLAIN CHANGELOG_MODE` 单独列出每个节点的变更模式，是排查"下游接不了变更"的直读工具；`EXPLAIN JSON_EXECUTION_PLAN` 给机器读的完整计划，适合进流水线做基线比对。实战里只需记住一条选择原则：逻辑计划看识别、物理计划看状态、changelog 模式看语义。
 
 ### 8.2 从节点名读出状态来源
 

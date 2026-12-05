@@ -42,7 +42,7 @@ aliases: ["Autocomplete/typeahead", "AutocompleteTypeahead", "Autocomplete/Typea
 
 从概念上说，自动补全比搜索更简单。表 11.1 描述了一些高层次差异。除非面试官对此感兴趣，否则在面试中不要花超过一分钟停留在这些差异上。这里的重点是展示你的批判性思维，以及从全局视角看问题的能力。
 
-**表 11.1  搜索与自动补全的一些差异**
+表 11.1  搜索与自动补全的一些差异
 
 | 搜索 | 自动补全 |
 | --- | --- |
@@ -132,6 +132,7 @@ aliases: ["Autocomplete/typeahead", "AutocompleteTypeahead", "Autocomplete/Typea
 在系统设计面试中，我们可以先画出一个非常高层的初始架构图，如图 11.1 所示，以此开启设计思考。用户提交搜索查询，摄取系统（ingestion system）对其进行处理，然后存入数据库。用户在输入搜索字符串时，通过查询系统从数据库中获得自动补全建议。在用户真正得到自动补全建议之前，也许还会有其他中间步骤，我们统一用查询系统来表示。这个图可以引导我们的推理过程。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     U["用户"] --> I["摄取系统"]
     I --> D["数据库"]
@@ -158,6 +159,7 @@ flowchart LR
 共享日志服务是原始数据源，自动补全服务正是基于它派生出向用户提供的自动补全建议。搜索服务的用户把查询发送给搜索服务，搜索服务再把这些查询写入日志服务。其他服务也会向这个共享日志服务写日志。如果我们发现其他服务的日志对改进自动补全建议也有帮助，自动补全服务也可以查询这些日志，而不仅仅是搜索服务的日志。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     US["搜索服务用户"] --> SS["搜索服务（Search Service）"]
     SS --> LS["日志服务（Logging Service）"]
@@ -177,6 +179,7 @@ flowchart LR
 用户从自动补全服务的后端获取自动补全建议。自动补全建议通过带权 Trie 生成，如图 11.3 所示。当用户输入一个字符串时，这个字符串会与带权 Trie 匹配。结果列表从匹配字符串对应节点的子节点中生成，并按权重递减排序。例如，搜索字符串 `ba` 会返回结果 `["bay", "bat"]`。`bay` 的权重是 4，而 `bat` 的权重是 2，所以 `bay` 排在 `bat` 前面。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 graph TD
     R["root</br>subtreeMax=5"] --> A1["a</br>subtreeMax=5"]
     R --> B1["b</br>subtreeMax=4"]
@@ -209,6 +212,7 @@ graph TD
 7. 将带权 Trie 发送到后端主机。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     F["拉取相关日志"] --> S["拆分搜索字符串"]
     S --> I["过滤不适当单词"]
@@ -260,11 +264,12 @@ flowchart LR
 1. 管理我们的适当词与不适当词列表。
 2. 将搜索单词列表与这些适当/不适当词列表进行过滤匹配。
 
-**Words service**
+Words service
 
 我们的 words service 提供 API endpoint，用于返回已经排序好的适当词列表或不适当词列表。这些列表最多只有几 MB，并且是有序的，因此可以用二分查找。由于体积很小，任何拉取了这些列表的主机都可以把它们缓存到内存中，以应对 words service 不可用的情况。即便如此，我们仍然可以为 words service 使用典型的水平扩展架构：无状态 UI 和无状态后端服务，再加一个复制型 SQL 服务，正如 3.3.2 节所讨论的。图 11.5 展示了 words service 的高层架构，它本质上是一个简单应用，用来对 SQL 数据库中的单词进行读写。适当词和不适当词两张 SQL 表都可以包含一个字符串列用于存放单词，以及其他辅助信息列，例如该单词被加入表中的时间戳、加入它的用户，以及一个可选字符串备注列，用来记录该单词为何被判定为适当或不适当。words service 为管理员用户提供 UI，用于查看适当词和不适当词列表，并手工添加或删除单词；这些操作本身也都是 API endpoint。后端也可以提供按类别过滤单词或搜索单词的 endpoint。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     UI["UI"] --> BE["Backend"]
     BE --> SQL["SQL"]
@@ -402,6 +407,7 @@ class TrieNode(var children: Array[TrieNode], var weight: Int) {
 另一种方式如图 11.6 所示。图 11.6 展示了一条批处理 ETL 作业链路，它在不同时间粒度上对数据做聚合与 roll up，以减少存储的数据量。在每一个阶段，我们都可以用 roll up 后的数据覆盖输入数据。这样，任意时刻我们最多只保留一天的原始数据、四周按周 roll up 后的数据，以及 11 个月按月 roll up 后的数据。我们还可以进一步降低存储需求：在每次 rollup 作业中，只保留前 10% 或 20% 的高频字符串。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     A["聚合事件（HDFS）"] --> H["按小时 Rollup"]
     H --> HH["按小时聚合（batch_table）"]
@@ -420,6 +426,7 @@ flowchart LR
 我们可以为日志服务配置较短的保留期，例如 14–30 天，这样它的存储需求就只有 2.8–6 TB。我们的每日带权 Trie 生成批处理 ETL 作业可以基于按周或按月 roll up 后的数据来完成。图 11.7 展示了加入 rollup 作业后的新高层架构。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     US["搜索服务用户"] --> SS["搜索服务（Search Service）"]
     SS --> LS["日志服务（Logging Service）"]

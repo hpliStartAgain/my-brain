@@ -331,7 +331,7 @@ sequenceDiagram
 
 这个问题的答案比大多数文档写的要复杂，因为它取决于失败发生在哪一层。
 
-如果失败发生在单容器上传这一层（`write` 抛异常），源码的处理是记一条错误日志、跳过这个容器、继续下一个，注释原文是"跳过这个容器"。整个应用的聚合流程仍然会走到收尾，然后在收尾阶段执行本地清理——只要 `yarn.log-aggregation.enable-local-cleanup` 为 true（默认值），`yarn.nodemanager.log-dirs`（默认 `${yarn.log.dir}/userlogs`）下的应用目录会被删掉。也就是说，单容器上传失败的结果是**HDFS 少一块，本地也删了**。这与"聚合失败日志会留在本地"的流传说法不同，后者只在另一种情况下成立。
+如果失败发生在单容器上传这一层（`write` 抛异常），源码的处理是记一条错误日志、跳过这个容器、继续下一个，注释原文是"跳过这个容器"。整个应用的聚合流程仍然会走到收尾，然后在收尾阶段执行本地清理——只要 `yarn.log-aggregation.enable-local-cleanup` 为 true（默认值），`yarn.nodemanager.log-dirs`（默认 `${yarn.log.dir}/userlogs`）下的应用目录会被删掉。也就是说，单容器上传失败的结果是HDFS 少一块，本地也删了。这与"聚合失败日志会留在本地"的流传说法不同，后者只在另一种情况下成立。
 
 如果失败发生在 DFS 层（NameNode 不可达、配额超限、HDFS 写入被拒），源码里有一处专门的分支：捕获到 `LogAggregationDFSException` 之后不再执行本地清理，注释写的是"清理会导致日志丢失"。这种情况下日志确实留在本地节点上，但也仅此而已——它没有任何机制保证下次一定会被重新上传，节点重启、本地目录的定期清理、容器运行时目录的回收，都会让它消失。把"日志留在本地"当成一种兜底，等于把证据保存在一个没有备份、随时可能被格式化的地方。
 
@@ -341,7 +341,7 @@ sequenceDiagram
 
 这是全篇最值得单独记住的一节，因为它解释了一个常见的运维困惑：`yarn.log-aggregation.retain-seconds` 明明配了 7 天，为什么 HDFS 上的日志半年了还在？
 
-删除动作不在 NodeManager 里，也不在 ResourceManager 里，而是在 **MapReduce JobHistoryServer 进程内**：JHS 启动时会创建一个 `AggregatedLogDeletionService` 并注册为服务，它用一个定时器按 `yarn.log-aggregation.retain-check-interval-seconds` 的间隔扫描远端日志根目录，逐层遍历用户目录、suffix 目录、应用目录，删除超过保留期的应用目录。
+删除动作不在 NodeManager 里，也不在 ResourceManager 里，而是在 MapReduce JobHistoryServer 进程内：JHS 启动时会创建一个 `AggregatedLogDeletionService` 并注册为服务，它用一个定时器按 `yarn.log-aggregation.retain-check-interval-seconds` 的间隔扫描远端日志根目录，逐层遍历用户目录、suffix 目录、应用目录，删除超过保留期的应用目录。
 
 它的删除判断有三个条件，缺一不可：应用目录的修改时间早于截止时间；通过 RM 的 `getApplicationReport` 确认应用已经处于终态（RM 查不到该应用时视为已终止）；目录下所有文件的修改时间都早于截止时间。如果应用还在运行，它只删那些已经超期的单节点文件，不动整个目录。这个设计相当谨慎，代价是它对 RM 的连通性有依赖——RM 不可达时删除任务抛异常、本轮跳过，日志继续堆着。
 

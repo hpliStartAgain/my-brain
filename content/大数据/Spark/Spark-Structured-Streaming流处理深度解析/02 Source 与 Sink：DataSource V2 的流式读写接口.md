@@ -18,7 +18,7 @@ aliases: []
 
 ### 1.1 可重放：流 Source 的第一性要求
 
-批处理的读取是一次性的：作业开始，扫描全量，结束。流处理的读取是反复的——同一段区间可能被读第二遍、第三遍，因为 Task 失败要重试，因为进程崩溃要从 checkpoint 恢复，因为运维为了补历史手动把位点往回拨。于是 Source 的第一性要求不是“能读”，而是“能按位置重读”，也就是**可重放（Replayable）**。
+批处理的读取是一次性的：作业开始，扫描全量，结束。流处理的读取是反复的——同一段区间可能被读第二遍、第三遍，因为 Task 失败要重试，因为进程崩溃要从 checkpoint 恢复，因为运维为了补历史手动把位点往回拨。于是 Source 的第一性要求不是“能读”，而是“能按位置重读”，也就是可重放（Replayable）。
 
 Spark 把这件事抽象成一个**半开区间** `[startOffset, endOffset)`：`endOffset` 是这一批能看到的世界边界，`startOffset` 是上一批留下的位置。两者都是 Source 自己定义的 `Offset` 子类，引擎不解释它们的内容，只负责持久化与回传。这个契约里藏着两条容易被忽略的约定：同一对 `[start, end)` 读两次，返回的元素集合必须相同（顺序可以不同）；相邻批次的边界必须首尾相接，既不能重叠也不能留缝。前者决定了“重放不会丢”，后者决定了“重放不会跳”。
 
@@ -221,7 +221,7 @@ Kafka 的位点还有一个容易读错的地方：它记录的是 **position**�
 
 checkpoint 目录下有两个与进度有关的子目录，`offsets/` 与 `commits/`，文件名都是批次号。两者写入时机不同，这个不同是整个容错模型的核心。
 
-`offsets/<batchId>` 在批次开始执行之前写入，内容是本批的 `startOffset` 与 `endOffset`。这是**预写（write-ahead）**的位置：先把“我打算读这一段”落盘，再去读。`commits/<batchId>` 在批次成功之后写入，内容是本批的元数据（水位线、状态版本等），它标记“这一段确实处理完了”。
+`offsets/<batchId>` 在批次开始执行之前写入，内容是本批的 `startOffset` 与 `endOffset`。这是预写（write-ahead）的位置：先把“我打算读这一段”落盘，再去读。`commits/<batchId>` 在批次成功之后写入，内容是本批的元数据（水位线、状态版本等），它标记“这一段确实处理完了”。
 
 恢复算法**以提交日志为准**：找到最大的、连续的已提交批次号 N，读 `offsets/N` 的 `endOffset` 作为重放起点。`offsets/` 里比 N 更新的条目会被丢弃并重算，因为那些批次要么没跑完，要么跑完了但没来得及确认。
 
@@ -321,7 +321,7 @@ consumer 之所以能被复用，是因为切片带了 preferred location：`Kaf
 
 ### 3.4 动态发现新分区
 
-`subscribe` 与 `subscribePattern` 模式下，**每批重新拉一次 metadata**（受消费端 `metadata.max.age.ms` 控制），因此上游扩分区之后，新分区会在下一批进入 `planInputPartitions`。`assign` 模式则完全不同：分区列表在启动时固定，扩分区之后新分区永远不会被消费，这是“Kafka 明明扩了分区，Spark 却不读”的根因。
+`subscribe` 与 `subscribePattern` 模式下，每批重新拉一次 metadata（受消费端 `metadata.max.age.ms` 控制），因此上游扩分区之后，新分区会在下一批进入 `planInputPartitions`。`assign` 模式则完全不同：分区列表在启动时固定，扩分区之后新分区永远不会被消费，这是“Kafka 明明扩了分区，Spark 却不读”的根因。
 
 4.x 还引入了分区元数据的缓存开关 `partition.metadata.cache.ttl.ms`（默认 -1，表示不缓存、每批刷新）；打开缓存能省掉反复拉 metadata 的开销，代价是新分区要等缓存过期才被发现。
 
@@ -426,7 +426,7 @@ Sink 的保证能力与 Source 完全不同。Source 那一侧，“可重放”
 
 ### 5.2 幂等写：主键决定一切
 
-**幂等写（Idempotent Write）**的思路是让“写两次”与“写一次”在结果上等价。它不需要事务，只需要一个能定位到同一行（或同一份对象）的键：数据库的主键、HBase 的 rowkey、Redis 的 key、对象存储的固定文件名。
+幂等写（Idempotent Write）的思路是让“写两次”与“写一次”在结果上等价。它不需要事务，只需要一个能定位到同一行（或同一份对象）的键：数据库的主键、HBase 的 rowkey、Redis 的 key、对象存储的固定文件名。
 
 以 JDBC 为例，写法上有三种落法，保证强度递增。`append` 不幂等，重放就多一份；`overwrite` 对整表是幂等的，但批处理里等于每批清一次表，通常不符合业务；真正可用的是 UPSERT（MySQL 的 `INSERT ... ON DUPLICATE KEY UPDATE`、PostgreSQL 的 `ON CONFLICT`、或先 `MERGE`），让每一行按主键覆盖。
 
@@ -448,7 +448,7 @@ def write_upsert(df, batch_id):
 
 ### 5.3 事务写：把批次号写进目标系统
 
-**事务写（Transactional Write）**的思路是让目标系统记住“哪一批已经提交过”，重放时直接跳过。它依赖的不是分布式事务，而是一个**提交协议（Commit Protocol）**：目标系统提供一个原子操作，能把“数据”与“批次标识”一起落定。
+事务写（Transactional Write）的思路是让目标系统记住“哪一批已经提交过”，重放时直接跳过。它依赖的不是分布式事务，而是一个提交协议（Commit Protocol）：目标系统提供一个原子操作，能把“数据”与“批次标识”一起落定。
 
 FileSink 是最经典的例子。它写 Parquet 时有两件事：数据文件先写到输出目录，批次成功之后再把“这批文件属于 batch N”写进 `_spark_metadata` 下的日志。读取端如果认这份日志，就只会看到已提交批次的文件；失败批次的文件留在目录里但没有登记，成为孤儿文件。
 
@@ -471,7 +471,7 @@ Delta Lake 走的也是同一条路，只是把日志换成了 `_delta_log`，�
 
 ### 5.4 至少一次：没有提交协议时的默认答案
 
-没有主键、也没有提交协议的 Sink，只能给出**至少一次（At-least-once）**。Kafka Sink、`console`、直接 `append` 的 JDBC 都属于这一类。它们的共同点是：数据一旦写出，Spark 无法向目标系统询问“这一批你收到过没有”，也无法让目标系统“拒收重复”。
+没有主键、也没有提交协议的 Sink，只能给出至少一次（At-least-once）。Kafka Sink、`console`、直接 `append` 的 JDBC 都属于这一类。它们的共同点是：数据一旦写出，Spark 无法向目标系统询问“这一批你收到过没有”，也无法让目标系统“拒收重复”。
 
 至少一次并不等于“不可用”。它把去重责任推给了下游，下游只要有稳定的业务主键、或者有按批次号去重的机制，端到端仍然可以是精确一次的。很多团队的做法是：Sink 保持至少一次，在数仓明细层用主键覆盖或 `MERGE`，把幂等性放在最后一层保证。这比在流任务里追求事务简单得多，也更容易在多种 Sink 之间迁移。
 
@@ -639,6 +639,12 @@ Sink 的保证分三级，由目标系统能力决定：有主键就能幂等，
 自定义 connector 的契约里，`commit` 是 best-effort 的通知，不是正确性来源；reader 的 `close` 必须幂等；offset 的 JSON 是跨版本契约，只增不改。
 
 ---
+
+> [!info] 关联阅读
+> - [[大数据/Spark/Spark-Structured-Streaming流处理深度解析/00 专栏导览|同专栏导览]]
+> - [[Linux/文件系统/00 专栏导览|Linux 文件系统]]
+> - [[Linux/网络协议栈与IO/00 专栏导览|Linux 网络协议栈]]
+> - [[Java/JVM/00 专栏导览|JVM 专栏]]
 
 ## 参考资料
 

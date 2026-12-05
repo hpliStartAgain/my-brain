@@ -59,7 +59,7 @@ HBase 的选择是另一条路：**分裂时不复制任何数据**，只在子 
 
 分裂不是在写入路径上同步发生的，它挂在 flush 之后。MemStore 涨到 `hbase.hregion.memstore.flush.size`（默认 128MB）被刷成 HFile（flush 的完整触发条件见 [[05 HBase 写入链路深度解析——WAL、MemStore Flush 与持久性保证|写入链路一篇]]），落盘完成后，`MemStoreFlusher` 的 flush 处理线程会顺手向 `CompactSplit` 提交一次分裂检查。`CompactSplit` 里有一个独立的线程池负责分裂，线程数由 `hbase.regionserver.thread.split` 控制，默认只有 1——这意味着分裂请求天生是排队串行的，一个 RegionServer 不会同时执行两次分裂。
 
-检查的入口是 `HRegion.checkSplit()`，它做三件事：先问策略要不要分（`splitPolicy.shouldSplit()`），再算出分裂点（`getSplitPoint()`），最后把结果交给 `CompactSplit` 提交请求。判定要不要分的动作落在 `isExceedSize()` 里，比较的对象是一个字节数阈值；而比较哪些文件，由 `hbase.hregion.split.overallfiles` 决定：默认 `false`，只看该 Region 里**最大的那一个 StoreFile** 是否超阈值；设成 `true`，则看该 Region 所有 Store 的 HFile 大小之和。前者更宽松，一个列族很大而另一个很小的时候，不会因为总和超限就分裂；后者更贴近"这个 Region 整体占了多少磁盘"的直觉。
+检查的入口是 `HRegion.checkSplit()`，它做三件事：先问策略要不要分（`splitPolicy.shouldSplit()`），再算出分裂点（`getSplitPoint()`），最后把结果交给 `CompactSplit` 提交请求。判定要不要分的动作落在 `isExceedSize()` 里，比较的对象是一个字节数阈值；而比较哪些文件，由 `hbase.hregion.split.overallfiles` 决定：默认 `false`，只看该 Region 里最大的那一个 StoreFile 是否超阈值；设成 `true`，则看该 Region 所有 Store 的 HFile 大小之和。前者更宽松，一个列族很大而另一个很小的时候，不会因为总和超限就分裂；后者更贴近"这个 Region 整体占了多少磁盘"的直觉。
 
 这条链路上还有一个全局闸门：`hbase.regionserver.regionSplitLimit`，默认 1000。`CompactSplit` 在放行之前会看本机在线 Region 数，超过上限的 90% 就开始打告警日志，达到上限就直接拒绝新的分裂请求。它不是硬性的 Region 数上限，而是一根刹车线——踩住之后，Region 不会再分裂，但会继续长大。
 
@@ -80,9 +80,9 @@ flowchart LR
 
 ### 2.2 阈值怎么算：10GB 与 jitter
 
-默认阈值来自 **`hbase.hregion.max.filesize`**，`HConstants` 里的 `DEFAULT_MAX_FILE_SIZE` 是 10GB（10737418240 字节）。这个值可以被表或列族的 `MAX_FILESIZE` 属性覆盖：`ConstantSizeRegionSplitPolicy` 在初始化时先读表描述符上的 `getMaxFileSize()`，读不到才回落到配置项。
+默认阈值来自 `hbase.hregion.max.filesize`，`HConstants` 里的 `DEFAULT_MAX_FILE_SIZE` 是 10GB（10737418240 字节）。这个值可以被表或列族的 `MAX_FILESIZE` 属性覆盖：`ConstantSizeRegionSplitPolicy` 在初始化时先读表描述符上的 `getMaxFileSize()`，读不到才回落到配置项。
 
-真正让阈值不是一个整数的是 jitter。策略类初始化时读 `hbase.hregion.max.filesize.jitter`，默认 0.25，然后算出一个落在 ±12.5% 区间内的随机偏移量，直接加到阈值上。源码注释的原话是 "Default jitter is ~12% +/-"。也就是说，一批配置相同的表，在 10GB 附近的分裂点会落在 **8.75GB 到 11.25GB** 之间，各台机器、各个 Region 彼此错开。
+真正让阈值不是一个整数的是 jitter。策略类初始化时读 `hbase.hregion.max.filesize.jitter`，默认 0.25，然后算出一个落在 ±12.5% 区间内的随机偏移量，直接加到阈值上。源码注释的原话是 "Default jitter is ~12% +/-"。也就是说，一批配置相同的表，在 10GB 附近的分裂点会落在 8.75GB 到 11.25GB 之间，各台机器、各个 Region 彼此错开。
 
 为什么要抖？如果所有 Region 的阈值都是精确的 10GB，那么一批同时开始写入的表会在几乎同一时刻集体撞线，几十个分裂请求同时涌向 Master，串行执行的分裂线程池被塞满，Region 长期停在 `SPLITTING`，客户端看到的是 `Region in transition` 与重试。jitter 把这条同步的线打散成一个区间，用随机化换取了系统层面的平滑。
 
@@ -143,7 +143,7 @@ flowchart TD
 
 读取时，子 Region 的 Store 打开这个 Reference 文件，底层实际拿到的是一个 `HalfStoreFileReader`：它把真正的父 HFile 打开，但对外只暴露属于自己那半段的 Key 范围。上层的 `StoreScanner` 完全不知道这件事——它拿到的仍然是一个可以 seek、可以顺序扫描的 StoreFile，只是这个"文件"的边界被裁剪过。
 
-这里要注意一个容易忽略的事实：**两个子 Region 的 Reference 文件同名**。因为文件名里的后缀是父 Region 的编码名，而两个子 Region 引用的都是同一个父文件，所以目录里会出现两份同名的引用，各自落在自己的 Region 目录下，靠目录区分归属，靠文件内容区分上下半段。
+这里要注意一个容易忽略的事实：两个子 Region 的 Reference 文件同名。因为文件名里的后缀是父 Region 的编码名，而两个子 Region 引用的都是同一个父文件，所以目录里会出现两份同名的引用，各自落在自己的 Region 目录下，靠目录区分归属，靠文件内容区分上下半段。
 
 ### 2.6 分裂前后的目录视图
 
@@ -170,7 +170,7 @@ flowchart TB
     B2 -.->|"链接到整份文件"| P2
 ```
 
-目录结构上多了两个子 Region 的文件夹，每个文件夹里多了若干个几十字节到几 KB 的引用文件，父 Region 的 HFile 一个字节都没动。这正是"分裂几乎零 IO"的全部含义——**代价只与 HFile 的个数相关**，与数据量无关。
+目录结构上多了两个子 Region 的文件夹，每个文件夹里多了若干个几十字节到几 KB 的引用文件，父 Region 的 HFile 一个字节都没动。这正是"分裂几乎零 IO"的全部含义——代价只与 HFile 的个数相关，与数据量无关。
 
 > [!info] 一个常见的误解
 > 很多人第一次看到分裂后的 `hbase:meta`，会以为数据已经被切成了两半。实际上此刻两个子 Region 的"数据"是同一批 HFile，只是读取时各自裁剪了范围。如果这时直接用 `hdfs dfs -du` 看表目录，占用不但没降，反而因为多了一份引用文件而略微上升——这一点在第 2.7 节会算清楚。
@@ -210,7 +210,7 @@ flowchart TB
 
 ### 3.1 分裂点怎么选
 
-分裂点由 `HStore.getSplitPoint()` 给出，取的是**最大的那个 StoreFile 的索引中点**：读 HFile 的根索引块，拿到数据块的首个 RowKey，选一个位于文件字节量中点的 RowKey 作为 splitKey。按字节量而不是按行数，是为了让两个子 Region 的磁盘占用接近；如果按行数切，平均行长差异大的表会切出一大一小两个 Region。
+分裂点由 `HStore.getSplitPoint()` 给出，取的是最大的那个 StoreFile 的索引中点：读 HFile 的根索引块，拿到数据块的首个 RowKey，选一个位于文件字节量中点的 RowKey 作为 splitKey。按字节量而不是按行数，是为了让两个子 Region 的磁盘占用接近；如果按行数切，平均行长差异大的表会切出一大一小两个 Region。
 
 这个规则有一个前提：RowKey 在字节空间里大致均匀。若 RowKey 是"固定前缀 + 递增后缀"，字节中点往往落在某个前缀簇的中间，切出来的两个 Region 数据量可能严重不均，甚至出现"边界落在同一个前缀内部"这种把一组相关数据劈开的结果。这正是 `KeyPrefixRegionSplitPolicy` 存在的原因，也是 [[02 HBase 数据模型深度解析——RowKey、列族、Cell 与多版本机制|RowKey 设计]] 要解决的问题。
 
@@ -346,7 +346,7 @@ Region 数量由两条互相拉扯的约束决定。
 
 Master 上有一个 `BalancerChore`，按 `hbase.balancer.period` 的周期醒来，默认 300000 毫秒，也就是 5 分钟。它拿到的是 `ClusterStatus`：每台 RegionServer 报上来的 Region 列表，以及每个 Region 的 `RegionLoad`——读请求数、写请求数、StoreFile 大小、MemStore 大小、文件个数。均衡器就在这个数据面上做决定。
 
-理解这一点很关键：**均衡器的输入是 Region**，它不知道哪一行热。一个 Region 里有一千万行，其中一行占了 90% 的读，在均衡器眼里这个 Region 只是"读请求多"，它能做的只有把整个 Region 搬到另一台机器，或者不搬。这就是后面"热点治不好"的根源，也是必须把均衡与热点分成两个问题来看的原因。
+理解这一点很关键：均衡器的输入是 Region，它不知道哪一行热。一个 Region 里有一千万行，其中一行占了 90% 的读，在均衡器眼里这个 Region 只是"读请求多"，它能做的只有把整个 Region 搬到另一台机器，或者不搬。这就是后面"热点治不好"的根源，也是必须把均衡与热点分成两个问题来看的原因。
 
 ### 5.2 代价函数与它们的权重
 
@@ -496,7 +496,7 @@ sequenceDiagram
 
 第一项是关闭前的 flush。为了让目标机器打开 Region 时不需要重放 WAL，源机器在关闭前会把残留的 MemStore 刷成 HFile。这会产生一个或多个小文件，进而增加后续 compaction 的负担，写入越密集的表这一项越贵。反过来看，如果关闭失败、或者源机器在迁移途中失联，目标机器打开 Region 时就得重放该 Region 的 WAL 尾段，那笔开销与写入量成正比——顺利的迁移之所以没有这笔账，正是因为关闭前做了 flush。
 
-第二项是 **BlockCache 变冷**。源机器上为该 Region 缓存的数据块，在 Region 关闭后成为无法再命中的垃圾，只能等 LRU 慢慢淘汰；目标机器上一切从零开始，热点查询要重新走磁盘。迁移后的一段时间内，该 Region 的读延迟会明显上升。
+第二项是 BlockCache 变冷。源机器上为该 Region 缓存的数据块，在 Region 关闭后成为无法再命中的垃圾，只能等 LRU 慢慢淘汰；目标机器上一切从零开始，热点查询要重新走磁盘。迁移后的一段时间内，该 Region 的读延迟会明显上升。
 
 第三项是 `hbase:meta` 的两次写入。关闭时标记 offline，打开时写入新的 server 地址。两次写入都要过 meta 的 Region，大集群里 meta 本身也可能成为瓶颈，这是 Region 总数不宜过多的一个理由。
 
@@ -526,7 +526,7 @@ Region 数的成本不是线性的。每多一个 Region，就要多一份 meta 
 
 背后的 `MergeTableRegionsProcedure` 与分裂同构：关闭涉及的 Region，在合并后的 Region 目录下为原来的每个 HFile 写一个引用（引用方向取整个文件），更新 meta 让两个旧 Region 行消失、一个合并后的 Region 行出现，然后打开新 Region。真正的数据合并同样推迟到 compaction，由 `GCMergedRegionsProcedure` 负责清理旧目录。
 
-也就是说，**merge 和 split 一样是零拷贝的**：合并当时只是把两批文件的引用挂到一个目录下，物理重写在后台完成。这也意味着 merge 之后的一段时间里，该 Region 的文件数不会立刻减少，反而可能因为引用文件而短暂增加。
+也就是说，merge 和 split 一样是零拷贝的：合并当时只是把两批文件的引用挂到一个目录下，物理重写在后台完成。这也意味着 merge 之后的一段时间里，该 Region 的文件数不会立刻减少，反而可能因为引用文件而短暂增加。
 
 ### 8.3 合并的判据与抖动
 

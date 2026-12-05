@@ -141,7 +141,7 @@ TOK_QUERY
 
 `SemanticAnalyzer` 不是一个类在干活，而是一个类族。基类 `BaseSemanticAnalyzer` 持有 `rootTasks`、`inputs`、`outputs` 这些所有分析器的公共资产；`SemanticAnalyzer` 负责查询与 DML，是最大的一块；`DDLSemanticAnalyzer`、`LoadSemanticAnalyzer`、`FunctionSemanticAnalyzer` 各自处理建表、加载、注册函数。查询类命令再往下分叉：`SemanticAnalyzerFactory.get` 在分发分析器的同时会设置 `HiveOperation`（这个枚举决定权限检查项、锁的粒度和并发语义），并且按 `hive.cbo.enable` 决定注入哪个实现——打开时用 `CalcitePlanner`，它是 `SemanticAnalyzer` 的子类，把 Calcite 的代价优化嵌在语义分析内部；关闭时用 `SemanticAnalyzer` 本体。
 
-这个事实要记住：**Hive 4 默认让 `CalcitePlanner` 接管语义分析**，它解释了一类常见困惑：明明读的是 `SemanticAnalyzer` 的源码，`EXPLAIN` 里却出现了 Calcite 的 `HiveJoin`、`HiveProject` 之类节点。因为真正跑的是 `CalcitePlanner`，它的 `analyzeInternal` 先调父类的带 `PlannerContext` 重载，在生成解析后树的阶段插入 CBO 尝试，成功就沿用 Calcite 产出的计划，失败则设一个 `cboInfo` 说明原因，再退回纯 RBO 路径。
+这个事实要记住：Hive 4 默认让 `CalcitePlanner` 接管语义分析，它解释了一类常见困惑：明明读的是 `SemanticAnalyzer` 的源码，`EXPLAIN` 里却出现了 Calcite 的 `HiveJoin`、`HiveProject` 之类节点。因为真正跑的是 `CalcitePlanner`，它的 `analyzeInternal` 先调父类的带 `PlannerContext` 重载，在生成解析后树的阶段插入 CBO 尝试，成功就沿用 Calcite 产出的计划，失败则设一个 `cboInfo` 说明原因，再退回纯 RBO 路径。
 
 `SemanticAnalyzer.analyzeInternal` 的步骤在源码里带编号注释，照着它走一遍就能看清整条语义分析流水线：
 
@@ -183,7 +183,7 @@ flowchart TD
 - `get(tabAlias, colAlias)`：查列，查不到就抛 `SemanticException`，消息形如 `Invalid table alias or column reference 'xxx'`。这条报错是语义分析层最典型的指纹之一。
 - `reverseLookup(internalName)`：反向查，把内部名还原成 `(别名, 列名)` 对。写 `EXPLAIN` 解读时用得到——输出里那些 `KEY._col0`、`VALUE._col1` 就是这里的内部门名。
 
-`RowResolver` 由 `OpParseContext` 持有。这个包装类在 4.0.1 的源码里只有一个字段，就是 `RowResolver`；真正把它挂到算子上的是 `SemanticAnalyzer` 侧维护的 `opParseCtx` 映射，键是 `Operator`、值是 `OpParseContext`。含义是：每个 `Operator` 都知道自己输出什么列、什么类型、列从哪里来。这个设计在后续优化里省了大量工作，列裁剪不必逆向推导类型，只要顺着 `opParseCtx` 查每个算子实际消费了哪些 `internalName`，就能从 `TableScan` 上删掉没人用的列。换句话说，**列裁剪能成立，是因为语义分析阶段已经把「列身份」固化下来了**。
+`RowResolver` 由 `OpParseContext` 持有。这个包装类在 4.0.1 的源码里只有一个字段，就是 `RowResolver`；真正把它挂到算子上的是 `SemanticAnalyzer` 侧维护的 `opParseCtx` 映射，键是 `Operator`、值是 `OpParseContext`。含义是：每个 `Operator` 都知道自己输出什么列、什么类型、列从哪里来。这个设计在后续优化里省了大量工作，列裁剪不必逆向推导类型，只要顺着 `opParseCtx` 查每个算子实际消费了哪些 `internalName`，就能从 `TableScan` 上删掉没人用的列。换句话说，列裁剪能成立，是因为语义分析阶段已经把「列身份」固化下来了。
 
 ### 3.4 类型检查与隐式转换的位置
 
@@ -201,7 +201,7 @@ flowchart TD
 
 视图的处理方向相反，是「展开」而非「降阶」。`getMetaData` 递归展开视图定义，把视图里的 SQL 内联进当前查询，同时把视图记录下来写入 `ReadEntity` 的父链——`EXPLAIN DEPENDENCY` 输出里 `tableParents` 字段列的就是这条链。展开视图意味着视图定义里的每一个低效写法都会原样进入你的查询，这是「视图方便但难调」的机制根源。
 
-`ReadEntity` 与 `WriteEntity` 是这一阶段顺带产出的另一组结构，记录查询读了哪些表与分区、写了哪些表与分区。它们不进算子树，却决定了三件事：权限检查的输入（`EXPLAIN AUTHORIZATION` 输出的就是这份清单）、锁的粒度（`EXPLAIN LOCKS` 显示的是它们对应的锁）、以及血缘（`EXPLAIN DEPENDENCY` 的 `input_tables` 与 `input_partitions`）。实体之所以要在语义分析阶段固化，是因为后来的优化会删列、合并算子、改写输出目标，等到那时再回头推导「到底读了什么」已经不准确了。**很多血缘与权限的边界问题，根子在实体登记的时机，而不在授权模块本身**。
+`ReadEntity` 与 `WriteEntity` 是这一阶段顺带产出的另一组结构，记录查询读了哪些表与分区、写了哪些表与分区。它们不进算子树，却决定了三件事：权限检查的输入（`EXPLAIN AUTHORIZATION` 输出的就是这份清单）、锁的粒度（`EXPLAIN LOCKS` 显示的是它们对应的锁）、以及血缘（`EXPLAIN DEPENDENCY` 的 `input_tables` 与 `input_partitions`）。实体之所以要在语义分析阶段固化，是因为后来的优化会删列、合并算子、改写输出目标，等到那时再回头推导「到底读了什么」已经不准确了。很多血缘与权限的边界问题，根子在实体登记的时机，而不在授权模块本身。
 
 ### 3.6 SemanticException 的典型触发
 
@@ -294,7 +294,7 @@ graph BT
 - `order` 与 `nullOrder`：排序方向与空值位置，`EXPLAIN` 里显示为 `sort order: +`；
 - `tag`：多路输入时标记来源，Reduce 端靠它区分数据来自哪张表。
 
-**`ReduceSinkOperator` 出现的位置就是 Shuffle 的位置**，这一点在两种引擎上的表现不同，但本质一致。MR 上它切出 Stage：`RS` 之前算子在 Map 端跑，之后算子在 Reduce 端跑，相邻 Stage 之间落 HDFS。Tez 上它变成 DAG 的 Edge：`SIMPLE_EDGE` 表示一对一的简单分区，`CUSTOM_EDGE` 表示需要自定义路由，下游 Vertex 的输入边数决定它是单路还是多路。所以「一棵算子树里 RS 的个数等于 MR Job 数」这句话只在 MR 下近似成立，在 Tez 下换算的是 Vertex 与 Edge 的拓扑。
+`ReduceSinkOperator` 出现的位置就是 Shuffle 的位置，这一点在两种引擎上的表现不同，但本质一致。MR 上它切出 Stage：`RS` 之前算子在 Map 端跑，之后算子在 Reduce 端跑，相邻 Stage 之间落 HDFS。Tez 上它变成 DAG 的 Edge：`SIMPLE_EDGE` 表示一对一的简单分区，`CUSTOM_EDGE` 表示需要自定义路由，下游 Vertex 的输入边数决定它是单路还是多路。所以「一棵算子树里 RS 的个数等于 MR Job 数」这句话只在 MR 下近似成立，在 Tez 下换算的是 Vertex 与 Edge 的拓扑。
 
 用 Spark 作类比能省很多解释成本：`ReduceSinkOperator` 大致对应 Spark 的 `Exchange`（`ShuffleExchangeExec`），`GroupByOperator` 对应 `HashAggregateExec`，`TableScanOperator` 对应 `FileScan` 或 `Scan`。差别在于 Hive 把「分组、排序、分区」三种语义压进了同一个算子，而 Spark 拆成了 `Exchange` 加排序算子两个节点，所以 Spark 的物理计划里 `Exchange` 更容易被单独识别和调优。Catalyst 的解析与优化流程在 [[02 Catalyst 解析与分析：从 AST 到 Analyzed LogicalPlan]] 里有逐层对照，两边的层次划分其实高度同构。
 
@@ -383,7 +383,7 @@ STAGE PLANS:
 
 关于 Hive 优化器，流传最广的一种说法是「规则按 `hive.optimize.*` 分组注册、分组执行，最后跑到不动点」。这个描述与源码不符，需要纠正清楚，因为它会误导排障方向。
 
-`Optimizer.initialize(conf)` 做的事情极朴素：一个 `List<Transform> transformations`，然后一长串 `if (HiveConf.getBoolVar(...))` 判断，命中就往列表里 `add` 一条规则。没有分组，没有依赖声明，也没有拓扑排序。`Optimizer.optimize()` 更简单，一个 `for` 循环按列表顺序逐条执行，每条规则跑一次就结束——不存在「反复迭代直到没有变换可以发生」的外层循环。规则内部可能多次遍历树（`DefaultGraphWalker`、`ForwardWalker` 各自的选择），**但规则之间是一次性的短路关系**。
+`Optimizer.initialize(conf)` 做的事情极朴素：一个 `List<Transform> transformations`，然后一长串 `if (HiveConf.getBoolVar(...))` 判断，命中就往列表里 `add` 一条规则。没有分组，没有依赖声明，也没有拓扑排序。`Optimizer.optimize()` 更简单，一个 `for` 循环按列表顺序逐条执行，每条规则跑一次就结束——不存在「反复迭代直到没有变换可以发生」的外层循环。规则内部可能多次遍历树（`DefaultGraphWalker`、`ForwardWalker` 各自的选择），但规则之间是一次性的短路关系。
 
 这个事实的实践意义有三层。第一，规则的效果依赖注册顺序，因为后一条规则看到的是前一条改过的树，顺序错了就没有第二次机会。第二，规则总数由开关决定，打开一个开关可能连带改变后续规则的前提（譬如 PPD 关闭时 `PartitionPruner` 整段不注册）。第三，既然没有不动点迭代，就不该指望「打开某个开关后优化器会自己收敛到最优」——它只做一遍，做漏了就漏了。
 
@@ -436,7 +436,7 @@ STAGE PLANS:
 
 第三轮在 `PartitionPruner` 与 `PartitionConditionRemover` 之后，同样只在 CBO 未成功时注册。分区裁剪会把分区谓词改写成具体分区列表，剩下的条件可能再次具备折叠条件。
 
-三轮折叠之外还有一个容易被忽略的前提：常量传播会读列统计。当某列的 `null count` 等于总行数、或 `distinct count` 为 1 时，优化器可能把这列视为常量，进而把含该列的表达式折叠掉。这意味着一次 `ANALYZE TABLE ... COMPUTE STATISTICS FOR COLUMNS` 之后，同一个 SQL 的编译产物可能发生变化，甚至可能把一个本该在运行期求值的自定义函数折叠成编译期常量。仓库里那起 UDF 兼容性事故（[[Hive-Tez作业失败：自定义UDF与Hive版本不兼容导致AbstractMethodError]]）就是沿着这条线索查的：失败栈落在 `GenericUDF.initializeAndFoldConstants`，那是常量求值路径才会走到的方法，而 UDF jar 是按旧接口编译的，与容器里的 hive-exec 版本对不上。那一次失败发生在 Tez 容器的算子初始化、而不是客户端编译，说明同一段求值逻辑在编译期与运行期都会被执行；用 `hive.optimize.constant.propagation=false` 做对照实验，若作业仍以同样错误失败，就说明问题不在开关上，而在 jar 与运行时的版本错配。这条线索带出的结论比「优化器只改写计划」更准确：**常量求值会真的调用用户的函数，差别只在调用落在客户端编译期还是容器初始化阶段**。
+三轮折叠之外还有一个容易被忽略的前提：常量传播会读列统计。当某列的 `null count` 等于总行数、或 `distinct count` 为 1 时，优化器可能把这列视为常量，进而把含该列的表达式折叠掉。这意味着一次 `ANALYZE TABLE ... COMPUTE STATISTICS FOR COLUMNS` 之后，同一个 SQL 的编译产物可能发生变化，甚至可能把一个本该在运行期求值的自定义函数折叠成编译期常量。仓库里那起 UDF 兼容性事故（[[Hive-Tez作业失败：自定义UDF与Hive版本不兼容导致AbstractMethodError]]）就是沿着这条线索查的：失败栈落在 `GenericUDF.initializeAndFoldConstants`，那是常量求值路径才会走到的方法，而 UDF jar 是按旧接口编译的，与容器里的 hive-exec 版本对不上。那一次失败发生在 Tez 容器的算子初始化、而不是客户端编译，说明同一段求值逻辑在编译期与运行期都会被执行；用 `hive.optimize.constant.propagation=false` 做对照实验，若作业仍以同样错误失败，就说明问题不在开关上，而在 jar 与运行时的版本错配。这条线索带出的结论比「优化器只改写计划」更准确：常量求值会真的调用用户的函数，差别只在调用落在客户端编译期还是容器初始化阶段。
 
 ### 5.4 列裁剪与分区裁剪
 
@@ -450,7 +450,7 @@ STAGE PLANS:
 
 Hive 4.0.1 的 `hive.cbo.enable` 默认 `true`，因此查询默认由 `CalcitePlanner` 处理。这条分工线对第 5 章的规则表有直接影响：PPD 的注册分支因 CBO 是否成功而不同。CBO 成功时，Calcite 已经在关系代数层完成谓词下推与连接重排，Hive 算子层只需要 `SimplePredicatePushDown` 补漏，并删掉 `RedundantDynamicPruningConditionsRemoval` 认为冗余的动态裁剪条件；CBO 失败时，才走 `PredicateTransitivePropagate` + `ConstantPropagate` + `SyntheticJoinPredicate` + `PredicatePushDown` 这条完整链路。
 
-于是有了一个非常实用的判据：怀疑「优化没生效」时，**先看 `EXPLAIN` 输出顶部有没有 `Plan optimized by CBO.`**。有，说明走的是 Calcite 路径，此时在算子树里找 `PredicatePushDown` 的痕迹意义不大，应当去 `EXPLAIN CBO` 的输出里看 `HiveFilter` 的位置；没有，或者跟着一句 `Plan not optimized by CBO because ...`，才该去查开关与统计信息。CBO 失败的原因会被写进这句提示，比翻日志快得多。
+于是有了一个非常实用的判据：怀疑「优化没生效」时，先看 `EXPLAIN` 输出顶部有没有 `Plan optimized by CBO.`。有，说明走的是 Calcite 路径，此时在算子树里找 `PredicatePushDown` 的痕迹意义不大，应当去 `EXPLAIN CBO` 的输出里看 `HiveFilter` 的位置；没有，或者跟着一句 `Plan not optimized by CBO because ...`，才该去查开关与统计信息。CBO 失败的原因会被写进这句提示，比翻日志快得多。
 
 ### 5.6 开关互相抵消
 
@@ -504,7 +504,7 @@ flowchart LR
     class B,C,D stage
 ```
 
-第一段 `optimizeOperatorPlan(pCtx)`，给子类一次「按引擎特性再改算子」的机会。MR 路径会插入 `SortedDynPartitionOptimizer`（把动态分区写入改造成「先按分区列排序再写」，避免每个 reducer 打开过多文件）、`ReduceSinkDeDuplication`、`NonBlockingOpDeDupProc`；Tez 路径则做 `ReduceSink` 与 `GroupBy` 的合并。这意味着**物理编译阶段仍在修改算子树**，逻辑优化器给出的树不是最终形态。这一点在比对两份 `EXPLAIN` 时很关键：`EXPLAIN` 看到的是物理编译之后的树。
+第一段 `optimizeOperatorPlan(pCtx)`，给子类一次「按引擎特性再改算子」的机会。MR 路径会插入 `SortedDynPartitionOptimizer`（把动态分区写入改造成「先按分区列排序再写」，避免每个 reducer 打开过多文件）、`ReduceSinkDeDuplication`、`NonBlockingOpDeDupProc`；Tez 路径则做 `ReduceSink` 与 `GroupBy` 的合并。这意味着物理编译阶段仍在修改算子树，逻辑优化器给出的树不是最终形态。这一点在比对两份 `EXPLAIN` 时很关键：`EXPLAIN` 看到的是物理编译之后的树。
 
 第二段 `generateTaskTree(rootTasks, pCtx, mvTask, inputs, outputs)`，把算子树按 `ReduceSink` 切成 Task，并处理 `MoveTask`、`CopyTask`、`DDLTask` 这些非计算型任务。
 
@@ -590,7 +590,7 @@ Tez 引擎下的映射关系更松散。`TezCompiler` 把算子树翻译成 `Tez
 
 「编译慢」在 Hive 里是一个可以被切成若干段的量，但能切的段数比想象中少。`Compiler` 里只有两个 `PerfLogger` 区间：`PARSE` 覆盖解析，`ANALYZE` 覆盖从取分析器到 `sem.validate` 结束的整段。后者包含语义分析、逻辑优化、物理编译三件大事。想再细分，只能借 `SemanticAnalyzer` 内部那几行 `LOG.info`。
 
-这一点要反复强调，因为它纠正了一类常见的归因错误：日志里 `Starting Semantic Analysis` 到 `Semantic Analysis Completed` 之间隔了 40 秒，并不能说明「语义分析慢」，**优化器与 `TaskCompiler` 的耗时全部计在这 40 秒里**。真正的分段要靠下面这几行日志的相对位置。
+这一点要反复强调，因为它纠正了一类常见的归因错误：日志里 `Starting Semantic Analysis` 到 `Semantic Analysis Completed` 之间隔了 40 秒，并不能说明「语义分析慢」，优化器与 `TaskCompiler` 的耗时全部计在这 40 秒里。真正的分段要靠下面这几行日志的相对位置。
 
 ### 8.2 日志锚点法
 

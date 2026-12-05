@@ -64,9 +64,9 @@ Kubernetes社区认识到监控的重要性，并投入了大量精力以确保K
 
 分布式追踪是跨度和引用的集合。你可以将追踪视为一个有向无环图（DAG），它表示请求在分布式系统各组件间的遍历路径。每个跨度记录请求在给定组件中花费的时间，引用则是连接一个跨度与后续跨度的图边。
 
-![分布式追踪示例路径](images/ch13-fig01.png)
+![分布式追踪示例路径](images/ch13-fig01.jpg)
 
-**图13.1：一个示例分布式追踪的路径**
+图13.1：一个示例分布式追踪的路径
 
 分布式追踪对于理解复杂的分布式系统是不可或缺的。
 
@@ -187,9 +187,9 @@ k logs -l <label>
 
 在这种方法中，没有日志代理。每个应用程序容器负责将日志发送到远程日志服务。这通常通过客户端库完成。这是一种高接触的方法，应用程序需要知道日志目标，并使用适当的凭据进行配置。
 
-![直接日志记录](images/ch13-fig02.png)
+![直接日志记录](images/ch13-fig02.jpg)
 
-**图13.2：直接日志记录**
+图13.2：直接日志记录
 
 如果你曾经想要更改日志收集策略，这将需要更改每个应用程序（至少需要升级到新版本的库）。
 
@@ -201,7 +201,7 @@ k logs -l <label>
 
 ![使用节点代理进行日志记录](ch13-fig03.png)
 
-**图13.3：使用节点代理进行日志记录**
+图13.3：使用节点代理进行日志记录
 
 #### Sidecar容器
 
@@ -209,7 +209,7 @@ Sidecar容器最适合当你无法控制集群节点时，或者当你使用某�
 
 ![使用Sidecar容器进行日志记录](ch13-fig04.png)
 
-**图13.4：使用Sidecar容器进行日志记录**
+图13.4：使用Sidecar容器进行日志记录
 
 现在我们已经介绍了日志收集的主题，接下来考虑如何集中存储和管理这些日志。
 
@@ -244,9 +244,9 @@ Fluentd（https://www.fluentd.org）是一个开源的CNCF毕业项目。它被�
 
 下图显示了Fluentd如何在Kubernetes集群中作为DaemonSet部署：
 
-![将Fluentd部署为Kubernetes集群中的DaemonSet](images/ch13-fig05.png)
+![将Fluentd部署为Kubernetes集群中的DaemonSet](images/ch13-fig05.jpg)
 
-**图13.5：将Fluentd部署为Kubernetes集群中的DaemonSet**
+图13.5：将Fluentd部署为Kubernetes集群中的DaemonSet
 
 最流行的DIY集中式日志记录解决方案之一是ELK，其中E代表ElasticSearch，L代表LogStash，K代表Kibana。在Kubernetes上，EFK（其中Fluentd取代LogStash）非常常见。
 
@@ -416,7 +416,7 @@ Prometheus（https://prometheus.io/）是另一个已毕业的CNCF开源项目�
 
 ![Prometheus架构](ch13-fig06.png)
 
-**图13.6：Prometheus架构**
+图13.6：Prometheus架构
 
 ### 安装Prometheus
 
@@ -507,9 +507,9 @@ Forwarding from [::1]:9090 -> 9090
 
 然后，你可以浏览到 http://localhost:9090，在那里你可以选择不同的指标并查看原始数据或图表：
 
-![Prometheus UI](images/ch13-fig07.png)
+![Prometheus UI](images/ch13-fig07.jpg)
 
-**图13.7：Prometheus UI**
+图13.7：Prometheus UI
 
 Prometheus记录了大量的指标（在当前设置中有9090个）。Kubernetes上最相关的指标是由kube-state-metrics和node exporters暴露的指标。
 
@@ -563,9 +563,9 @@ kube-state-metrics从Kubernetes API服务器收集节点信息，但这些信息
 
 以下是node exporter暴露的一小部分指标：
 
-![Node exporter指标](images/ch13-fig08.png)
+![Node exporter指标](images/ch13-fig08.jpg)
 
-**图13.8：Node exporter指标**
+图13.8：Node exporter指标
 
 ### 集成自定义指标
 
@@ -644,9 +644,9 @@ $ k get prometheusrules node-exporter-rules -n monitoring -o yaml | grep NodeFil
 
 Prometheus operator会安装Grafana并配置大量有用的Kubernetes仪表盘。看看这个漂亮的Kubernetes容量仪表盘：
 
-![Grafana仪表盘](images/ch13-fig09.png)
+![Grafana仪表盘](images/ch13-fig09.jpg)
 
-**图13.9：Grafana仪表盘**
+图13.9：Grafana仪表盘
 
 要访问Grafana，请输入以下命令：
 
@@ -662,7 +662,7 @@ Forwarding from [::1]:3000 -> 3000
 
 ![默认Grafana仪表盘](ch13-fig10.png)
 
-**图13.10：默认Grafana仪表盘**
+图13.10：默认Grafana仪表盘
 
 如你所见，列表相当广泛，但你也可以根据需要定义自己的仪表盘。你可以使用Grafana创建许多炫酷的可视化效果。我鼓励你进一步探索它。
 
@@ -722,7 +722,7 @@ Span是工作或操作的基本单位。它有一个名称、开始时间和持�
 
 ![Trace与Span在OpenTelemetry中的关系](ch13-fig11.png)
 
-**图13.11：OpenTelemetry中Trace与Span的关系**
+图13.11：OpenTelemetry中Trace与Span的关系
 
 现在我们已经了解了OpenTelemetry是什么，让我们看看Jaeger项目。
 
@@ -752,7 +752,7 @@ Jaeger有多个组件协同工作，提供世界级的分布式追踪体验。�
 
 ![Jaeger架构](ch13-fig12.png)
 
-**图13.12：Jaeger架构**
+图13.12：Jaeger架构
 
 让我们了解每个组件的用途。
 
@@ -865,7 +865,7 @@ Forwarding from [::1]:8080 -> 16686
 
 ![Jaeger UI](ch13-fig13.png)
 
-**图13.13：Jaeger UI**
+图13.13：Jaeger UI
 
 在下一章，第14章"使用服务网格"中，我们将更多地了解Jaeger以及如何专门使用它来追踪通过服务网格的请求。现在，让我们将注意力转向使用我们讨论过的所有监控和可观测性机制进行故障排除。
 

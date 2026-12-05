@@ -19,31 +19,31 @@ Ftrace 可用于回答以下问题：
 
 接下来的章节旨在介绍 Ftrace，展示其部分剖析器（profilers）和追踪器（tracers），然后展示使用它们的前端工具。各节内容包括：
 
-- **14.1 能力概览 (Capabilities Overview)**
-- **14.2 tracefs (/sys)**
-- **剖析器 (Profilers)**：
-    - **14.3 Ftrace 函数剖析器 (Function Profiler)**
-    - **14.10 Ftrace 直方图触发器 (Hist Triggers)**
-- **追踪器 (Tracers)**：
-    - **14.4 Ftrace 函数追踪 (Function Tracing)**
-    - **14.5 追踪点 (Tracepoints)**
-    - **14.6 kprobes**
-    - **14.7 uprobes**
-    - **14.8 Ftrace function_graph**
-    - **14.9 Ftrace hwlat**
-- **前端工具 (Front ends)**：
-    - **14.11 trace-cmd**
-    - **14.12 perf ftrace**
-    - **14.13 perf-tools**
-- **14.14 文档 (Documentation)**
-- **14.15 参考文献 (References)**
+- 14.1 能力概览 (Capabilities Overview)
+- 14.2 tracefs (/sys)
+- 剖析器 (Profilers)：
+    - 14.3 Ftrace 函数剖析器 (Function Profiler)
+    - 14.10 Ftrace 直方图触发器 (Hist Triggers)
+- 追踪器 (Tracers)：
+    - 14.4 Ftrace 函数追踪 (Function Tracing)
+    - 14.5 追踪点 (Tracepoints)
+    - 14.6 kprobes
+    - 14.7 uprobes
+    - 14.8 Ftrace function_graph
+    - 14.9 Ftrace hwlat
+- 前端工具 (Front ends)：
+    - 14.11 trace-cmd
+    - 14.12 perf ftrace
+    - 14.13 perf-tools
+- 14.14 文档 (Documentation)
+- 14.15 参考文献 (References)
 
 Ftrace 直方图触发器是一个高级话题，需要先涵盖剖析器和追踪器，因此它被安排在本章较后的位置。kprobes 和 uprobes 章节也包含基础的剖析能力。
 
 图 14.1 是 Ftrace 及其前端的概览，箭头显示了从事件到输出类型的路径。
 
 ![图 14.1 Ftrace 剖析器、追踪器和前端工具](images/chapter-014/page0745_img001.jpeg)
-**图 14.1 Ftrace 剖析器、追踪器和前端工具**
+图 14.1 Ftrace 剖析器、追踪器和前端工具
 
 这些内容将在接下来的章节中解释。
 
@@ -78,7 +78,7 @@ Tracing "vfs_read"... Ctrl-C to end.
 
 表 14.1 和 14.2 列出了近期 Linux 版本（5.2）中的 Ftrace 剖析器和追踪器，以及 Linux 事件追踪器：追踪点（tracepoints）、kprobes 和 uprobes。这些事件追踪器与 Ftrace 类似，共享相似的配置和输出接口，因此也包含在本章中。表 14.2 中显示的等宽字体追踪器名称是 Ftrace 追踪器，也是用于配置它们的命令行关键字。
 
-**表 14.1 Ftrace 剖析器**
+表 14.1 Ftrace 剖析器
 
 | 剖析器 | 描述 | 章节 |
 | :--- | :--- | :--- |
@@ -87,7 +87,7 @@ Tracing "vfs_read"... Ctrl-C to end.
 | uprobe profiler | 已启用的 uprobe 计数 | 14.7.4 |
 | hist triggers | 事件上的自定义直方图 | 14.10 |
 
-**表 14.2 Ftrace 及事件追踪器**
+表 14.2 Ftrace 及事件追踪器
 
 | 追踪器 | 描述 | 章节 |
 | :--- | :--- | :--- |
@@ -169,7 +169,7 @@ kprobe_profile              stack_trace
 
 其中许多文件的名称都是直观的。关键文件和目录包括表 14.3 中列出的那些。
 
-**表 14.3 tracefs 关键文件**
+表 14.3 tracefs 关键文件
 
 | 文件 | 访问权限 | 描述 |
 | :--- | :--- | :--- |
@@ -278,7 +278,7 @@ Steven Rostedt 在开发实时补丁集（realtime patch set）时为了自用�
 图 14.2 展示了函数追踪涉及的关键 `tracefs` 文件。
 
 ![图 14.2 Ftrace 函数追踪 tracefs 文件](images/chapter-014/page0752_img001.jpeg)
-**图 14.2 Ftrace 函数追踪 tracefs 文件**
+图 14.2 Ftrace 函数追踪 tracefs 文件
 
 最终的追踪输出从 `trace` 或 `trace_pipe` 文件中读取，这将在接下来的章节中描述。这两个接口也都有清除输出缓冲区的方法（因此图中也有指向缓冲区的返回箭头）。
 
@@ -1033,7 +1033,7 @@ Totals:
 
 在表 14.4 中，我通过代码片段解释了此合成事件的工作原理。
 
-**表 14.4 合成事件示例解释**
+表 14.4 合成事件示例解释
 
 | 描述 | 语法 |
 | :--- | :--- |
@@ -1095,7 +1095,7 @@ cpus=2
 
 通过先指定子命令来使用 `trace-cmd` 的功能，例如 `trace-cmd record` 用于记录。表 14.5 列出了最近版本 (2.8.3) 的精选子命令。
 
-**表 14.5 trace-cmd 精选子命令**
+表 14.5 trace-cmd 精选子命令
 
 | 命令 | 描述 |
 | :--- | :--- |
@@ -1276,7 +1276,7 @@ trace-cmd record ... -N addr:port
 
 `trace-cmd` 子命令的风格可能会让你想起第 13 章 [[13 perf|perf]] 中涵盖的 `perf(1)`，这两个工具确实具有相似的能力。表 14.6 对比了 `trace-cmd` 和 `perf(1)`。
 
-**表 14.6 perf(1) 与 trace-cmd 对比**
+表 14.6 perf(1) 与 trace-cmd 对比
 
 | 特性 | `perf(1)` | `trace-cmd` |
 | :--- | :--- | :--- |
@@ -1349,7 +1349,7 @@ KernelShark 是 `trace-cmd` 输出文件的可视化用户界面，由 Ftrace �
 KernelShark 读取默认的 `trace-cmd` 输出文件 `trace.dat`（你可以使用 `-i` 指定不同的文件）。图 14.3 显示了 KernelShark 可视化此文件。
 
 ![图 14.3 KernelShark](images/chapter-014/page0779_img001.jpeg)
-**图 14.3 KernelShark**
+图 14.3 KernelShark
 
 屏幕顶部显示了按 CPU 划分的时间线，任务以不同颜色区分。底部是事件表格。KernelShark 是交互式的：向右点击并拖动将缩放到选定的时间范围，向左点击并拖动将缩小。右键点击事件提供额外操作，例如设置过滤器。
 
@@ -1428,7 +1428,7 @@ Tracing exec()s. Ctrl-C to end.
 图 14.4 展示了不同的 `perf-tools` 及其可以观测的系统区域。
 
 ![图 14.4 perf-tools](images/chapter-014/page0781_img001.jpeg)
-**图 14.4 perf-tools**
+图 14.4 perf-tools
 
 许多是单用途工具，用单箭头表示；有些是多用途工具，列在左侧并带双箭头以显示其覆盖范围。
 
@@ -1440,7 +1440,7 @@ Tracing exec()s. Ctrl-C to end.
 
 表 14.7 描述了这些单用途工具。
 
-**表 14.7 单用途 perf-tools**
+表 14.7 单用途 perf-tools
 
 | 工具 | 使用技术 | 描述 |
 | :--- | :--- | :--- |
@@ -1487,7 +1487,7 @@ Tracing block I/O. Output every 1 seconds. Ctrl-C to end.
 
 多用途工具在图 14.4 中列出并进行了描述。这些工具支持多个事件源，可以扮演多种角色，类似于 `perf(1)` 和 `trace-cmd`，尽管这也使得它们使用起来比较复杂。
 
-**表 14.8 多用途 perf-tools**
+表 14.8 多用途 perf-tools
 
 | 工具 | 使用技术 | 描述 |
 | :--- | :--- | :--- |

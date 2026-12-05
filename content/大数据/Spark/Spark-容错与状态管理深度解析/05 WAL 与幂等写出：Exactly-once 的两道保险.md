@@ -12,7 +12,7 @@ aliases: []
 
 端到端精确一次（Exactly-once）不是一个开关，而是一组条件的合取：Source 可重放、引擎内部状态可恢复、Sink 幂等或事务。缺第一环，重启后无从知道「这批数据还在不在」；缺第二环，重算会把聚合结果累加第二遍，比重复更糟；缺第三环，引擎重放时必然在两处留下第二份副本。本文沿一条支付事件流的故障复盘展开，先把这个合取式拆成三环与八种组合，再下潜到提交协议本身——`offsets/`、`commits/` 与数据落地三笔落账的先后顺序，以及 `commit(epochId, messages)` 在一代与二代 Sink 接口里的不同落点。随后用一张判据表区分文件 Sink、Kafka Sink 与 `foreachBatch` 三种保证等级，并把三个容易被混为一谈的「WAL」拆开：File source 的位点日志在 checkpoint 里，`_spark_metadata` 是文件 Sink 的提交清单，而 Receiver WAL 只属于已经退场的 DStream。末章给出重复的三种形态、对账判据、保留窗口的取舍与一次演练，以及五个真实反例。文中关于落账顺序与空实现的说法都以源码为依据，重复量与概率一律标注为示例推算。
 
-**关键词（Keywords）**：WAL, CommitLog, `_spark_metadata`, foreachBatch, Kafka Sink, transaction.timeout.ms
+关键词（Keywords）：WAL, CommitLog, `_spark_metadata`, foreachBatch, Kafka Sink, transaction.timeout.ms
 
 ---
 
@@ -80,7 +80,7 @@ Sink 侧的保证只有两条路可走，其余都是这两条的变体。
 
 一条是幂等写（Idempotent Write），也就是**键覆盖**：目标系统里存在一个稳定的键，写第二次时按同一个键覆盖，结果与写一次相同。主键、rowkey、对象存储的固定文件名，都是这一类。它的前提是键必须由业务语义决定，而不是由写入动作决定——带自增主键的表、带时间戳的文件名，都会让「写第二次」变成「新增一行」。
 
-另一条是事务写（Transactional Write），依赖一个**提交协议（Commit Protocol）**：目标系统能原子地记下「第 N 批已提交」这件事，重放时先查这个标记，查到就跳过。文件系统的清单日志、Delta 的事务日志、Iceberg 的快照，都属于这一类。它的前提是目标系统自身提供原子提交点，而这个提交点必须能被读出来。
+另一条是事务写（Transactional Write），依赖一个提交协议（Commit Protocol）：目标系统能原子地记下「第 N 批已提交」这件事，重放时先查这个标记，查到就跳过。文件系统的清单日志、Delta 的事务日志、Iceberg 的快照，都属于这一类。它的前提是目标系统自身提供原子提交点，而这个提交点必须能被读出来。
 
 两条路的分界可以用一句话问出来：目标系统能不能回答「第 N 批你收过没有」。能回答，第三环成立；不能回答，无论生产者配了什么参数，第三环都不成立。
 
@@ -357,7 +357,7 @@ flowchart LR
 
 `FileStreamSource` 的构造函数接一个 `metadataPath`，值来自 `MicroBatchExecution` 里拼出的 `$resolvedCheckpointRoot/sources/$nextSourceId`。它用这个路径建 `FileStreamSourceLog`，每发现一批新文件就把它写成一条 `FileEntry(path, timestamp, batchId)`，批次号即 offset。
 
-也就是说，File source 的「读到哪儿了」不在输出目录，而在 **checkpoint 目录下的 `sources/0`**。文件里存的是路径与时间戳，不是数据本身——这是它和 Receiver WAL 的根本区别：它记的是位点，不是副本。
+也就是说，File source 的「读到哪儿了」不在输出目录，而在 checkpoint 目录下的 `sources/0`。文件里存的是路径与时间戳，不是数据本身——这是它和 Receiver WAL 的根本区别：它记的是位点，不是副本。
 
 旁证是一个容易踩的坑。`FileStreamSource` 内存里还有一个 `SeenFilesMap`，用来快速判断「这个文件见过没有」，它会按 `maxFileAge` 主动清理过期条目。有人把这个内存结构当成账本，以为条目被清掉就等于文件可以重读，于是调小 `maxFileAge` 来「省内存」。实际的真账本是 `sources/<id>` 下的日志，内存表只是加速；调小它的后果是同一批文件可能被重复发现，而不是释放空间。
 

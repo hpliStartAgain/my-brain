@@ -24,7 +24,7 @@ Flink 的部署选型从来不是"把作业放到哪个资源管理器"这么简
 
 第一条轴是**集群生命周期归属**。Session 模式的集群先于作业存在，作业结束后集群仍在；Per-Job 与 Application 模式由提交动作触发建簇，作业结束（或应用结束）后集群销毁。
 
-第二条轴是**`main()` 的执行位置**。Session 与 Per-Job 模式里，`main()` 在客户端进程里跑，客户端必须能解析全部用户依赖、能执行到 `execute()`；Application 模式里 `main()` 在集群的 JobManager 中跑，客户端只负责上传构件与提交描述。
+第二条轴是`main()` 的执行位置。Session 与 Per-Job 模式里，`main()` 在客户端进程里跑，客户端必须能解析全部用户依赖、能执行到 `execute()`；Application 模式里 `main()` 在集群的 JobManager 中跑，客户端只负责上传构件与提交描述。
 
 第三条轴是**集群服务的作业粒度**。Session 服务任意多个作业，Per-Job 服务单个作业，Application 服务"一次提交所包含的那组作业"——这一点常被忽略，Application 模式支持在一个 `main()` 里通过多次 `execute()` 或 `executeAsync()` 提交多个作业，代价是这种多作业应用不支持 HA（后文详述）。
 
@@ -216,9 +216,9 @@ Application 模式支持在一个应用里通过多次 `execute()` 提交多个�
 
 ### 5.1 ApplicationMaster 也吃队列配额
 
-这是整篇文章里最值得单独记住的一条：**ApplicationMaster 也占队列配额**。很多人算 YARN 资源时只算 TaskManager 容器，把 ApplicationMaster 当作"调度器自带的小东西"，实际上 AM 是一个普通的 YARN 容器，它消耗的内存和 vcore 同样记在提交它的那个队列头上。Flink 在 YARN 上的 AM 容器大小由 `jobmanager.memory.process.size` 决定，vcore 由 `yarn.appmaster.vcores` 决定，后者默认 1。
+这是整篇文章里最值得单独记住的一条：ApplicationMaster 也占队列配额。很多人算 YARN 资源时只算 TaskManager 容器，把 ApplicationMaster 当作"调度器自带的小东西"，实际上 AM 是一个普通的 YARN 容器，它消耗的内存和 vcore 同样记在提交它的那个队列头上。Flink 在 YARN 上的 AM 容器大小由 `jobmanager.memory.process.size` 决定，vcore 由 `yarn.appmaster.vcores` 决定，后者默认 1。
 
-更关键的是 CapacityScheduler 的第二道闸门：队列里 AM 容器占用的资源总和不能超过队列资源的某个比例，配置项是 `yarn.scheduler.capacity.maximum-am-resource-percent`，默认 0.1。它的设计初衷是**防止大量小应用各自占一个 AM**、把队列资源全变成"调度开销"，但在 Application 模式普及之后，这条限制变成了作业数量的硬上限。
+更关键的是 CapacityScheduler 的第二道闸门：队列里 AM 容器占用的资源总和不能超过队列资源的某个比例，配置项是 `yarn.scheduler.capacity.maximum-am-resource-percent`，默认 0.1。它的设计初衷是防止大量小应用各自占一个 AM、把队列资源全变成"调度开销"，但在 Application 模式普及之后，这条限制变成了作业数量的硬上限。
 
 算一笔账：队列容量 200 vcore，AM 比例 0.1，单个 AM 1 vcore，那么同时最多 20 个 Application 在跑；如果 AM 配了 2 vcore（有些团队为了让 `main()` 构建 JobGraph 更快而给 JM 加核），上限立刻掉到 10 个。此时队列面板上"已用 20 / 总 200"看起来空得很，新作业却停在 ACCEPTED，诊断信息里写的是 AM 容器等待分配。这类问题的处置只有两条路：请平台方调高该队列的 AM 比例（注意这会影响同队列所有用户），或者把若干小作业合并进一个 Session 集群以降低 AM 数量。
 

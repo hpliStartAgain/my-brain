@@ -195,7 +195,7 @@ sequenceDiagram
 
 #### Commit 规则
 
-Leader 只有在**当前 Term 的日志条目被多数确认**后才 commit。这是 Raft 的安全性保证——防止旧 Term 的 Leader commit 未复制的日志（脑裂场景）。
+Leader 只有在当前 Term 的日志条目被多数确认后才 commit。这是 Raft 的安全性保证——防止旧 Term 的 Leader commit 未复制的日志（脑裂场景）。
 
 > [!warning] 生产避坑：Raft 的 commit 规则防止脑裂数据丢失
 > 假设旧 Leader（Term=5）网络分区，它继续接受写请求但无法复制到多数。网络恢复后，新 Leader（Term=6）被选举。旧 Leader 的未 commit 的日志不会丢失——新 Leader 会检测到日志不一致，用自己的日志覆盖。但如果旧 Leader 已经 commit 了（在分区前），新 Leader 必须保留这些已 commit 的日志。Raft 的"当前 Term commit 规则"确保了这一点——只有当前 Term 的日志被多数确认才 commit，防止旧 Term 的错误 commit。
@@ -278,7 +278,7 @@ Raft 论文给的骨架不够用，生产环境里有两个著名的坑。
 
 第一个坑是分区节点反复选举带来的任期（Term）膨胀。被隔离的节点收不到心跳，会按选举超时不停自增 term 发起选举，每一轮都失败而 term 已经涨了上去；分区恢复后，这个高 term 节点一发出消息，健康的 Leader 就依规则退位，集群白白抖动一次。**预投票（PreVote）**让节点先发一轮预投票请求，消息携带 term+1 但不修改自己持久化的 term，确认能拿到多数回应才真正自增 term 进入正式选举。该机制在 etcd 3.4 引入，此后成为默认行为。
 
-第二个坑是孤立 Leader。Leader 被分区隔离后并不知道自己已失去多数，仍以 Leader 身份回应请求；叠加 2.5 节的租约读，它可能在一段租约窗口内持续返回过期数据。**法定人数检查（CheckQuorum）**让 Leader 周期性确认与多数节点的联系，一旦在一个选举超时窗口内凑不齐多数响应，就主动退位为 Follower——宁可短暂不可写，也不提供可能过期的读。etcd server 默认开启该选项，与 PreVote 配合构成双重防护。
+第二个坑是孤立 Leader。Leader 被分区隔离后并不知道自己已失去多数，仍以 Leader 身份回应请求；叠加 2.5 节的租约读，它可能在一段租约窗口内持续返回过期数据。法定人数检查（CheckQuorum）让 Leader 周期性确认与多数节点的联系，一旦在一个选举超时窗口内凑不齐多数响应，就主动退位为 Follower——宁可短暂不可写，也不提供可能过期的读。etcd server 默认开启该选项，与 PreVote 配合构成双重防护。
 
 第三个机制是**学习者（Learner）**，etcd 3.4 引入的第三种角色：接收日志但不参与投票、不计入法定人数（Quorum）、也不发起选举。新节点先以 Learner 身份追日志（`etcdctl member add --learner`），追平后再 `etcdctl member promote` 升为投票成员（Voter）；跳过这一步，空日志的新节点立刻成为 Voter，既可能拖慢多数派确认，也可能在 Leader 故障时以落后状态参与选举。三者合起来说明：Raft 论文给的是正确性骨架，生产级共识还要补上"如何不被抖动拖垮"。
 
@@ -410,7 +410,7 @@ etcd 的 Lease 机制也值得提及。Lease 是 etcd 的租约机制——客�
 
 ### 5.1 WAL（预写日志）
 
-**WAL（Write-Ahead Log）** 是 etcd 的持久化机制——所有写操作在应用到状态机前先写入 WAL 文件。etcd 重启时通过回放 WAL 恢复状态。WAL 是数据库领域的经典设计——先写日志再改数据，保证持久性。这种"先日志后数据"的模式使得即使数据修改中途崩溃，也能通过日志恢复——日志记录了所有修改，重放日志即可恢复数据。
+WAL（Write-Ahead Log） 是 etcd 的持久化机制——所有写操作在应用到状态机前先写入 WAL 文件。etcd 重启时通过回放 WAL 恢复状态。WAL 是数据库领域的经典设计——先写日志再改数据，保证持久性。这种"先日志后数据"的模式使得即使数据修改中途崩溃，也能通过日志恢复——日志记录了所有修改，重放日志即可恢复数据。
 
 WAL 的写流程是"先 fsync 到 WAL 文件，再应用到内存状态机"。fsync 保证了日志持久化到磁盘——即使机器崩溃，日志也不会丢失。etcd 的写延迟直接受磁盘 fsync 性能影响——SSD 的 fsync 延迟约 0.5-1ms，HDD 约 5-10ms。这就是为什么 etcd 官方推荐使用 SSD——fsync 延迟直接影响写延迟。
 
@@ -477,7 +477,7 @@ Compaction 释放的是逻辑空间（删除旧版本），但 etcd 的后端存
 
 ### 5.4 boltdb 的 freelist 与碎片整理
 
-etcd 的后端存储是 **bbolt**，一个单文件的 B+ 树，落在数据目录的 `member/snap/db`。压缩明明执行过、数据也删了，文件却一点没小——原因在 bbolt 的**空闲页链表（freelist）**：删除与压缩释放的是页，这些页登记进 freelist 等待复用，并不归还操作系统。写入时 bbolt 优先从 freelist 取页，取不到才向系统申请新页，于是文件大小更接近历史峰值而非当前数据量——这不是泄漏而是设计使然，用 `ls -l` 盯文件大小判断健康是常见的误判来源。
+etcd 的后端存储是 **bbolt**，一个单文件的 B+ 树，落在数据目录的 `member/snap/db`。压缩明明执行过、数据也删了，文件却一点没小——原因在 bbolt 的空闲页链表（freelist）：删除与压缩释放的是页，这些页登记进 freelist 等待复用，并不归还操作系统。写入时 bbolt 优先从 freelist 取页，取不到才向系统申请新页，于是文件大小更接近历史峰值而非当前数据量——这不是泄漏而是设计使然，用 `ls -l` 盯文件大小判断健康是常见的误判来源。
 
 freelist 的组织方式由 `--backend-bbolt-freelist-type` 决定，`array` 遍历快而内存占用随碎片化上升，`map` 在空闲页极多时查找更稳但分配多一层哈希开销；选错会在高频写入下放大分配延迟。
 
@@ -585,7 +585,7 @@ etcd 的监控指标可以分为几类。Leader 相关——`etcd_server_has_lea
 
 ### 6.6 跨故障域部署与延迟权衡
 
-节点数决定 etcd 能容忍几台机器故障，节点落在哪几个故障域决定它能容忍什么级别的故障——这两件事是正交的。3 节点分布在 3 个**可用区（Availability Zone，AZ）**，能容忍任意一个可用区整体失联；3 节点挤在同一个可用区，机器再多也挡不住一次机房级故障。5 节点按 2-2-1 分布在 3 个可用区，可以同时容忍一个可用区加一台机器，代价是多数派写要跨更多链路。反过来，把 3 节点摊在两个可用区（2-1）是危险拓扑——含 2 个节点那侧失联，剩下 1 个凑不出多数。
+节点数决定 etcd 能容忍几台机器故障，节点落在哪几个故障域决定它能容忍什么级别的故障——这两件事是正交的。3 节点分布在 3 个可用区（Availability Zone，AZ），能容忍任意一个可用区整体失联；3 节点挤在同一个可用区，机器再多也挡不住一次机房级故障。5 节点按 2-2-1 分布在 3 个可用区，可以同时容忍一个可用区加一台机器，代价是多数派写要跨更多链路。反过来，把 3 节点摊在两个可用区（2-1）是危险拓扑——含 2 个节点那侧失联，剩下 1 个凑不出多数。
 
 但跨区不是免费的。一次写要等多数派落盘，跨区往返时延（Round-Trip Time，RTT）直接叠加进写延迟，最终延迟大约取决于凑够多数派所需的那几个 follower 中最慢的一个。`--heartbeat-interval` 与 `--election-timeout` 必须显著大于跨区 RTT，否则心跳会被网络抖动吞掉，Follower 误判 Leader 失联，集群陷入频繁重选。etcd 官方的经验量级是心跳间隔取平均 RTT 的一倍上下、选举超时取十倍左右；同城三可用区的 RTT 通常在 1-2ms，默认的 100ms/1000ms 绰绰有余。
 
@@ -598,7 +598,7 @@ etcd 的监控指标可以分为几类。Leader 相关——`etcd_server_has_lea
 回看整个 etcd 的设计，K8s 可靠性基础的"层层递进"清晰可见：Raft 共识保证多节点数据一致性，MVCC 保证多版本数据可查询，WAL 保证写操作持久性，Snapshot 保证恢复效率，Compaction 保证存储可控。这些机制协同工作，使得 etcd 可以作为 K8s 的唯一持久化存储，支撑大规模集群的可靠运行。Raft 共识、MVCC、WAL 都是分布式系统的核心概念，etcd 是这些概念的最佳工程实践之一。理解 etcd 的内部机制，是 K8s 运维的基础，也是设计大规模分布式系统的重要参考依据。
 
 > [!info] 专栏导航
-> 本文是 [[00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 07 篇，深入 etcd 的内部实现。上一篇 [[06 List-Watch 与 Informer：K8s 的分布式神经系统]] 讨论了 List-Watch 和 Informer 的实现原理，本文深入了 List-Watch 底层的 etcd 存储。下一篇 [[08 ResourceVersion 与乐观并发控制]] 将详细讨论 K8s 如何基于 etcd 的 ModRevision 实现乐观并发控制——ResourceVersion 的语义、冲突重试、List-Watch 中的 ResourceVersion 使用。
+> 本文是 [[云原生/Kubernetes/Kubernetes架构深度剖析/00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 07 篇，深入 etcd 的内部实现。上一篇 [[06 List-Watch 与 Informer：K8s 的分布式神经系统]] 讨论了 List-Watch 和 Informer 的实现原理，本文深入了 List-Watch 底层的 etcd 存储。下一篇 [[08 ResourceVersion 与乐观并发控制]] 将详细讨论 K8s 如何基于 etcd 的 ModRevision 实现乐观并发控制——ResourceVersion 的语义、冲突重试、List-Watch 中的 ResourceVersion 使用。
 
 ---
 

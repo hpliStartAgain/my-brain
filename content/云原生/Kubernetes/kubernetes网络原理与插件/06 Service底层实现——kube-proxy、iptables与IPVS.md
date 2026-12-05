@@ -54,17 +54,17 @@ spec:
 
 `selector` 决定了 EndpointSlice 由谁填充，`ports` 的 port/targetPort 分离定义了"入口端口号"与"后端实际端口"的映射。这两个字段的所有组合，就是 kube-proxy 每夜要翻译成内核规则的全部原材料。
 
-还有一层分工值得现在就记住：**Service 层与 CNI 层**是垂直叠加的两个平面。CNI（Flannel/Calico/Cilium）负责让 Pod IP 可达，kube-proxy 负责让 ClusterIP 可达——前者管"去哪"，后者管"先改成去哪"。DNAT 把目标从 ClusterIP 改成 Pod IP 之后，接下来的传输依然是 CNI 的活；这意味着"Service 通不通"与"CNI 通不通"是两个可独立证伪的命题，第 7 章的排障树正是按这个分层来砍的。
+还有一层分工值得现在就记住：Service 层与 CNI 层是垂直叠加的两个平面。CNI（Flannel/Calico/Cilium）负责让 Pod IP 可达，kube-proxy 负责让 ClusterIP 可达——前者管"去哪"，后者管"先改成去哪"。DNAT 把目标从 ClusterIP 改成 Pod IP 之后，接下来的传输依然是 CNI 的活；这意味着"Service 通不通"与"CNI 通不通"是两个可独立证伪的命题，第 7 章的排障树正是按这个分层来砍的。
 
-由此也衍生一条重要的边界意识：**ClusterIP 只在集群内有意义**。集群外的世界不认识 `10.96.x.x` 这个地址——它既不会被路由、也没有对应的网卡、更没有"离开集群"的路径；Service 的可及范围以"报文能碰到某台节点上写过这条规则的内核"为限。这就是为什么出集群必须走 NodePort/LoadBalancer/Ingress 的显式入口——虚拟地址的作用域从来是被规则的书写位置界定的。
+由此也衍生一条重要的边界意识：ClusterIP 只在集群内有意义。集群外的世界不认识 `10.96.x.x` 这个地址——它既不会被路由、也没有对应的网卡、更没有"离开集群"的路径；Service 的可及范围以"报文能碰到某台节点上写过这条规则的内核"为限。这就是为什么出集群必须走 NodePort/LoadBalancer/Ingress 的显式入口——虚拟地址的作用域从来是被规则的书写位置界定的。
 
 ### 1.3 ping 不通的课：ClusterIP 的虚拟性
 
-`curl http://10.96.100.1:80` 通、`ping 10.96.100.1` 不通——这个组合是 Kubernetes 新人几乎人手一份的"第一个坑"。原理一句话：**kube-proxy 生成的 DNAT 规则只匹配 TCP/UDP**（`-p tcp`/`--dport`），ICMP 报文根本不会被改写。于是 ICMP 包顺着路由表走向一个没有任何接口认领的地址，在路由决策处无声消失。这个"能连不能 ping"的现象不是 Bug，而是 ClusterIP 虚拟性的直接推论——它只存在于"DNAT 匹配条件"这个语境里，不是一个能被 ping 达的网络实体。
+`curl http://10.96.100.1:80` 通、`ping 10.96.100.1` 不通——这个组合是 Kubernetes 新人几乎人手一份的"第一个坑"。原理一句话：kube-proxy 生成的 DNAT 规则只匹配 TCP/UDP（`-p tcp`/`--dport`），ICMP 报文根本不会被改写。于是 ICMP 包顺着路由表走向一个没有任何接口认领的地址，在路由决策处无声消失。这个"能连不能 ping"的现象不是 Bug，而是 ClusterIP 虚拟性的直接推论——它只存在于"DNAT 匹配条件"这个语境里，不是一个能被 ping 达的网络实体。
 
 ### 1.4 Headless Service：把"均衡"还给你的后门
 
-Service 还有第五种不太起眼却极其重要的形态——`clusterIP: None` 的 **Headless Service**。它放弃虚拟入口：不为服务分配 ClusterIP，kube-proxy 也不为它写任何 DNAT 规则，CoreDNS 对服务名的解析直接返回**所有后端 Pod 的 IP 列表**。发现归发现、转发归转发——StatefulSet 正是靠它拿到 `pod-0.svc` 这种稳定的逐实例 DNS 名（用于 Kafka broker 序号、数据库主从这些必须"指名道姓"的场景），而那些自己做客户端负载均衡的框架（gRPC 的 `dns:///` resolver 是典型）也靠它绕开连接级均衡拿到逐请求分发的能力。Headless 是这个体系里诚实的逃生舱：当"基础设施替你均衡"的假设不成立时，它把选择权原样交还。
+Service 还有第五种不太起眼却极其重要的形态——`clusterIP: None` 的 Headless Service。它放弃虚拟入口：不为服务分配 ClusterIP，kube-proxy 也不为它写任何 DNAT 规则，CoreDNS 对服务名的解析直接返回所有后端 Pod 的 IP 列表。发现归发现、转发归转发——StatefulSet 正是靠它拿到 `pod-0.svc` 这种稳定的逐实例 DNS 名（用于 Kafka broker 序号、数据库主从这些必须"指名道姓"的场景），而那些自己做客户端负载均衡的框架（gRPC 的 `dns:///` resolver 是典型）也靠它绕开连接级均衡拿到逐请求分发的能力。Headless 是这个体系里诚实的逃生舱：当"基础设施替你均衡"的假设不成立时，它把选择权原样交还。
 
 Headless 还揭示了一个常被忽略的语义事实：ClusterIP 的"稳定入口"承诺本身也是一笔交易。你得到的是"一个永远不变的地址"，失去的是"对后端选择的控制"——你不能指定某个 Pod、不能按权重分流、不能感知每个后端的负载差异。Headless 把这些自由原样退回，代价是重新把"选哪个后端"的责任放回客户端——这是一切 L7 负载均衡（gRPC 客户端 LB、服务网格）得以存在的逻辑空间。
 
@@ -85,11 +85,11 @@ kube-proxy 的名字是它历史上最大的冤案——它根本不是一个代
 
 kube-proxy 的历史是一部"把代理逐出数据面"的历史：
 
-- **userspace 模式（史前）**：kube-proxy 真的在用户态监听端口、终结连接、再转发到后端——iptables 只负责把 ClusterIP 流量 DNAT 到 kube-proxy 自己监听的端口，由这个进程里的 Go 代码读完报文、选出后端、再新建一条到后端的连接。每条连接四次用户态↔内核态往返、两份 socket 缓冲，性能惨不忍睹，是 Kubernetes 1.2 之前的默认。它的存在意义是为"service 需要一个入口"提供了最早的占位答案，一旦 iptables 模式成熟便退场——今天的任何新集群都不再需要它，但理解它有助于看清"代理"二字的祛魅过程，也为"为什么每一代都在把转发往内核里塞"这个问题提供了最直观的反面教材；
-- **iptables 模式（默认至今）**：kube-proxy 退居控制面，数据面交给内核 netfilter 的 DNAT 规则，转发在协议栈内完成，零上下文切换——"代理"从此只剩名字，而 iptables 也从此成了 Kubernetes 网络的事实基础设施；
+- userspace 模式（史前）：kube-proxy 真的在用户态监听端口、终结连接、再转发到后端——iptables 只负责把 ClusterIP 流量 DNAT 到 kube-proxy 自己监听的端口，由这个进程里的 Go 代码读完报文、选出后端、再新建一条到后端的连接。每条连接四次用户态↔内核态往返、两份 socket 缓冲，性能惨不忍睹，是 Kubernetes 1.2 之前的默认。它的存在意义是为"service 需要一个入口"提供了最早的占位答案，一旦 iptables 模式成熟便退场——今天的任何新集群都不再需要它，但理解它有助于看清"代理"二字的祛魅过程，也为"为什么每一代都在把转发往内核里塞"这个问题提供了最直观的反面教材；
+- iptables 模式（默认至今）：kube-proxy 退居控制面，数据面交给内核 netfilter 的 DNAT 规则，转发在协议栈内完成，零上下文切换——"代理"从此只剩名字，而 iptables 也从此成了 Kubernetes 网络的事实基础设施；
 - **ipvs 模式**：数据面换成内核 IPVS 哈希表，调度算法更丰富，面向 Service 规模上千的集群；
-- **nftables 模式（新）**：Kubernetes 1.29 起 kube-proxy 增加 nftables 后端，用 nftables 的集合（set）与映射（map）数据结构取代线性链——`vip:port → backend` 写成一次 map 查表而非逐条规则匹配，更新粒度也随之细化到集合成员级。这是 iptables 模型在自己的继任者身上完成的自我修正，也是对 Cilium 式"查表而非过链"路线的官方靠拢；
-- **干脆不用 kube-proxy**：Cilium 的 `kubeProxyReplacement` 让 eBPF 接管整个 Service 数据面，第 5 篇已详述。
+- nftables 模式（新）：Kubernetes 1.29 起 kube-proxy 增加 nftables 后端，用 nftables 的集合（set）与映射（map）数据结构取代线性链——`vip:port → backend` 写成一次 map 查表而非逐条规则匹配，更新粒度也随之细化到集合成员级。这是 iptables 模型在自己的继任者身上完成的自我修正，也是对 Cilium 式"查表而非过链"路线的官方靠拢；
+- 干脆不用 kube-proxy：Cilium 的 `kubeProxyReplacement` 让 eBPF 接管整个 Service 数据面，第 5 篇已详述。
 
 每一代的驱动力相同：让转发这件事留在内核、留在数据结构上、留在最小的开销处。从用户态代理到 eBPF 的这条演进线，就是本专栏前五篇反复出现的那句话——把热路径交给内核，把声明交给控制面。
 
@@ -127,7 +127,7 @@ kube-proxy 与 apiserver 之间是 HTTP/2 长连接 Watch：Service/EndpointSlic
 
 实现层面还有一个 informer 的机制值得知道：kube-proxy 并不直连 apiserver 长轮询，而是用 client-go 的 SharedInformer 维护本地缓存——apiserver 只推增量，本地缓存做去重与重同步兜底，即使 Watch 中断重连也能从 `resourceVersion` 续传。这套"远端只推变化、本地维护全量"的 informer 模式是整个 Kubernetes 控制面的事实标准，kube-proxy 只是其中一个消费者。
 
-值得顺带看清这条数据流的方向性：kube-proxy 是**纯消费者**——它从不向 apiserver 回写任何状态，也不参与任何共识；它只是把 apiserver 里的声明尽力投射成本节点的内核事实。这种"单向投影"的架构让它可以随便死、随便重启、随便慢一拍——恢复后重新 Watch 全量再校一遍，状态自然收敛。这与第 4 篇 Felix、第 5 篇 cilium-agent 的角色在哲学上完全一致：**所有 CNI 数据面的控制面**，本质都是"声明到内核事实"的投影仪——区别只在投影用的是 iptables 规则、BGP 路由还是 BPF Map。
+值得顺带看清这条数据流的方向性：kube-proxy 是**纯消费者**——它从不向 apiserver 回写任何状态，也不参与任何共识；它只是把 apiserver 里的声明尽力投射成本节点的内核事实。这种"单向投影"的架构让它可以随便死、随便重启、随便慢一拍——恢复后重新 Watch 全量再校一遍，状态自然收敛。这与第 4 篇 Felix、第 5 篇 cilium-agent 的角色在哲学上完全一致：所有 CNI 数据面的控制面，本质都是"声明到内核事实"的投影仪——区别只在投影用的是 iptables 规则、BGP 路由还是 BPF Map。
 
 ---
 
@@ -226,13 +226,13 @@ Pod A（`10.244.0.2`）在 Node A 上访问 Service `10.96.100.1:80`（后端 Po
 
 两个细节是整个机制的灵魂。其一，**DNAT 只发生在首包**：conntrack 在第 4 步把结论存档后，本连接后续每个报文查表即知去向，不再重跑 KUBE-* 链——连接级判决、报文级执行。其二，回包必须回到执行 DNAT 的同一节点才能被还原成 ClusterIP——这条约束在 NodePort 跨节点场景里直接催生了 MASQUERADE 规则，也是 `externalTrafficPolicy` 取舍的由来。
 
-这条路径上还有一个值得记住的观察点：第 5 步"DNAT 后交给 CNI 路由"意味着 **Service 层与 CNI 层**是严格串行的两次判决——kube-proxy 的规则负责"把目标从 ClusterIP 翻成 Pod IP"，Flannel/Calico/Cilium 的数据面负责"把 Pod IP 送到对端节点"。前者在 nat 表/哈希表里发生，后者在 VXLAN/BGP/eBPF 里发生，两层各自失败各自排——这就是为什么排查"Service 不通"时必须把"直接 curl Pod IP"当作分水岭动作的原因。
+这条路径上还有一个值得记住的观察点：第 5 步"DNAT 后交给 CNI 路由"意味着 Service 层与 CNI 层是严格串行的两次判决——kube-proxy 的规则负责"把目标从 ClusterIP 翻成 Pod IP"，Flannel/Calico/Cilium 的数据面负责"把 Pod IP 送到对端节点"。前者在 nat 表/哈希表里发生，后者在 VXLAN/BGP/eBPF 里发生，两层各自失败各自排——这就是为什么排查"Service 不通"时必须把"直接 curl Pod IP"当作分水岭动作的原因。
 
-还有一条路径常被问起：**本机进程访问 ClusterIP 走的不是 PREROUTING，而是 OUTPUT**——本机发出的报文不经"入栈第一关"，kube-proxy 因此在 OUTPUT 上挂了同样的 KUBE-SERVICES 跳板。这也是为什么节点上 `kubectl` 调试流量、`node-exporter` 抓取服务这类本机流量同样能被 Service 转发接管的原因。
+还有一条路径常被问起：本机进程访问 ClusterIP 走的不是 PREROUTING，而是 OUTPUT——本机发出的报文不经"入栈第一关"，kube-proxy 因此在 OUTPUT 上挂了同样的 KUBE-SERVICES 跳板。这也是为什么节点上 `kubectl` 调试流量、`node-exporter` 抓取服务这类本机流量同样能被 Service 转发接管的原因。
 
 ### 3.5 NodePort：把入口钉到每个节点
 
-NodePort 在每个节点打开 30000-32767 范围内的同一端口（`--service-node-port-range` 可调），外部流量打到任何节点的该端口都会进入 Service 的负载均衡。规则上它只是多了一条 `KUBE-NODEPORTS` 链把"节点 IP:NodePort"跳转到 KUBE-SVC-*，但真正的门道在回包路径：若选中的后端不在本节点，报文要在 `POSTROUTING` 被 MASQUERADE 成入口节点 IP，否则回包绕过入口节点、反向 NAT 无处还原——**为保住回包路径，源 IP 被改没了**。
+NodePort 在每个节点打开 30000-32767 范围内的同一端口（`--service-node-port-range` 可调），外部流量打到任何节点的该端口都会进入 Service 的负载均衡。规则上它只是多了一条 `KUBE-NODEPORTS` 链把"节点 IP:NodePort"跳转到 KUBE-SVC-*，但真正的门道在回包路径：若选中的后端不在本节点，报文要在 `POSTROUTING` 被 MASQUERADE 成入口节点 IP，否则回包绕过入口节点、反向 NAT 无处还原——为保住回包路径，源 IP 被改没了。
 
 端口范围本身是个值得留意的配额：默认 2768 个端口中，每个 NodePort 服务要在所有节点上独占一个，且这些端口实际被 kube-proxy 的 iptables 规则"认领"而非被进程监听——`ss -tlnp` 看不到它，`netstat` 亦然，但端口确实已被占用。与宿主机自身服务（如 Node.js 应用、数据库）的端口规划冲突时，要么缩范围、要么换宿主机端口，这是集群规划里容易被遗漏的一项。
 
@@ -271,7 +271,7 @@ iptables 模式的两处结构性短板在第 5 篇已从 eBPF 视角对照过�
 - **更新是整表的**：任何 Endpoint 变化都要 `iptables-restore` 全量替换，万级规则下单次提交可达秒级，期间持锁阻塞新的规则操作——高频滚动更新时段，这个"秒级抖动"会与 `iptables-sync-period` 叠加，形成可观的规则生效延迟；
 - **能力是受限的**：概率随机之外没有调度算法可言，会话保持要靠 `recent` 模块打补丁，按权重、按最少连接、按一致性哈希一概欠奉。
 
-还有一处不那么显眼但同样真实的成本——规则集本身就是**内存与 cache 的负担**：数万条规则占用内核内存、撑爆 dmesg 与 `iptables-save` 的输出长度，排查时一次 `iptables -L` 可以刷出几十万行。中小集群里这些都不成问题——数百 Service 的规则集毫秒级遍历，更新抖动业务无感。天花板在"Service 数量与 Endpoint 变更频率"两个维度同时拉大时才真正碰到。
+还有一处不那么显眼但同样真实的成本——规则集本身就是内存与 cache 的负担：数万条规则占用内核内存、撑爆 dmesg 与 `iptables-save` 的输出长度，排查时一次 `iptables -L` 可以刷出几十万行。中小集群里这些都不成问题——数百 Service 的规则集毫秒级遍历，更新抖动业务无感。天花板在"Service 数量与 Endpoint 变更频率"两个维度同时拉大时才真正碰到。
 
 ---
 
@@ -279,7 +279,7 @@ iptables 模式的两处结构性短板在第 5 篇已从 eBPF 视角对照过�
 
 ### 4.1 DNAT 之后的账本
 
-所有 NAT 方案都有一个共同的会计问题：改写只在去程发生一次，回包怎么知道该改回来？Netfilter 的答案是 **conntrack（连接跟踪）**——内核为每条流（含 UDP 伪流）维护一条记录，里面记着原始四元组、应答四元组、连接状态（NEW/ESTABLISHED/RELATED/INVALID 等）与 NAT 改写结论。报文入栈先查 conntrack：命中即按存档处理，未命中才走规则链。这就是为什么"DNAT 是连接级的"——规则只在建流那一刻被咨询，之后一切听账本的。
+所有 NAT 方案都有一个共同的会计问题：改写只在去程发生一次，回包怎么知道该改回来？Netfilter 的答案是 conntrack（连接跟踪）——内核为每条流（含 UDP 伪流）维护一条记录，里面记着原始四元组、应答四元组、连接状态（NEW/ESTABLISHED/RELATED/INVALID 等）与 NAT 改写结论。报文入栈先查 conntrack：命中即按存档处理，未命中才走规则链。这就是为什么"DNAT 是连接级的"——规则只在建流那一刻被咨询，之后一切听账本的。
 
 这几个状态的语义值得记住：`NEW` 是单向首包（只有去程见过），`ESTABLISHED` 是双向已确认，`RELATED` 是与既有连接相关的衍生流（FTP 数据通道的经典用法），`INVALID` 则是"无法归入任何已知流"的报文——后者在某些内核版本上会被默认丢弃，是"明明规则都对了但还是丢包"的一个隐角落。conntrack 同时是 NAT 的状态库与防火墙的流状态库——这解释了为何关掉 conntrack（`raw` 表 `-j NOTRACK`）能省内存却会让 NAT 一并失效：两者共用同一本账。
 
@@ -353,9 +353,9 @@ IPVS 原生支持三种转发模式：NAT（masq，双向改写）、DR（Direct
 
 ### 5.2 IPVS 模式的三个机关
 
-kube-proxy IPVS 模式比 iptables 模式多一个关键道具——**dummy 网卡 `kube-ipvs0`**。ClusterIP 在内核路由表里本无任何归属，报文会在路由决策处被丢弃；kube-proxy 把所有 ClusterIP 以 /32 绑到 `kube-ipvs0` 上，使内核认为"这是本机地址"，报文得以走到 INPUT 方向并被 IPVS 模块接管。这个"先认领地址再接管流量"的手法，与 Calico 的 `169.254.1.1` 代理 ARP 在精神上异曲同工——虚拟入口要成立，总得在内核某处给它落一个户口。
+kube-proxy IPVS 模式比 iptables 模式多一个关键道具——dummy 网卡 `kube-ipvs0`。ClusterIP 在内核路由表里本无任何归属，报文会在路由决策处被丢弃；kube-proxy 把所有 ClusterIP 以 /32 绑到 `kube-ipvs0` 上，使内核认为"这是本机地址"，报文得以走到 INPUT 方向并被 IPVS 模块接管。这个"先认领地址再接管流量"的手法，与 Calico 的 `169.254.1.1` 代理 ARP 在精神上异曲同工——虚拟入口要成立，总得在内核某处给它落一个户口。
 
-另一个常被混淆的事实是：IPVS 模式下 **iptables 并没有消失**。后端以 `-m`（Masq/NAT 模式）加入虚拟服务，报文被 DNAT 到 Pod IP；而 masquerade、NodePort 的端口认领、若干标记规则仍由 iptables 完成，只是 kube-proxy 会用 ipset（`KUBE-CLUSTER-IP`、`KUBE-NODE-PORT-TCP` 等集合）把规则数压到常数级——`iptables-save | wc -l` 在两种模式下可能差三个数量级，但绝不会是零。判断集群是不是 IPVS 模式，看 `ipvsadm -Ln` 有没有虚拟服务比数 iptables 规则更可靠。
+另一个常被混淆的事实是：IPVS 模式下 iptables 并没有消失。后端以 `-m`（Masq/NAT 模式）加入虚拟服务，报文被 DNAT 到 Pod IP；而 masquerade、NodePort 的端口认领、若干标记规则仍由 iptables 完成，只是 kube-proxy 会用 ipset（`KUBE-CLUSTER-IP`、`KUBE-NODE-PORT-TCP` 等集合）把规则数压到常数级——`iptables-save | wc -l` 在两种模式下可能差三个数量级，但绝不会是零。判断集群是不是 IPVS 模式，看 `ipvsadm -Ln` 有没有虚拟服务比数 iptables 规则更可靠。
 
 切换动作本身一行命令就够，但请把它当变更管理对待：
 
@@ -425,7 +425,7 @@ graph LR
 
 ### 5.4 三种转发模式，以及 kube-ipvs0 引出的 ARP 账
 
-IPVS 的转发模式有三种，kube-proxy 只用其中一种，这个选择值得说清。**NAT（Masq）**双向改写地址，回包须经同一节点做反向还原；**DR（Direct Routing）**只改目的 MAC、把 VIP 留在后端的 loopback 上，回包由后端直接发给客户端，省掉一跳却要求 LB 与后端同处二层域、后端抑制对 VIP 的 ARP 应答、VIP 还得手工配到各后端的 `lo` 上；**Tunnel（IPIP）**把原包封进外层送到后端，跨三层可用但多一次封装。
+IPVS 的转发模式有三种，kube-proxy 只用其中一种，这个选择值得说清。**NAT（Masq）**双向改写地址，回包须经同一节点做反向还原；DR（Direct Routing）只改目的 MAC、把 VIP 留在后端的 loopback 上，回包由后端直接发给客户端，省掉一跳却要求 LB 与后端同处二层域、后端抑制对 VIP 的 ARP 应答、VIP 还得手工配到各后端的 `lo` 上；**Tunnel（IPIP）**把原包封进外层送到后端，跨三层可用但多一次封装。
 
 kube-proxy 全程只生成 Masq 模式的后端（`ipvsadm` 输出里那一列 `Masq` 就是它），原因不在性能而在控制权：DR 与 Tunnel 都要求后端主机配合改网络配置，而这些动作发生在业务 Pod 所在的节点上，kube-proxy 无权也不该去动宿主机的地址与 ARP 参数。Masq 对后端零要求，代价是回程必须过同一节点，这一点与 iptables 模式完全一致。因此"换 IPVS 能少一跳"是个流传很广的误读：IPVS 省下的只有判决时间，不是转发跳数。
 
@@ -466,7 +466,7 @@ ports:
 
 每片自带 `conditions.ready`（kube-proxy 据此过滤未就绪后端）、`nodeName`/`zone`/`hints`（拓扑信息）与 `ports` 映射——切片已经不是"Endpoints 的分片"，而是"带元数据的端点单元"。
 
-附带的结构红利更持久：切片对象天然是挂扩展字段的地方。**Topology-aware Hints** 在每片端点上携带 `forZones` 提示，kube-proxy 据此优先选择同可用区后端——跨 AZ 流量的延迟与数据传输费因此有了官方的内生解法，而不必再靠外部拓扑路由的奇技淫巧。Hints 语义有个诚实的限定词：它是"在分布均衡的前提下尽量就近"，当各可用区后端比例严重失衡时控制器宁可放弃提示也要保住均衡——拓扑优化让位于负载公平，这是合理的优先级排序。
+附带的结构红利更持久：切片对象天然是挂扩展字段的地方。Topology-aware Hints 在每片端点上携带 `forZones` 提示，kube-proxy 据此优先选择同可用区后端——跨 AZ 流量的延迟与数据传输费因此有了官方的内生解法，而不必再靠外部拓扑路由的奇技淫巧。Hints 语义有个诚实的限定词：它是"在分布均衡的前提下尽量就近"，当各可用区后端比例严重失衡时控制器宁可放弃提示也要保住均衡——拓扑优化让位于负载公平，这是合理的优先级排序。
 
 EndpointSlice 还有一处设计细节值得记取：它由独立的 EndpointSlice 控制器（而非 kubelet 或 kube-proxy）负责生成，对象带 `kubernetes.io/service-name` 标签回链 Service，`addressType` 字段让 IPv4/IPv6 双栈共存得以前置建模——分片不是终点，而是"把 Service 的成员关系变成一等 API 对象"的载体。
 
@@ -530,8 +530,8 @@ kubectl exec -it test-pod -- curl http://<PodIP>:<Port>/healthz
 
 最后补两条"症状诡异但根因平凡"的排障案底，都是线上真实高频事件：
 
-- **某节点上 Service 全部不通**，其他节点正常——本节点 kube-proxy 挂了或卡了（`kubectl logs` 看 panic/oom，DaemonSet 该 Pod 重启即可），与"网络坏"无关；
-- **访问某 Service 偶发连接到已下线的 Pod**——EndpointSlice 已摘除但本节点 conntrack 里该连接的 DNAT 结论仍有效（既有连接不受规则删除影响），这是"规则改了但老连接还活着"的 conntrack 黏性，对短连接无影响、对长连接需要 `conntrack -D` 或重启客户端兜底。
+- 某节点上 Service 全部不通，其他节点正常——本节点 kube-proxy 挂了或卡了（`kubectl logs` 看 panic/oom，DaemonSet 该 Pod 重启即可），与"网络坏"无关；
+- 访问某 Service 偶发连接到已下线的 Pod——EndpointSlice 已摘除但本节点 conntrack 里该连接的 DNAT 结论仍有效（既有连接不受规则删除影响），这是"规则改了但老连接还活着"的 conntrack 黏性，对短连接无影响、对长连接需要 `conntrack -D` 或重启客户端兜底。
 
 ### 7.1 一张最小排障清单
 
@@ -584,7 +584,7 @@ Service 的故事还有一个更长的余韵值得收个尾：它证明了"虚�
    - [Kubernetes Service 文档](https://kubernetes.io/docs/concepts/services-networking/service/)
    - [KEP-752: EndpointSlice API](https://github.com/kubernetes/enhancements/tree/master/keps/sig-network/752-endpointslice)
    - [kube-proxy nftables 模式说明](https://kubernetes.io/docs/reference/networking/virtual-ips/)
-2. **Netfilter/LVS**：
+2. Netfilter/LVS：
    - Linux Kernel Documentation: netfilter / IPVS（`Documentation/networking/`）
    - [LVS 项目官网](http://www.linuxvirtualserver.org/)
 3. **经典著作**：

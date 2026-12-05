@@ -40,7 +40,7 @@ Hive 的编译入口是 `Driver.compile()`，它把活交给 `Compiler`，后者
 
 CBO 成功之后，`CalcitePlanner` 会置 `ctx.setCboSucceeded(true)` 并写入一段 `cboInfo`。然后控制权回到 `SemanticAnalyzer.analyzeInternal()` 的第 7 步——`new Optimizer().initialize(conf); pCtx = optm.optimize();`，RBO 从这一步开始。
 
-所以两套优化器的顺序是确定的：**CBO 先裁决，RBO 后执行**。这与很多文章里"先跑 RBO 再跑 CBO"的说法相反，把顺序记反了，后面所有的因果推理都会跟着错——你会以为 RBO 的错误 CBO 能补救，实际是 CBO 的判断被后面的 RBO 改写。
+所以两套优化器的顺序是确定的：CBO 先裁决，RBO 后执行。这与很多文章里"先跑 RBO 再跑 CBO"的说法相反，把顺序记反了，后面所有的因果推理都会跟着错——你会以为 RBO 的错误 CBO 能补救，实际是 CBO 的判断被后面的 RBO 改写。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -71,11 +71,11 @@ flowchart TD
 
 两套优化器"打架"不是比喻，是源码里能读出来的三处硬连接。
 
-**第一种是规则集切换。** `Optimizer.initialize()` 里几乎每条谓词类变换都带着 `pctx.getContext().isCboSucceeded()` 的判据。CBO 成功时，RBO 不再跑 `PredicateTransitivePropagate`、`ConstantPropagate`、`PredicatePushDown` 这一整套，改跑 `SimplePredicatePushDown` 加一个 `RedundantDynamicPruningConditionsRemoval`；`PointLookupOptimizer` 在 CBO 成功后干脆不加进队列。也就是说，同一条 SQL 在 CBO 成功与失败两种情况下，RBO 执行的规则集不是"差不多"，而是两套不同的队列。
+第一种是规则集切换。 `Optimizer.initialize()` 里几乎每条谓词类变换都带着 `pctx.getContext().isCboSucceeded()` 的判据。CBO 成功时，RBO 不再跑 `PredicateTransitivePropagate`、`ConstantPropagate`、`PredicatePushDown` 这一整套，改跑 `SimplePredicatePushDown` 加一个 `RedundantDynamicPruningConditionsRemoval`；`PointLookupOptimizer` 在 CBO 成功后干脆不加进队列。也就是说，同一条 SQL 在 CBO 成功与失败两种情况下，RBO 执行的规则集不是"差不多"，而是两套不同的队列。
 
-**第二种是整体回落。** CBO 抛异常时，`genOPTree()` 的 catch 块会根据 `hive.cbo.fallback.strategy` 决定行为，这个参数默认是 `NEVER`——CBO 的错误是致命的，查询直接失败，而不是悄悄退化成 RBO 计划；设成 `CONSERVATIVE` 时，只有与子查询、视图无关的错误才回落到老优化器，设成 `ALWAYS` 则一律回落。另有一条例外路径藏在 join 重排内部：如果异常原因是缺列统计（`noColsMissingStats` 计数器大于零），`CalcitePlanner` 会打一行 `Missing column stats (see previous messages), skipping join reordering in CBO`，把计划原样返回并重新打开语义层的 join 合并，这条路径不抛异常。
+第二种是整体回落。 CBO 抛异常时，`genOPTree()` 的 catch 块会根据 `hive.cbo.fallback.strategy` 决定行为，这个参数默认是 `NEVER`——CBO 的错误是致命的，查询直接失败，而不是悄悄退化成 RBO 计划；设成 `CONSERVATIVE` 时，只有与子查询、视图无关的错误才回落到老优化器，设成 `ALWAYS` 则一律回落。另有一条例外路径藏在 join 重排内部：如果异常原因是缺列统计（`noColsMissingStats` 计数器大于零），`CalcitePlanner` 会打一行 `Missing column stats (see previous messages), skipping join reordering in CBO`，把计划原样返回并重新打开语义层的 join 合并，这条路径不抛异常。
 
-**第三种是后置推翻。** RBO 队列尾部有几个变换会直接改掉 CBO 的结论：`MapJoinProcessor` 无条件入队，它按 `hive.auto.convert.join` 与文件大小阈值决定把普通 join 改成 map join，不看 CBO 选了什么算法；`JoinReorder` 在 `hive.reorder.nway.joins` 打开时重排单个 n-way join 内部的表序（源码注释写得很直白：`picks streamtable`）；`ReduceSinkDeDuplication` 会删掉重复的 shuffle 阶段，从而改变 join 的实际执行形态。CBO 在 Calcite 层辛苦比较出的代价最优解，可能被这三个变换在几十行之后改掉。
+第三种是后置推翻。 RBO 队列尾部有几个变换会直接改掉 CBO 的结论：`MapJoinProcessor` 无条件入队，它按 `hive.auto.convert.join` 与文件大小阈值决定把普通 join 改成 map join，不看 CBO 选了什么算法；`JoinReorder` 在 `hive.reorder.nway.joins` 打开时重排单个 n-way join 内部的表序（源码注释写得很直白：`picks streamtable`）；`ReduceSinkDeDuplication` 会删掉重复的 shuffle 阶段，从而改变 join 的实际执行形态。CBO 在 Calcite 层辛苦比较出的代价最优解，可能被这三个变换在几十行之后改掉。
 
 拿贯穿案例走一遍这条推翻链，会比抽象地讲更有体感。CBO 认为 `dim_customer` 过滤后约 17 万行、`dim_shop` 3 万行，两张都能放进内存，于是把 `dwd_order_wide` 作为流式侧、先与 `dim_customer` join，再与 `dim_shop` join，两个 join 都定为 map join；计划回写成 AST 之后，`MapJoinProcessor` 重新按文件大小判断广播侧，发现 `dim_customer` 那个分区的 ORC 文件有 60 MB，超过 `hive.auto.convert.join.noconditionaltask.size` 折算出的门槛，于是把第一个 join 改回 shuffle，而第二个 join 仍然保持 map join。最终 `EXPLAIN` 里是一个 shuffle join 套一个 map join，与 `EXPLAIN CBO` 里的两个 map join 完全不同。**两次判断用的是两套输入**：CBO 用统计推算的行数，RBO 用文件系统的字节数；两者在同一个编译过程里并存，谁在后面谁说了算。
 
@@ -85,7 +85,7 @@ flowchart TD
 
 外挂式设计的收益是风险隔离：Calcite 只在它能处理的 SQL 子集上工作，遇到多目标插入、`EXCEPT`、`INTERSECT` 之外的陌生结构就交还给老路径，`canCBOHandleAst()` 就是这道闸门。代价是决策链被切成两段，CBO 的结论只是"建议"，后一段的规则可以不听。
 
-为什么不能干脆让 CBO 通吃？Hive 0.14 那份 CBO 设计文档给过理由：Hive 把 SQL 优化成 AST 再生成物理算子树，**所有优化都作用在物理算子树上**，语义信息与算子树是分离的，很多下游优化依赖在生成阶段抽出的语义信息去查表；这个结构让"新增一种查询优化"变得困难，也让 Calcite 那种基于逻辑计划的工作方式没有落脚点。设计文档写的原话大意是：加入新的查询优化往往因为缺少合适的逻辑查询计划、以及语义信息与算子树分离而变得困难。今天看到的两层结构，是这条演进路线的残留形态。
+为什么不能干脆让 CBO 通吃？Hive 0.14 那份 CBO 设计文档给过理由：Hive 把 SQL 优化成 AST 再生成物理算子树，所有优化都作用在物理算子树上，语义信息与算子树是分离的，很多下游优化依赖在生成阶段抽出的语义信息去查表；这个结构让"新增一种查询优化"变得困难，也让 Calcite 那种基于逻辑计划的工作方式没有落脚点。设计文档写的原话大意是：加入新的查询优化往往因为缺少合适的逻辑查询计划、以及语义信息与算子树分离而变得困难。今天看到的两层结构，是这条演进路线的残留形态。
 
 | 维度 | RBO | CBO |
 |---|---|---|
@@ -156,7 +156,7 @@ flowchart TD
     class B1,B2,B3 fail
 ```
 
-分叉只覆盖谓词这一小段，后面的分组、列裁剪、map join 转换、n-way 重排、桶裁剪、统计优化对两条路径都一样。**CBO 的权限边界就在这段分叉里**：它能决定 join 写成什么形态、谓词以什么形态交给扫描端，但它管不到列裁剪、管不到分区裁剪、也管不到后面那几个按文件大小与分桶性质做判断的物理规则。反过来，后面那几个规则可以改掉 CBO 交下来的 join 形态，因为它们在队列里排在后面。
+分叉只覆盖谓词这一小段，后面的分组、列裁剪、map join 转换、n-way 重排、桶裁剪、统计优化对两条路径都一样。CBO 的权限边界就在这段分叉里：它能决定 join 写成什么形态、谓词以什么形态交给扫描端，但它管不到列裁剪、管不到分区裁剪、也管不到后面那几个按文件大小与分桶性质做判断的物理规则。反过来，后面那几个规则可以改掉 CBO 交下来的 join 形态，因为它们在队列里排在后面。
 
 这段代码值得逐行对照阅读，因为队列里藏着三类容易被忽略的事实：有些变换没有开关（`ColumnPruner` 无条件执行），有些变换被引擎类型拦掉（Tez 上 skew join 与 bucket map join 都不入队），有些变换要两个甚至三个布尔同时为真才会入队（桶裁剪）。调优时把某个开关打开却没看到效果，多半是因为它所在的变换根本没进队列，或者被前面的变换改了形态。
 
@@ -175,7 +175,7 @@ flowchart TD
 | 11 | `FixedBucketPruningOptimizer` | `hive.tez.bucket.pruning`（true）且 `hive.optimize.ppd` 且 `hive.optimize.index.filter` | 按 ORC 内的桶号位图裁剪 split | 是 |
 | 12 | `StatsOptimizer` | `hive.compute.query.using.stats`（true） | 用 HMS 统计直接回答 `count(*)`、`min`、`max` | 是 |
 
-队列顺序本身也会产生确定性后果。`MapJoinProcessor` 排在 `BucketMapJoinOptimizer` 与 `SortedMergeBucketMapJoinOptimizer` 之前，意味着一个普通 join 会先被按文件大小尝试改成 map join，改成功之后，后面两个分桶相关的优化器面对的就是 map join 而不是原始 join，桶对齐能否被利用取决于它能否在 map join 的形态上继续推导。反过来，如果文件大小没有触发 map join 转换，分桶优化器才有机会把它推到 bucket map join 或 SMB join。**同一组表，改一下 `hive.auto.convert.join.noconditionaltask.size`，可能让一张分桶有序的维表从 SMB join 的候选变成普通 map join 的广播侧**，而后者在维表较大时会吃掉 mapper 的内存。这类连锁反应的判据只有一个：把 `EXPLAIN` 里的 join 算子名与表的分桶声明对起来看，对不上就是前面的变换先动手了。
+队列顺序本身也会产生确定性后果。`MapJoinProcessor` 排在 `BucketMapJoinOptimizer` 与 `SortedMergeBucketMapJoinOptimizer` 之前，意味着一个普通 join 会先被按文件大小尝试改成 map join，改成功之后，后面两个分桶相关的优化器面对的就是 map join 而不是原始 join，桶对齐能否被利用取决于它能否在 map join 的形态上继续推导。反过来，如果文件大小没有触发 map join 转换，分桶优化器才有机会把它推到 bucket map join 或 SMB join。同一组表，改一下 `hive.auto.convert.join.noconditionaltask.size`，可能让一张分桶有序的维表从 SMB join 的候选变成普通 map join 的广播侧，而后者在维表较大时会吃掉 mapper 的内存。这类连锁反应的判据只有一个：把 `EXPLAIN` 里的 join 算子名与表的分桶声明对起来看，对不上就是前面的变换先动手了。
 
 ### 2.2 谓词下推不是一个变换，是一族
 
@@ -230,13 +230,13 @@ Hive 没有一条叫 `SortedDistinct` 的独立规则，与它对应的是 `Coun
 
 把上面的细节收拢成四个可直接对照的现象。
 
-**其一，CBO 成功让 `OR` 转 `IN` 与传递谓词退场。** 前者的收益在分区裁剪与 ORC 谓词下推上，后者的收益在跨表谓词复制上。CBO 用关系代数层的能力替代了它们，但替代并不总是等价：Calcite 的 `HiveJoinPushTransitivePredicatesRule` 只推等值谓词，对 `>=`、`<=` 一类范围谓词无能为力，RBO 的 `PredicateTransitivePropagate` 在开启 `hive.ppd.recognize.column.equalities` 时能处理得更宽。
+其一，CBO 成功让 `OR` 转 `IN` 与传递谓词退场。 前者的收益在分区裁剪与 ORC 谓词下推上，后者的收益在跨表谓词复制上。CBO 用关系代数层的能力替代了它们，但替代并不总是等价：Calcite 的 `HiveJoinPushTransitivePredicatesRule` 只推等值谓词，对 `>=`、`<=` 一类范围谓词无能为力，RBO 的 `PredicateTransitivePropagate` 在开启 `hive.ppd.recognize.column.equalities` 时能处理得更宽。
 
-**其二，`hive.optimize.index.filter` 与桶裁剪、谓词下推三者相与。** 关掉它，桶裁剪失效，`hive.tez.bucket.pruning` 这个参数形同虚设，而 `EXPLAIN` 里看不出任何提示。
+其二，`hive.optimize.index.filter` 与桶裁剪、谓词下推三者相与。 关掉它，桶裁剪失效，`hive.tez.bucket.pruning` 这个参数形同虚设，而 `EXPLAIN` 里看不出任何提示。
 
-**其三，`ConstantPropagate` 跑两遍，中间隔着 `PartitionPruner`。** 人为关掉 `hive.optimize.constant.propagation` 会让第二次折叠消失，分区裁剪在"函数包裹常量"的写法上失效，而谓词下推本身仍然工作，于是症状表现为"分区裁剪没生效但谓词下推正常"，很容易被误判为元数据问题。
+其三，`ConstantPropagate` 跑两遍，中间隔着 `PartitionPruner`。 人为关掉 `hive.optimize.constant.propagation` 会让第二次折叠消失，分区裁剪在"函数包裹常量"的写法上失效，而谓词下推本身仍然工作，于是症状表现为"分区裁剪没生效但谓词下推正常"，很容易被误判为元数据问题。
 
-**其四，`SimplePredicatePushDown` 与完整 `PredicatePushDown` 的分工。** 前者不做传递复制，若 CBO 的传递谓词推导因为类型不匹配（`cust_id` 是 `BIGINT`、`id` 是 `STRING` 之类）而放弃，那么 CBO 成功的路径上就没有任何一层做这件事了。
+其四，`SimplePredicatePushDown` 与完整 `PredicatePushDown` 的分工。 前者不做传递复制，若 CBO 的传递谓词推导因为类型不匹配（`cust_id` 是 `BIGINT`、`id` 是 `STRING` 之类）而放弃，那么 CBO 成功的路径上就没有任何一层做这件事了。
 
 这四个现象的共性在于：RBO 的开关不是线性叠加的收益，而是有依赖关系的入队条件，改一个布尔会改变另一个布尔的语义。
 
@@ -244,13 +244,13 @@ Hive 没有一条叫 `SortedDistinct` 的独立规则，与它对应的是 `Coun
 
 下推不是无条件成立的代数变换，它有四条边界，每条都对应一类"写法把优化器带偏"的情形。
 
-**外连接的 NULL 补全语义。** `LEFT JOIN` 的右表过滤条件写在 `WHERE` 里时，过滤发生在补 NULL 之后，等价于把外连接退化成内连接；写在 `ON` 里才是"先过滤右表再补 NULL"。优化器不会替用户猜意图，`PredicatePushDown` 对 `ON` 与 `WHERE` 里的谓词走不同路径，把该写在 `ON` 里的条件写进 `WHERE` 时，计划里会看到过滤被放到 join 之上，而结果集也已经变了。
+外连接的 NULL 补全语义。 `LEFT JOIN` 的右表过滤条件写在 `WHERE` 里时，过滤发生在补 NULL 之后，等价于把外连接退化成内连接；写在 `ON` 里才是"先过滤右表再补 NULL"。优化器不会替用户猜意图，`PredicatePushDown` 对 `ON` 与 `WHERE` 里的谓词走不同路径，把该写在 `ON` 里的条件写进 `WHERE` 时，计划里会看到过滤被放到 join 之上，而结果集也已经变了。
 
-**非确定性函数。** `rand()`、`uuid()` 这类每次求值都返回不同结果的函数既不能折叠也不能下推，否则一次采样会被算成多次。`WHERE rand() < 0.1` 这类写法在 Hive 里不会被折叠也不会被下推，`EXPLAIN` 里表现为 `Filter Operator` 停在 join 之上；`current_date` 与 `current_timestamp` 不属于这一类，它们被标注为 runtime constant，查询内取值固定，可以安全折叠。
+非确定性函数。 `rand()`、`uuid()` 这类每次求值都返回不同结果的函数既不能折叠也不能下推，否则一次采样会被算成多次。`WHERE rand() < 0.1` 这类写法在 Hive 里不会被折叠也不会被下推，`EXPLAIN` 里表现为 `Filter Operator` 停在 join 之上；`current_date` 与 `current_timestamp` 不属于这一类，它们被标注为 runtime constant，查询内取值固定，可以安全折叠。
 
-**跨表 `OR`。** `AND (c.region = '华东' OR o.channel_id = 3)` 无法拆成两个单表的可下推谓词，整条条件只能停在 join 之后。它对分区裁剪的连带影响比看上去大：`dwd_order_wide` 的 `dt` 条件若与这条 `OR` 同处一个 `WHERE`，`PartitionPruner` 拿不到干净的"分区列等于常量"形态，裁剪退化为按分区列表逐项判断。
+跨表 `OR`。 `AND (c.region = '华东' OR o.channel_id = 3)` 无法拆成两个单表的可下推谓词，整条条件只能停在 join 之后。它对分区裁剪的连带影响比看上去大：`dwd_order_wide` 的 `dt` 条件若与这条 `OR` 同处一个 `WHERE`，`PartitionPruner` 拿不到干净的"分区列等于常量"形态，裁剪退化为按分区列表逐项判断。
 
-**类型不匹配。** 等值 join 两侧类型不一致（`BIGINT` 与 `STRING`、`INT` 与 `DECIMAL`）时，`PredicateTransitivePropagate` 会放弃传递，Calcite 的 `HiveJoinPushTransitivePredicatesRule` 也会放弃，两条路径同时失效。这类问题在 `EXPLAIN` 里没有显式提示，只能靠"谓词没有出现在该出现的扫描端"反推。
+类型不匹配。 等值 join 两侧类型不一致（`BIGINT` 与 `STRING`、`INT` 与 `DECIMAL`）时，`PredicateTransitivePropagate` 会放弃传递，Calcite 的 `HiveJoinPushTransitivePredicatesRule` 也会放弃，两条路径同时失效。这类问题在 `EXPLAIN` 里没有显式提示，只能靠"谓词没有出现在该出现的扫描端"反推。
 
 > [!warning] `WHERE` 与 `ON` 的差别不是风格问题
 > 把右表的过滤条件从 `ON` 移到 `WHERE`，在 `LEFT JOIN` 上会直接改变结果集，而在 `INNER JOIN` 上只是让优化器少了一次下推机会。前者是正确性问题，后者是性能问题，两者在 `EXPLAIN` 里都可能表现为"过滤没下推"，所以看到下推缺失时第一件事是确认连接类型，第二件事才是查开关。

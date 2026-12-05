@@ -21,13 +21,13 @@ aliases: [控制器模式, 协调循环, Reconcile Loop, Deployment 控制器, �
 
 Borg 是 Google 内部的集群管理系统，2015 年随《Large-scale cluster management at Google with Borg》论文公开。Borg 的核心设计之一，是把集群状态的管理分解为一系列持续的"协调"动作——调度器把任务分配到机器，Borgmaster 持续比对任务的期望状态与实际状态，发现差异就驱动相应的组件去消除差异。这种"期望状态 vs 实际状态"的持续比对，就是控制器模式的雏形。
 
-Borg 的运维经验告诉 Google 工程师一件事——大规模集群中，故障是常态而非异常。机器会宕机、网络会分区、进程会崩溃、配置会出错，如果把每一次故障都当作"事件"来处理，系统会被事件风暴淹没。更稳健的做法是**不关心发生了什么事件，只关心当前状态与期望状态的差异**——只要差异存在，就持续尝试消除它，至于差异是机器宕机还是网络分区造成的，控制器不需要知道。这种思路就是 level-triggered（电平触发）而非 edge-triggered（边沿触发），后文会详细展开。
+Borg 的运维经验告诉 Google 工程师一件事——大规模集群中，故障是常态而非异常。机器会宕机、网络会分区、进程会崩溃、配置会出错，如果把每一次故障都当作"事件"来处理，系统会被事件风暴淹没。更稳健的做法是不关心发生了什么事件，只关心当前状态与期望状态的差异——只要差异存在，就持续尝试消除它，至于差异是机器宕机还是网络分区造成的，控制器不需要知道。这种思路就是 level-triggered（电平触发）而非 edge-triggered（边沿触发），后文会详细展开。
 
 K8s 的几位核心开发者（Brendan Burns、Brian Grant、Tim Hockin 等）都来自 Borg 与 Omega 团队，他们把 Borg 的协调理念带到了 K8s，并做了关键改进——Borg 的协调逻辑散落在多个模块中，K8s 把它提炼为统一的"控制器模式"，每个控制器遵循同样的"观察-比较-行动"循环，使得控制器的编写有章可循、可复用、可组合。
 
 ### 1.2 控制器模式的核心理念
 
-控制器模式的核心理念可以用一句话概括——**持续把实际状态推向期望状态**。这句话看似平淡，但它蕴含了三个关键设计决策。
+控制器模式的核心理念可以用一句话概括——持续把实际状态推向期望状态。这句话看似平淡，但它蕴含了三个关键设计决策。
 
 第一个决策是"期望状态"与"实际状态"的分离。K8s 把每个资源对象拆成两半——spec 是用户声明的期望状态（"我要 3 个副本"），status 是系统汇报的实际状态（"目前有 2 个就绪副本"）。控制器的全部工作，就是读 spec、读 status、比较差异、采取行动让 status 向 spec 收敛。这种分离使得"声明式 API"成为可能——用户只说"要什么"，不说"怎么做"，"怎么做"由控制器自动完成。
 
@@ -207,8 +207,8 @@ graph TD
 
 | 控制器 | 职责 | 协调逻辑 |
 |--------|------|---------|
-| **Deployment Controller** | 管理滚动更新 | 比较 spec.template 与 ReplicaSet 的 template，创建新 ReplicaSet |
-| **ReplicaSet Controller** | 维护 Pod 副本数 | 比较 spec.replicas 与实际 Pod 数，创建/删除 Pod |
+| Deployment Controller | 管理滚动更新 | 比较 spec.template 与 ReplicaSet 的 template，创建新 ReplicaSet |
+| ReplicaSet Controller | 维护 Pod 副本数 | 比较 spec.replicas 与实际 Pod 数，创建/删除 Pod |
 | **kubelet**（非控制器） | 运行容器 | Watch 分配给自己的 Pod，通过 CRI 创建容器 |
 
 Deployment Controller 的协调逻辑是——比较 Deployment 的 spec.template 与各 ReplicaSet 的 template，如果没有任何 ReplicaSet 的 template 匹配 spec.template，就创建新 ReplicaSet；然后根据滚动更新策略，调整新旧 ReplicaSet 的 replicas。Deployment Controller 不直接创建 Pod，它把"维护副本数"的职责委托给 ReplicaSet Controller。
@@ -287,10 +287,10 @@ spec:
 
 | 参数 | 作用 | 影响 |
 |------|------|------|
-| **maxUnavailable** | 滚动时允许多少 Pod 不可用 | 值大更新快但可用性降低 |
+| maxUnavailable | 滚动时允许多少 Pod 不可用 | 值大更新快但可用性降低 |
 | **maxSurge** | 滚动时允许超出期望多少 Pod | 值大更新快但资源消耗多 |
-| **minReadySeconds** | Pod 就绪后等多久才算可用 | 防止刚就绪就挂的 Pod 被认为可用 |
-| **progressDeadlineSeconds** | 多久没进展标记失败 | 超时后 Deployment 状态变为 Failed |
+| minReadySeconds | Pod 就绪后等多久才算可用 | 防止刚就绪就挂的 Pod 被认为可用 |
+| progressDeadlineSeconds | 多久没进展标记失败 | 超时后 Deployment 状态变为 Failed |
 
 这四个参数共同决定了滚动更新的速度与安全性的权衡。maxUnavailable 与 maxSurge 控制并行的"新旧版本同时存在的 Pod 数"——maxUnavailable 越大，旧版本 Pod 删得越快但可用 Pod 越少；maxSurge 越大，新版本 Pod 创建得越快但资源消耗越多。minReadySeconds 防止"假就绪"——Pod 刚启动时 readiness probe 可能短暂通过，但应用实际还没准备好，minReadySeconds 强制等一段时间才认为 Pod 真正可用，避免假就绪的 Pod 被当作"可用"继续滚动。progressDeadlineSeconds 是兜底——如果滚动更新卡住了（譬如新版本镜像拉不下来），超过这个时间 Deployment 状态变为 Failed，提示用户介入。
 
@@ -340,7 +340,7 @@ metadata:
       blockOwnerDeletion: true # 是否阻止 Owner 删除直到此对象被删除
 ```
 
-OwnerReference 的几个字段值得逐一说明。apiVersion 与 kind 标识父对象的类型，name 标识父对象的名称，uid 是父对象的唯一标识。这里有一个关键设计——**判断 OwnerReference 是否有效，用的是 uid 而非 name**。为什么？因为 name 可以被复用——删除一个叫 web 的 Deployment 后，可以再创建一个叫 web 的 Deployment，但它们的 uid 不同。如果用 name 判断，旧 ReplicaSet 的 OwnerReference 指向已删除的 web，新 web 创建后会被误认为父对象，导致垃圾回收错乱。uid 是对象的全局唯一标识，删除后不可复用，用它判断 OwnerReference 有效性才能避免这种错乱。
+OwnerReference 的几个字段值得逐一说明。apiVersion 与 kind 标识父对象的类型，name 标识父对象的名称，uid 是父对象的唯一标识。这里有一个关键设计——判断 OwnerReference 是否有效，用的是 uid 而非 name。为什么？因为 name 可以被复用——删除一个叫 web 的 Deployment 后，可以再创建一个叫 web 的 Deployment，但它们的 uid 不同。如果用 name 判断，旧 ReplicaSet 的 OwnerReference 指向已删除的 web，新 web 创建后会被误认为父对象，导致垃圾回收错乱。uid 是对象的全局唯一标识，删除后不可复用，用它判断 OwnerReference 有效性才能避免这种错乱。
 
 controller: true 表示这个 OwnerReference 是"直接控制器"——一个对象只能有一个 controller=true 的 OwnerReference，它代表"负责协调这个对象的控制器"。blockOwnerDeletion: true 表示删除父对象时，这个子对象会阻塞父对象的删除（在 Foreground 级联删除模式下），直到子对象被删除。
 
@@ -502,11 +502,11 @@ func Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 
 Finalizer 在生产中有几个常见陷阱需要警惕。
 
-第一个陷阱是**Finalizer 卡住导致对象无法删除**。如果控制器崩溃了、被删除了、或者清理逻辑有 bug 一直失败，Finalizer 永远不会被移除，对象会一直处于 Terminating 状态。这是生产中最常见的 Finalizer 问题——用户发现某个对象删不掉，kubectl delete 等了很久还在 Terminating。排查方法是 `kubectl get <resource> <name> -o yaml` 查看 finalizers 字段，确认是哪个 Finalizer 卡住，然后检查对应控制器的日志。紧急恢复手段是手动 patch 移除 finalizers（`kubectl patch <resource> <name> --type=merge -p '{"metadata":{"finalizers":[]}}'`），但这会跳过清理逻辑，可能导致外部资源泄露，只能作为最后手段。
+第一个陷阱是Finalizer 卡住导致对象无法删除。如果控制器崩溃了、被删除了、或者清理逻辑有 bug 一直失败，Finalizer 永远不会被移除，对象会一直处于 Terminating 状态。这是生产中最常见的 Finalizer 问题——用户发现某个对象删不掉，kubectl delete 等了很久还在 Terminating。排查方法是 `kubectl get <resource> <name> -o yaml` 查看 finalizers 字段，确认是哪个 Finalizer 卡住，然后检查对应控制器的日志。紧急恢复手段是手动 patch 移除 finalizers（`kubectl patch <resource> <name> --type=merge -p '{"metadata":{"finalizers":[]}}'`），但这会跳过清理逻辑，可能导致外部资源泄露，只能作为最后手段。
 
-第二个陷阱是**Finalizer 与级联删除的交互**。Foreground 级联删除会阻塞父对象删除直到子对象删除完毕，如果子对象有 Finalizer，父对象会一直 Terminating。这种"Finalizer 阻塞级联删除"的链式效应，在大规模集群中可能导致删除操作大面积卡住。关键资源应当配删除超时与告警，盯住长时间 Terminating 的对象。
+第二个陷阱是Finalizer 与级联删除的交互。Foreground 级联删除会阻塞父对象删除直到子对象删除完毕，如果子对象有 Finalizer，父对象会一直 Terminating。这种"Finalizer 阻塞级联删除"的链式效应，在大规模集群中可能导致删除操作大面积卡住。关键资源应当配删除超时与告警，盯住长时间 Terminating 的对象。
 
-第三个陷阱是**Finalizer 的命名冲突**。Finalizer 是字符串，没有命名空间的隔离，不同控制器可能用相同的 Finalizer 字符串导致冲突。最佳实践是用域名前缀——`example.com/my-cleanup` 而非 `my-cleanup`，避免与其它控制器冲突。
+第三个陷阱是Finalizer 的命名冲突。Finalizer 是字符串，没有命名空间的隔离，不同控制器可能用相同的 Finalizer 字符串导致冲突。最佳实践是用域名前缀——`example.com/my-cleanup` 而非 `my-cleanup`，避免与其它控制器冲突。
 
 ### 7.5 Finalizer 卡死的诊断与摘除风险
 
@@ -867,7 +867,7 @@ Operator 的价值边界值得清醒认识。一个"只是创建 StatefulSet/Ser
 控制器模式源自 Borg 的运维经验——大规模集群中故障是常态，level-triggered 比 edge-triggered 更稳健。协调循环是观察-比较-行动的三步循环，三大铁律：幂等、无状态、基于当前状态。Deployment→ReplicaSet→Pod 是级联控制，每层独立协调，通过 OwnerReference 串联。级联删除有 Foreground、Background、Orphan 三种模式。Finalizer 是删除前的清理钩子，管理外部资源的控制器必须用 Finalizer 防止资源泄露。controller-runtime 是编写控制器的标准框架，For/Owns/Watches 声明监听资源。Operator 是管理特定应用的控制器，用 CRD 定义期望状态，用控制器实现生命周期管理，把运维知识编码到控制器中。所有控制器无论多复杂，核心都是"读 spec，比较 status，采取行动"——理解了这个模式，就能理解和编写任何 K8s 控制器，这是本文最核心的认知。
 
 > [!info] 专栏导航
-> 本文是 [[00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 09 篇，深入控制器模式和协调循环。下一篇 [[10 StatefulSet 深度解析：有序部署与持久化身份]] 将详细讨论 StatefulSet 的设计——有序部署、稳定网络身份、PV 绑定，以及与 Deployment 的差异。
+> 本文是 [[云原生/Kubernetes/Kubernetes架构深度剖析/00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 09 篇，深入控制器模式和协调循环。下一篇 [[10 StatefulSet 深度解析：有序部署与持久化身份]] 将详细讨论 StatefulSet 的设计——有序部署、稳定网络身份、PV 绑定，以及与 Deployment 的差异。
 
 ---
 

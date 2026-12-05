@@ -73,19 +73,19 @@ Apache Hive 是一个强大且多功能的构建在 Hadoop 生态系统之上的
 
 想象你正在经营一家每天为大量顾客提供服务的餐厅，你需要一种高效的方式来管理订单并处理它们，类似于处理大数据。
 
-**Hadoop 分布式文件系统（HDFS）— 食材**
+Hadoop 分布式文件系统（HDFS）— 食材
 
 HDFS 就像你存储所有食材（数据）的仓库。每种食材（数据块）都被标记并存储在单独的货架（DataNode）上。你将食材组织到不同的区域（目录）和容器（文件）中以方便访问。
 
-**Yet Another Resource Negotiator（YARN）— 厨房**
+Yet Another Resource Negotiator（YARN）— 厨房
 
 YARN 扮演厨房经理的角色。经理确保厨房资源得到有效利用。当订单（计算任务）进来时，经理分配厨师（CPU 和内存等资源）来高效准备菜品（任务）。
 
-**MapReduce — 烹饪过程**
+MapReduce — 烹饪过程
 
 MapReduce 是餐厅中的烹饪过程。当一个订单（数据处理任务）进来时，它被分为两个步骤。首先，你切菜和准备食材（Map），然后你烹饪和上菜（Reduce）。正如烹饪分为不同步骤，复杂的数据任务被分解为更小的、可管理的过程。
 
-**Apache Hive — 服务员和菜单**
+Apache Hive — 服务员和菜单
 
 Apache Hive 充当服务员和菜单的角色。你不需要进入厨房准备每道菜（编写数据处理代码），而是可以坐在桌边从菜单点菜（运行类 SQL 查询）。服务员（Hive）理解你的订单，将其传达给厨房（MapReduce），并将准备好的菜品（查询结果）端到你的桌上。
 
@@ -95,7 +95,7 @@ Apache Hive 充当服务员和菜单的角色。你不需要进入厨房准备�
 
 Hive 将类 SQL 查询转换为 MapReduce/Tez 作业以在 Hadoop 集群上执行，允许用户对大数据执行即席分析和聚合查询，而无需编写复杂的 MapReduce 代码。
 
-值得注意的是，Hive 的能力不仅限于查询执行。它还为管理、存储和检索大数据集提供了高效的工具。这种多功能性使其成为理想的选择，特别是对于通常需要广泛数据管理的数据仓库和商业智能任务。因此，Hive 作为一个强大且适应性强的工具，简化了大数据分析，同时确保你的数据组织良好且可访问。
+Hive 的能力不仅限于查询执行。它还为管理、存储和检索大数据集提供了高效的工具。这种多功能性使其成为理想的选择，特别是对于通常需要广泛数据管理的数据仓库和商业智能任务。因此，Hive 作为一个强大且适应性强的工具，简化了大数据分析，同时确保你的数据组织良好且可访问。
 
 ![[Pasted image 20260517215533.png]]
 *图 4.1：Hive 架构高层次概述*
@@ -111,10 +111,10 @@ Hive Metastore（HMS）是关系数据库中 Hive 表和分区元数据的中央
 
 HMS 是 Hive 架构的一个关键部分，管理有关 Hive 表和分区的元数据。它充当 Hive 的目录或目录系统，存储表模式、数据位置和分区元数据等信息。以下是其主要功能：
 
-- **元数据存储（Metadata Storage）**：HMS 存储表和列的定义、分区信息和表统计信息。
-- **模式和位置信息（Schema and Location Information）**：它跟踪表的模式，包括列名、数据类型和分区键。此外，它记录数据在 HDFS 或其他存储系统中的物理位置。
-- **访问控制（Access Control）**：Hive Metastore 在访问控制和授权中发挥作用，确保只有授权用户才能与特定表交互。
-- **与 Hive Server 2 集成（Integration with Hive Server 2）**：它与 Hive Server 2 紧密集成，向 HS2 提供有关表及其结构的信息。这种集成允许远程客户端通过 Hive Server 2 执行查询。
+- 元数据存储（Metadata Storage）：HMS 存储表和列的定义、分区信息和表统计信息。
+- 模式和位置信息（Schema and Location Information）：它跟踪表的模式，包括列名、数据类型和分区键。此外，它记录数据在 HDFS 或其他存储系统中的物理位置。
+- 访问控制（Access Control）：Hive Metastore 在访问控制和授权中发挥作用，确保只有授权用户才能与特定表交互。
+- 与 Hive Server 2 集成（Integration with Hive Server 2）：它与 Hive Server 2 紧密集成，向 HS2 提供有关表及其结构的信息。这种集成允许远程客户端通过 Hive Server 2 执行查询。
 
 ## Hive Server 2（HS2）
 
@@ -130,11 +130,11 @@ Hive Server 2 是远程客户端与 Hive 交互的主要接口，包含以下关
 
 1. **解析（Parsing）**：此初始步骤将查询字符串转换为解析树表示。
 
-2. **语义分析（Semantic Analysis）**：在解析器之后，语义分析器获取解析树并将其转换为内部查询表示，该表示保持基于块而非操作树。此阶段包括列名验证、扩展（如 `*`）、类型检查和隐式类型转换。如果查询涉及分区表，它会收集所有相关表达式以供后续分区修剪使用。此外，如果查询指定了采样，该信息也会被收集。
+2. 语义分析（Semantic Analysis）：在解析器之后，语义分析器获取解析树并将其转换为内部查询表示，该表示保持基于块而非操作树。此阶段包括列名验证、扩展（如 `*`）、类型检查和隐式类型转换。如果查询涉及分区表，它会收集所有相关表达式以供后续分区修剪使用。此外，如果查询指定了采样，该信息也会被收集。
 
-3. **逻辑计划生成（Logical Plan Generation）**：语义分析器的输出随后被转换为由操作树组成的逻辑计划。虽然一些操作是标准的关系代数运算符，如 'filter' 和 'join'，但 Hive 引入了特定的运算符进行进一步处理，例如在 map-reduce 边界处使用的 reduceSink 运算符。此阶段还包括优化过程以提高性能。转换可能涉及将多个 join 转换为单个多路 join，为 group-by 操作执行 map 端部分聚合，以及在处理倾斜数据分组键时以两个阶段执行 group-by 操作以避免潜在瓶颈。每个运算符都配备了一个描述符，这是一个可序列化的对象。
+3. 逻辑计划生成（Logical Plan Generation）：语义分析器的输出随后被转换为由操作树组成的逻辑计划。虽然一些操作是标准的关系代数运算符，如 'filter' 和 'join'，但 Hive 引入了特定的运算符进行进一步处理，例如在 map-reduce 边界处使用的 reduceSink 运算符。此阶段还包括优化过程以提高性能。转换可能涉及将多个 join 转换为单个多路 join，为 group-by 操作执行 map 端部分聚合，以及在处理倾斜数据分组键时以两个阶段执行 group-by 操作以避免潜在瓶颈。每个运算符都配备了一个描述符，这是一个可序列化的对象。
 
-4. **查询计划生成（Query Plan Generation）**：在最后阶段，逻辑计划进一步转换为一系列 map-reduce 任务。操作树被递归遍历，分解为一组 map-reduce 可序列化任务。这些任务可以随后提交到 Hadoop 分布式文件系统的 map-reduce 框架。reduceSink 运算符作为 map-reduce 边界，包含归约键。这些归约键被用作 map-reduce 边界内的归约键。生成的计划保留了查询中指定样本和分区的信息，并被序列化并写入文件。
+4. 查询计划生成（Query Plan Generation）：在最后阶段，逻辑计划进一步转换为一系列 map-reduce 任务。操作树被递归遍历，分解为一组 map-reduce 可序列化任务。这些任务可以随后提交到 Hadoop 分布式文件系统的 map-reduce 框架。reduceSink 运算符作为 map-reduce 边界，包含归约键。这些归约键被用作 map-reduce 边界内的归约键。生成的计划保留了查询中指定样本和分区的信息，并被序列化并写入文件。
 
 我们可以使用 `explain` 命令查看给定查询的计划，如下所示：
 
@@ -193,10 +193,10 @@ update transactional_managed_table set age=50 where id=2;
 
 以下是 HS2 的主要功能：
 
-- **查询执行（Query Execution）**：Hive Server 2 通过编译和执行远程客户端的类 SQL 查询来处理它们。
-- **并发访问（Concurrent Access）**：它支持多个查询的并发执行，允许多个用户同时使用 Hive。
-- **安全性和认证（Security and Authentication）**：Hive Server 2 通过启用强大的认证和授权机制来增强 Hive 的安全性。
-- **支持多种协议（Support for Various Protocols）**：它通过 ODBC、JDBC 和 Thrift API 提供可访问性，促进从多种编程语言和外部工具的交互。
+- 查询执行（Query Execution）：Hive Server 2 通过编译和执行远程客户端的类 SQL 查询来处理它们。
+- 并发访问（Concurrent Access）：它支持多个查询的并发执行，允许多个用户同时使用 Hive。
+- 安全性和认证（Security and Authentication）：Hive Server 2 通过启用强大的认证和授权机制来增强 Hive 的安全性。
+- 支持多种协议（Support for Various Protocols）：它通过 ODBC、JDBC 和 Thrift API 提供可访问性，促进从多种编程语言和外部工具的交互。
 
 ## Hive 客户端：JDBC、ODBC、Beeline 和 Thrift
 
@@ -237,11 +237,11 @@ Hive 查询语言（HiveQL）支持一系列 SQL 操作，如 select、project�
 | 更新/删除 | 原生支持 | 通过 ACID 表支持 |
 | 索引 | B-Tree 等 | 有限支持 |
 
-**表 4.1 和 4.2：Hive 查询示例及其 SQL 等价对照**
+表 4.1 和 4.2：Hive 查询示例及其 SQL 等价对照
 
 ### 数据类型
 
-Hive 包含广泛的数据类型，涵盖基本类型和复杂类型类别。基本类型包括数字、布尔、字符串和时间戳数据类型。值得注意的是，虽然 Hive 的基本类型与 Java 的类型有相似之处，但一些名称受到 MySQL 类型名称的影响，在某些情况下与 SQL-92 标准一致。
+Hive 包含广泛的数据类型，涵盖基本类型和复杂类型类别。基本类型包括数字、布尔、字符串和时间戳数据类型。虽然 Hive 的基本类型与 Java 的类型有相似之处，但一些名称受到 MySQL 类型名称的影响，在某些情况下与 SQL-92 标准一致。
 
 除了基本类型，Hive 还提供四种复杂数据类型：`ARRAY`、`MAP`、`STRUCT` 和 `UNIONTYPE`。ARRAY 和 MAP 类似于它们的 Java 对应物，而 STRUCT 表示能够封装命名字段的记录类型。UNIONTYPE 提供了一种指定数据类型选择机制，其中值必须精确匹配这些定义类型之一。
 
@@ -253,7 +253,7 @@ Hive 包含广泛的数据类型，涵盖基本类型和复杂类型类别。基
 | 布尔类型 | BOOLEAN |
 | 复杂类型 | ARRAY, MAP, STRUCT, UNIONTYPE |
 
-**表 4.3：Hive 数据类型列表**
+表 4.3：Hive 数据类型列表
 
 ## Hive 数据模型
 
@@ -316,9 +316,9 @@ Hive 是一个构建在 Hadoop 上的强大数据仓库和查询工具，提供�
 
 托管表，也称为内部表，是 Hive 中的基本概念。当你创建托管表时，Hive 假定对数据的完全控制。它拥有数据的生命周期，关联的数据文件通常存储在 Hive 仓库目录中。以下是托管表的关键特征：
 
-- **所有权（Ownership）**：Hive 完全拥有数据，包括存储和维护。
-- **数据存储（Data Storage）**：数据存储在 Hive 特定的目录中，通常位于 Hive 仓库路径下。
-- **数据生命周期（Data Lifecycle）**：当你删除托管表时，元数据和关联的数据都会被删除。
+- 所有权（Ownership）：Hive 完全拥有数据，包括存储和维护。
+- 数据存储（Data Storage）：数据存储在 Hive 特定的目录中，通常位于 Hive 仓库路径下。
+- 数据生命周期（Data Lifecycle）：当你删除托管表时，元数据和关联的数据都会被删除。
 - **用例（Use Case）**：托管表适用于 Hive 管理整个数据生命周期的场景，包括加载、转换、压缩、事务、锁和归档。它们通常用于结构化数据存储和管理。
 
 创建托管表：
@@ -335,9 +335,9 @@ CREATE TABLE managed_table (
 
 外部表，顾名思义，是引用存储在 Hive 控制之外的数据的表。对于外部表，Hive 仅维护元数据和模式信息，而数据保留在其原始位置。以下是你需要了解的关于外部表的信息：
 
-- **所有权（Ownership）**：Hive 不控制数据，仅控制元数据和模式。
-- **数据存储（Data Storage）**：数据文件位于外部位置，可以在 HDFS、远程服务器或任何兼容的存储系统上。
-- **数据生命周期（Data Lifecycle）**：在 Hive 中删除外部表仅删除元数据，而将实际数据保留在外部位置。要删除实际数据，需要设置：`"external.table.purge"="true"`
+- 所有权（Ownership）：Hive 不控制数据，仅控制元数据和模式。
+- 数据存储（Data Storage）：数据文件位于外部位置，可以在 HDFS、远程服务器或任何兼容的存储系统上。
+- 数据生命周期（Data Lifecycle）：在 Hive 中删除外部表仅删除元数据，而将实际数据保留在外部位置。要删除实际数据，需要设置：`"external.table.purge"="true"`
 - **用例（Use Case）**：外部表在你希望 Hive 与由外部进程或系统管理的数据交互时非常有用。它们非常适合数据不断由外部工具生成或处理的场景，你希望 Hive 能够查询它而不移动或复制数据。
 
 创建外部表：
@@ -359,8 +359,8 @@ LOCATION '/user/hive/external_data/';
 
 Hive 引入了事务型托管表来管理数据一致性和持久性。这些表在数据完整性至关重要的场景中特别有用。以下是事务型托管表的一些特征：
 
-- **原子操作（Atomic Operations）**：事务型表支持 ACID（原子性、一致性、隔离性、持久性）事务，确保即使在并发查询存在的情况下也能保持数据一致性。
-- **数据压缩（Data Compaction）**：它们支持压缩以解决小文件问题，这可能导致查询处理效率低下。
+- 原子操作（Atomic Operations）：事务型表支持 ACID（原子性、一致性、隔离性、持久性）事务，确保即使在并发查询存在的情况下也能保持数据一致性。
+- 数据压缩（Data Compaction）：它们支持压缩以解决小文件问题，这可能导致查询处理效率低下。
 
 创建 ACID 表：
 
@@ -378,7 +378,7 @@ STORED AS ORC TBLPROPERTIES ('transactional'='true');
 
 仅插入型托管表是托管表的一种变体，优化了数据加载。它们适用于数据持续追加但不更新或删除的场景。关键特性包括：
 
-- **高效插入（Efficient Inserts）**：仅插入型表允许高效的数据摄取，使其非常适合不断添加新数据的用例。
+- 高效插入（Efficient Inserts）：仅插入型表允许高效的数据摄取，使其非常适合不断添加新数据的用例。
 
 创建仅插入型表：
 
@@ -408,13 +408,13 @@ Hive ACID 是一个重要的特性，它为 Hive 中的数据操作提供了原�
 
 以下是 Hive ACID 关键方面的详细说明：
 
-- **原子性（Atomicity）**：Hive ACID 事务保证原子性。这意味着事务中的操作序列被视为单个不可分割的单元。事务中的所有操作要么全部成功完成，要么全部不执行。
+- 原子性（Atomicity）：Hive ACID 事务保证原子性。这意味着事务中的操作序列被视为单个不可分割的单元。事务中的所有操作要么全部成功完成，要么全部不执行。
 
-- **一致性（Consistency）**：Hive ACID 确保数据在事务结束时保持一致状态。如果事务尝试写入无效数据或违反表的约束，它将失败，事务内所做的更改将被回滚。
+- 一致性（Consistency）：Hive ACID 确保数据在事务结束时保持一致状态。如果事务尝试写入无效数据或违反表的约束，它将失败，事务内所做的更改将被回滚。
 
-- **隔离性（Isolation）**：Hive ACID 提供隔离性，确保一个事务的操作不会干扰另一个事务。事务彼此隔离运行，防止脏读或丢失更新等问题。
+- 隔离性（Isolation）：Hive ACID 提供隔离性，确保一个事务的操作不会干扰另一个事务。事务彼此隔离运行，防止脏读或丢失更新等问题。
 
-- **持久性（Durability）**：一旦事务成功提交，其更改是永久的。即使在系统故障或崩溃的情况下，已提交事务所做的更改也保持完整。
+- 持久性（Durability）：一旦事务成功提交，其更改是永久的。即使在系统故障或崩溃的情况下，已提交事务所做的更改也保持完整。
 
 Hive ACID 通过使用分桶、基于时间戳的冲突检测、写入序列化和隔离级别等属性来实现这些保证。Hive 中的 ACID 表是支持这些保证的更高级特性。
 
@@ -435,7 +435,7 @@ CREATE TABLE acid_table (
 
 - **Delta 文件**：Delta 文件是在 ACID 表中更新或删除记录时创建的。每个 delta 文件包含对 base 文件的一组更改。Delta 文件是仅追加的，意味着新更改会持续添加到它们中。它们帮助维护更新和删除的历史记录，而不修改原始 base 文件。
 
-- **Delete Delta 文件**：Delete delta 文件，顾名思义，存储有关已删除记录的信息。这些文件帮助跟踪哪些记录不再有效，应该从查询结果中排除。Delete delta 文件与 base 文件和 delta 文件协同工作，以确保数据一致性。
+- Delete Delta 文件：Delete delta 文件，顾名思义，存储有关已删除记录的信息。这些文件帮助跟踪哪些记录不再有效，应该从查询结果中排除。Delete delta 文件与 base 文件和 delta 文件协同工作，以确保数据一致性。
 
 其过程如下：
 
@@ -451,9 +451,9 @@ Hive ACID 表在你需要在并发写入操作、批处理和复杂数据操作�
 
 "小文件问题"是大数据处理系统（如 Hive）中的常见挑战。当数据被分成大量小文件时，每个文件包含相对较少的数据量，就会发生这种情况。这可能有以下几个问题：
 
-- **存储效率低下（Inefficient Storage）**：存储许多小文件消耗更多存储资源，并可能导致磁盘使用效率低下。
-- **查询性能缓慢（Slow Query Performance）**：查询大量小文件会显著减慢查询性能，因为它涉及打开和关闭文件进行处理，造成开销。
-- **元数据开销（Metadata Overhead）**：每个文件都关联元数据，大量小文件的元数据可能变得难以管理。
+- 存储效率低下（Inefficient Storage）：存储许多小文件消耗更多存储资源，并可能导致磁盘使用效率低下。
+- 查询性能缓慢（Slow Query Performance）：查询大量小文件会显著减慢查询性能，因为它涉及打开和关闭文件进行处理，造成开销。
+- 元数据开销（Metadata Overhead）：每个文件都关联元数据，大量小文件的元数据可能变得难以管理。
 
 Hive 通过称为 compaction（压缩）的过程提供了对小型文件问题的解决方案。Compaction 是将小文件合并为较大文件的过程，减少 HDFS 中的文件数量。这在处理频繁进行 `INSERT`、`UPDATE` 或 `DELETE` 操作的表时特别有价值，这些操作可能导致大量小文件的产生。
 
@@ -467,15 +467,15 @@ Compactor 是运行在 Metastore 内部的一组后台进程，支持 ACID 系�
 
 ### Delta 文件压缩
 
-随着操作修改表，越来越多的 delta 文件被创建，需要进行压缩以维持足够的性能。Hive 提供两种类型的压缩：**minor compaction** 和 **major compaction**。
+随着操作修改表，越来越多的 delta 文件被创建，需要进行压缩以维持足够的性能。Hive 提供两种类型的压缩：minor compaction 和 major compaction。
 
-**Minor Compaction（小压缩）**：Minor compaction 获取一组现有的 delta 文件，并将其重写为每个桶的单个 delta 文件。Minor compaction 在分区级别将小文件合并为较大的文件，这有助于提高分区级别的查询性能。它涉及合并相对较少的文件，并基于配置参数自动启动。
+Minor Compaction（小压缩）：Minor compaction 获取一组现有的 delta 文件，并将其重写为每个桶的单个 delta 文件。Minor compaction 在分区级别将小文件合并为较大的文件，这有助于提高分区级别的查询性能。它涉及合并相对较少的文件，并基于配置参数自动启动。
 
 ```sql
 ALTER TABLE your_table_name COMPACT 'MINOR';
 ```
 
-**Major Compaction（大压缩）**：Major compaction 获取一个或多个 delta 文件和该桶的 base 文件，并将其重写为每个桶的新 base 文件。Major compaction 更昂贵但更有效。它们将大量小文件合并为更大的、更优化的文件。Major compaction 通常运行频率较低，但对表的整体文件结构有更显著的影响。
+Major Compaction（大压缩）：Major compaction 获取一个或多个 delta 文件和该桶的 base 文件，并将其重写为每个桶的新 base 文件。Major compaction 更昂贵但更有效。它们将大量小文件合并为更大的、更优化的文件。Major compaction 通常运行频率较低，但对表的整体文件结构有更显著的影响。
 
 ```sql
 ALTER TABLE your_table_name COMPACT 'MAJOR';
@@ -485,20 +485,20 @@ ALTER TABLE your_table_name COMPACT 'MAJOR';
 
 Hive compaction 有四个主要部分：
 
-- **Initiator（启动器）**：此模块负责发现哪些表或分区需要进行压缩。应在 Metastore 中使用 `hive.compactor.initiator.on=true` 启用。每个压缩任务处理一个分区（如果表未分区，则处理整个表）。如果给定分区的连续压缩失败次数超过 `hive.compactor.initiator.failed.compacts.threshold`，自动压缩调度将停止对此分区。
+- Initiator（启动器）：此模块负责发现哪些表或分区需要进行压缩。应在 Metastore 中使用 `hive.compactor.initiator.on=true` 启用。每个压缩任务处理一个分区（如果表未分区，则处理整个表）。如果给定分区的连续压缩失败次数超过 `hive.compactor.initiator.failed.compacts.threshold`，自动压缩调度将停止对此分区。
 
 - **Worker（工作器）**：每个 Worker 处理一个单独的压缩任务。压缩是一个 MapReduce 作业，名称格式为 `compaction-<id>`。每个 Worker 将作业提交到集群（通过 `hive.compactor.job.queue`，如果已定义）并等待作业完成。`hive.compactor.worker.threads` 确定每个 Metastore 中 Worker 的数量。Hive 仓库中 Worker 的总数决定最大并发压缩数。
 
 - **Cleaner（清理器）**：这是一个在压缩后并在确定不再需要它们后删除 delta 文件的进程。
 
-- **AcidHouseKeeperService**：此进程查找在 `hive.txn.timeout` 时间内未发送心跳的事务并中止它们。系统假定启动事务的客户端停止心跳并崩溃，其锁定的资源应该被释放。
+- AcidHouseKeeperService：此进程查找在 `hive.txn.timeout` 时间内未发送心跳的事务并中止它们。系统假定启动事务的客户端停止心跳并崩溃，其锁定的资源应该被释放。
 
 ### Hive Compaction 的好处
 
-- **提高查询性能（Improved Query Performance）**：将小文件合并为较大的文件可以显著提高查询性能。
-- **高效存储（Efficient Storage）**：压缩通过创建更优化的文件大小来减少存储开销。
-- **减少元数据开销（Reduced Metadata Overhead）**：更少的文件意味着更少的元数据开销，使其更易于管理。
-- **数据清理（Data Cleanup）**：在压缩期间启用自动清理有助于删除旧的和过时的数据，降低存储成本。
+- 提高查询性能（Improved Query Performance）：将小文件合并为较大的文件可以显著提高查询性能。
+- 高效存储（Efficient Storage）：压缩通过创建更优化的文件大小来减少存储开销。
+- 减少元数据开销（Reduced Metadata Overhead）：更少的文件意味着更少的元数据开销，使其更易于管理。
+- 数据清理（Data Cleanup）：在压缩期间启用自动清理有助于删除旧的和过时的数据，降低存储成本。
 
 Hive compaction 是解决小文件问题和优化 Hive 表性能和存储效率的重要工具，特别是在数据变更频繁的场景中。正确配置和管理 compaction 可以显著提高 Hive 的性能和资源利用率。
 
@@ -508,25 +508,25 @@ Hive LLAP（Low Latency Analytical Processing）是 Hive 中的一个关键特�
 
 ### Hive LLAP 的关键特性
 
-- **交互式查询性能（Interactive Query Performance）**：Hive LLAP 旨在提供低延迟的交互式查询体验。它通过对数据子集使用内存处理来实现，允许近乎实时的查询响应。
+- 交互式查询性能（Interactive Query Performance）：Hive LLAP 旨在提供低延迟的交互式查询体验。它通过对数据子集使用内存处理来实现，允许近乎实时的查询响应。
 
-- **动态工作负载管理（Dynamic Workload Management）**：Hive LLAP 采用动态工作负载管理，这意味着它可以在查询执行时高效地分配资源。这种灵活性对于处理来自多个用户的并发交互式查询至关重要。
+- 动态工作负载管理（Dynamic Workload Management）：Hive LLAP 采用动态工作负载管理，这意味着它可以在查询执行时高效地分配资源。这种灵活性对于处理来自多个用户的并发交互式查询至关重要。
 
-- **内存缓存（In-Memory Caching）**：LLAP 的一个显著特性是其能够将经常访问的数据缓存到内存中。这意味着重复查询所需的数据可以直接从内存提供，显著减少 I/O 操作并提高查询响应时间。
+- 内存缓存（In-Memory Caching）：LLAP 的一个显著特性是其能够将经常访问的数据缓存到内存中。这意味着重复查询所需的数据可以直接从内存提供，显著减少 I/O 操作并提高查询响应时间。
 
-- **增强的 Hive Tez 执行（Enhanced Hive Tez Execution）**：Hive LLAP 与 Apache Tez 执行引擎集成，进一步增强了其性能。Tez 以其对复杂有向无环图（DAG）的优化执行而闻名，这些 DAG 通常由高级 Hive 查询生成。
+- 增强的 Hive Tez 执行（Enhanced Hive Tez Execution）：Hive LLAP 与 Apache Tez 执行引擎集成，进一步增强了其性能。Tez 以其对复杂有向无环图（DAG）的优化执行而闻名，这些 DAG 通常由高级 Hive 查询生成。
 
-- **细粒度数据访问（Fine-Grained Data Access）**：使用 Hive LLAP，可以进行细粒度的数据访问。它仅读取特定查询所需的数据，避免了扫描整个数据集的需要，这对于大规模数据处理来说可能非常耗时。
+- 细粒度数据访问（Fine-Grained Data Access）：使用 Hive LLAP，可以进行细粒度的数据访问。它仅读取特定查询所需的数据，避免了扫描整个数据集的需要，这对于大规模数据处理来说可能非常耗时。
 
 ### Hive LLAP 的用例
 
 Hive LLAP 适用于低延迟查询至关重要的场景，例如：
 
-- **即席数据分析（Ad Hoc Data Analysis）**：需要交互式探索和分析数据的数据分析师和科学家可以从 Hive LLAP 的低延迟特性中受益。
-- **商业智能（BI）工具（Business Intelligence Tools）**：Hive LLAP 与需要快速查询响应以创建报告和仪表板的 BI 工具兼容。
-- **探索性数据分析（Exploratory Data Analysis）**：从事探索性数据分析的数据科学家和工程师，Hive LLAP 加速了假设检验和数据验证的过程。
-- **操作仪表板（Operational Dashboards）**：需要实时或近实时数据洞察的应用程序和仪表板可以利用 Hive LLAP 进行更快的更新。
-- **并发用户环境（Concurrent User Environments）**：多个用户运行并发查询的环境可以从 Hive LLAP 的动态资源分配中受益，确保所有用户都能获得高效的查询性能。
+- 即席数据分析（Ad Hoc Data Analysis）：需要交互式探索和分析数据的数据分析师和科学家可以从 Hive LLAP 的低延迟特性中受益。
+- 商业智能（BI）工具（Business Intelligence Tools）：Hive LLAP 与需要快速查询响应以创建报告和仪表板的 BI 工具兼容。
+- 探索性数据分析（Exploratory Data Analysis）：从事探索性数据分析的数据科学家和工程师，Hive LLAP 加速了假设检验和数据验证的过程。
+- 操作仪表板（Operational Dashboards）：需要实时或近实时数据洞察的应用程序和仪表板可以利用 Hive LLAP 进行更快的更新。
+- 并发用户环境（Concurrent User Environments）：多个用户运行并发查询的环境可以从 Hive LLAP 的动态资源分配中受益，确保所有用户都能获得高效的查询性能。
 
 ### 配置和优化
 
@@ -544,11 +544,11 @@ Hive UDF 是用户可以用 Java 或其他支持的编程语言开发的自定�
 
 Hive UDF 可以分为三种主要类型：
 
-- **标量 UDF（Scalar UDFs）**：这些 UDF 在单个输入行上操作，执行转换或计算。例如，你可以创建一个 UDF 来计算数字的平方根。
+- 标量 UDF（Scalar UDFs）：这些 UDF 在单个输入行上操作，执行转换或计算。例如，你可以创建一个 UDF 来计算数字的平方根。
 
-- **聚合 UDF（Aggregate UDFs）**：这些 UDF 在多行上工作并返回单个值，通常用于汇总任务。例如，创建一个 UDF 来计算一组值的平均值。
+- 聚合 UDF（Aggregate UDFs）：这些 UDF 在多行上工作并返回单个值，通常用于汇总任务。例如，创建一个 UDF 来计算一组值的平均值。
 
-- **通用 UDF（Generic UDFs）**：这些 UDF 提供更大的灵活性，因为它们可以接受和返回复杂数据类型。它们适用于广泛的用例，并允许用户实现自定义逻辑。
+- 通用 UDF（Generic UDFs）：这些 UDF 提供更大的灵活性，因为它们可以接受和返回复杂数据类型。它们适用于广泛的用例，并允许用户实现自定义逻辑。
 
 ### 创建和注册 Hive UDF
 
@@ -563,11 +563,11 @@ Hive UDF 可以分为三种主要类型：
 
 Hive UDF 有各种应用，包括但不限于：
 
-- **数据转换（Data Transformation）**：你可以创建 UDF 来在存储或分析之前清理、规范化或操作数据。
-- **自定义聚合（Custom Aggregations）**：当内置聚合函数不够用时，UDF 可以实现自定义聚合逻辑的开发。
-- **复杂数据解析（Complex Data Parsing）**：UDF 可用于从非结构化或半结构化数据中解析和提取特定信息。
-- **机器学习（Machine Learning）**：在 UDF 中实现自定义机器学习算法以进行高级分析。
-- **地理空间分析（Geospatial Analysis）**：开发用于地理空间操作的 UDF，如计算距离或执行基于位置的查询。
+- 数据转换（Data Transformation）：你可以创建 UDF 来在存储或分析之前清理、规范化或操作数据。
+- 自定义聚合（Custom Aggregations）：当内置聚合函数不够用时，UDF 可以实现自定义聚合逻辑的开发。
+- 复杂数据解析（Complex Data Parsing）：UDF 可用于从非结构化或半结构化数据中解析和提取特定信息。
+- 机器学习（Machine Learning）：在 UDF 中实现自定义机器学习算法以进行高级分析。
+- 地理空间分析（Geospatial Analysis）：开发用于地理空间操作的 UDF，如计算距离或执行基于位置的查询。
 
 总之，Hive UDF 是一个有价值的特性，通过允许用户创建根据其特定需求定制的自定义函数来扩展 Hive 的能力。它们对于在 Hive 查询中执行复杂操作、聚合和数据操作至关重要。
 
@@ -578,13 +578,13 @@ Hive UDF 有各种应用，包括但不限于：
 
 Hive 是 Hadoop 生态系统中的数据仓库和类 SQL 查询语言工具。它在 Hadoop 技术栈中占据重要位置，如下所示：
 
-- **存储层（Storage Layer）**：Hive 运行在 Hadoop 分布式文件系统（HDFS）或其他兼容的分布式存储系统上。它提供了一种结构化的方式来在这些存储系统中存储和组织数据。
+- 存储层（Storage Layer）：Hive 运行在 Hadoop 分布式文件系统（HDFS）或其他兼容的分布式存储系统上。它提供了一种结构化的方式来在这些存储系统中存储和组织数据。
 
-- **查询和数据处理层（Query and Data Processing Layer）**：Hive 允许用户使用称为 HiveQL（HQL）的类 SQL 语言查询和分析数据。它将 HiveQL 查询转换为一系列 MapReduce 或 Tez 作业进行数据处理。这种与 Hadoop 处理能力的集成使其处于数据处理层。
+- 查询和数据处理层（Query and Data Processing Layer）：Hive 允许用户使用称为 HiveQL（HQL）的类 SQL 语言查询和分析数据。它将 HiveQL 查询转换为一系列 MapReduce 或 Tez 作业进行数据处理。这种与 Hadoop 处理能力的集成使其处于数据处理层。
 
-- **数据仓库和分析（Data Warehousing and Analytics）**：Hive 通常用于数据仓库和分析。用户可以定义模式、表，并对大数据集执行 ETL（提取、转换、加载）操作。它提供了一种对大数据执行即席查询和分析的方法，使其成为数据分析师和商业智能任务的重要组成部分。
+- 数据仓库和分析（Data Warehousing and Analytics）：Hive 通常用于数据仓库和分析。用户可以定义模式、表，并对大数据集执行 ETL（提取、转换、加载）操作。它提供了一种对大数据执行即席查询和分析的方法，使其成为数据分析师和商业智能任务的重要组成部分。
 
-- **元数据管理（Metadata Management）**：Hive 包含一个 Metastore 来管理模式和表元数据。此 Metastore 在存储和维护 Hive 表定义方面也至关重要。
+- 元数据管理（Metadata Management）：Hive 包含一个 Metastore 来管理模式和表元数据。此 Metastore 在存储和维护 Hive 表定义方面也至关重要。
 
 总之，Hive 通过为大数据提供高级查询语言和结构化数据管理，在 Hadoop 生态系统中发挥着关键作用。它充当 Hadoop 存储层和处理层之间的桥梁，使其成为 Hadoop 技术栈中用于数据仓库、分析和查询的基础组件。
 
@@ -598,7 +598,7 @@ Hive 是 Hadoop 生态系统中的数据仓库和类 SQL 查询语言工具。�
 
 根据我们之前的设置，我们将修改步骤 6 和步骤 7，在 Docker 容器中下载和安装 Tez。
 
-**步骤 1：下载并解压 Tez 和 Apache Hive Tar 文件**
+步骤 1：下载并解压 Tez 和 Apache Hive Tar 文件
 
 在本节中，我们将使用以下版本的 Hadoop、Hive 和 Tez，这些是撰写本书时的最新兼容版本：
 
@@ -612,7 +612,7 @@ https://tez.apache.org/releases/apache-tez-0-10-2.html
 我们将从预构建的 Hive 二进制文件设置 Hive，可从以下地址下载：
 https://dlcdn.apache.org/hive/hive-4.0.0-alpha-2/apache-hive-4.0.0-alpha-2-bin.tar.gz
 
-**步骤 2：更新 bootstrap 脚本，设置 Tez 到 classpath，安装 MySQL 用于 HMS，复制 Hive 配置**
+步骤 2：更新 bootstrap 脚本，设置 Tez 到 classpath，安装 MySQL 用于 HMS，复制 Hive 配置
 
 我们将更新 `bootstrap.sh` 脚本以设置 Tez 环境变量并将 Tez 添加到 Hadoop classpath。
 
@@ -709,7 +709,7 @@ EXPOSE 9866
 EXPOSE 3306
 ```
 
-**步骤 3：构建 Docker 镜像、启动容器并登录到容器**
+步骤 3：构建 Docker 镜像、启动容器并登录到容器
 
 克隆本书的 GitHub 仓库，导航到第 4 章。
 
@@ -735,7 +735,7 @@ docker run --rm -t --name analytics-with-hadoop-hive --hostname localhost -P \
 docker exec -it analytics-with-hadoop-hive "/bin/bash"
 ```
 
-**步骤 4：启动 Beeline 并执行简单查询以验证设置**
+步骤 4：启动 Beeline 并执行简单查询以验证设置
 
 恭喜你运行了第一个 Hive 查询！
 
@@ -842,7 +842,7 @@ SELECT emp_name, emp_salary FROM employees WHERE emp_salary > 60000.0;
 
 ### 数据操作语言（DML）查询
 
-**使用 SELECT 插入数据**：
+使用 SELECT 插入数据：
 
 ```sql
 INSERT INTO TABLE employees SELECT 4, 'David', 72000.0;
@@ -900,7 +900,7 @@ TRUNCATE TABLE staff;
 
 - **Beeline**：为 Hive 提供命令行界面，以嵌入模式工作，类似于常规 CLI。此外，它可以通过 JDBC 连接到 HiveServer 2 进程。这种灵活性确保你可以以对你的特定需求最方便的方式访问 Hive。
 
-- **HWI（Hive Web Interface）**：HWI 提供了一个简单的 Web 界面，作为 CLI 的替代方案。当你想要与 Hive 交互而无需安装客户端软件时，它是一个有价值的选择。对于那些寻求更高级 Web 界面的人来说，Hue 是另一个选项，为 Hadoop 应用程序提供广泛的功能，包括运行 Hive 查询和浏览 Hive Metastore。
+- HWI（Hive Web Interface）：HWI 提供了一个简单的 Web 界面，作为 CLI 的替代方案。当你想要与 Hive 交互而无需安装客户端软件时，它是一个有价值的选择。对于那些寻求更高级 Web 界面的人来说，Hue 是另一个选项，为 Hadoop 应用程序提供广泛的功能，包括运行 Hive 查询和浏览 Hive Metastore。
 
 - **Jar 服务**：jar 服务的功能类似于 `hadoop jar`，提供了一种便捷的方式来运行 Java 应用程序。它在 classpath 中包含 Hadoop 和 Hive 类，使得执行与 Hive 集成的 Java 应用程序更加容易。
 
@@ -1014,10 +1014,10 @@ ALTER TABLE transactional_managed_table COMPACT 'MAJOR';
 
 正如我们所看到的，许多小 delta 文件被压缩为单个大的 base 文件。这提供了以下好处：
 
-- **提高查询性能（Improved Query Performance）**：将小文件合并为较大的文件可以显著提高查询性能。
-- **高效存储（Efficient Storage）**：压缩通过创建更优化的文件大小来减少存储开销。
-- **减少元数据开销（Reduced Metadata Overhead）**：更少的文件意味着更少的元数据开销，使其更易于管理。
-- **数据清理（Data Cleanup）**：在压缩期间启用自动清理有助于删除旧的和过时的数据，降低存储成本。
+- 提高查询性能（Improved Query Performance）：将小文件合并为较大的文件可以显著提高查询性能。
+- 高效存储（Efficient Storage）：压缩通过创建更优化的文件大小来减少存储开销。
+- 减少元数据开销（Reduced Metadata Overhead）：更少的文件意味着更少的元数据开销，使其更易于管理。
+- 数据清理（Data Cleanup）：在压缩期间启用自动清理有助于删除旧的和过时的数据，降低存储成本。
 
 ## 结论
 

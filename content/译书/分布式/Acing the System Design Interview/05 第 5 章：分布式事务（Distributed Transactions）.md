@@ -53,6 +53,7 @@ EDA 的替代方式，是一个服务直接向另一个服务发请求。不论�
 事件溯源并不绑定于某种特定数据源。它可以捕获多种来源的事件，例如用户交互、外部系统和内部系统。参见图 5.1，事件溯源包含：把实体的细粒度状态变化事件按顺序发布并持久化。这些事件会存放在日志中，而订阅者则按顺序处理这些日志事件，以确定该实体的当前状态。因此，发布者服务是通过事件日志，以异步方式与订阅者服务通信的。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Publisher["发布者"] --> Log["日志"]
     Log --> Subscriber["订阅者"]
@@ -76,6 +77,7 @@ flowchart LR
 图 5.2 展示了 CDC。一次单独变更，或一组变更，都可以作为单个事件发布到变更日志事件流中。这个事件流有多个消费者，每个消费者都对应某个服务/应用/数据库。每个消费者消费事件，再把它交给自己的下游服务处理。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     App["应用"] --> Stream["事件流"]
     Stream --> C1["消费者 1"]
@@ -96,6 +98,7 @@ CDC 能提供一致性，并且延迟低于事件溯源。每个请求都接近�
 图 5.3 展示了事务日志尾随模式。在 transaction log tailing 中，一个称为 transaction log miner 的进程会持续读取数据库事务日志，并把每次更新产出为一个事件。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Client["数据库客户端"] --> DB["数据库"]
     DB --> Log["日志文件"]
@@ -113,7 +116,7 @@ Transaction log miner 可能会生成重复事件。处理重复事件的一种�
 
 事件驱动架构（EDA）、事件溯源和 CDC 都是分布式系统中的相关概念，它们都用于把数据变化传播给感兴趣的消费者和下游服务。它们通过异步通信模式传播这些变化，从而解耦服务。在某些系统设计中，你甚至会同时使用事件溯源与 CDC。例如，在某个服务内部使用事件溯源，把数据变化记录为事件；同时使用 CDC，把这些事件传播给其他服务。它们在用途、粒度和事实来源等方面有所不同。表 5.1 讨论了这些差异。
 
-**表 5.1 事件溯源与变更数据捕获（CDC）的差异**
+表 5.1 事件溯源与变更数据捕获（CDC）的差异
 
 | | Event Sourcing | Change Data Capture (CDC) |
 |---|---|---|
@@ -126,6 +129,7 @@ Transaction log miner 可能会生成重复事件。处理重复事件的一种�
 事务监督器（transaction supervisor）是一个过程，用于确保事务要么成功完成，要么被补偿（compensated）。它可以实现为一个周期性批处理任务，或者无服务器函数。图 5.4 展示了事务监督器的一个例子。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     App1["应用 1"] --> App2["应用 2"]
     App1 --> DB["数据库"]
@@ -164,6 +168,7 @@ Saga 的一个重要使用场景是：只有当若干服务都满足特定要求
 图 5.5 展示了一个通过 choreography 预订旅游套餐的 Saga。在本章中，凡是图中出现 Kafka topic，表示“消费事件”的箭头方向，采用的是箭头从 topic 指向外部服务。而本书其他章节中，消费事件则通常画成箭头指向 topic。本章采用不同画法，是因为如果沿用其他章节的画法，这里的图会更难读。因为本章图示需要表现多个服务从多个 topic 消费，又向其他多个 topic 生产，采用当前箭头方向更清晰。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     BookingService["Booking Service"] --> BookingTopic["Booking Topic"]
     BookingTopic --> TicketService["Ticket Service"]
@@ -212,6 +217,7 @@ Orchestrator 是一个有限状态机（finite-state machine），它对事件�
 图 5.6 展示了一个通过 orchestration 预订旅游套餐的 Saga。成功预订的流程如下。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Orchestrator["Orchestrator"] --> BookingTopic["Booking Topic"]
     BookingTopic --> TicketService["Ticket Service"]
@@ -262,7 +268,7 @@ flowchart LR
 
 表 5.1 对比了 choreography 与 orchestration。我们应理解它们的差异与权衡，以判断某个具体系统设计更适合哪一种方式。最终选择在一定程度上可能是任意的，但理解了它们的差异，也就理解了选择某一方案时，我们究竟牺牲了什么、换来了什么。
 
-**表 5.1 Choreography Saga 与 Orchestration Saga 的对比**
+表 5.1 Choreography Saga 与 Orchestration Saga 的对比
 
 | Choreography | Orchestration |
 |---|---|

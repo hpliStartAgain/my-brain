@@ -96,7 +96,7 @@ Parser 这一层对外暴露的入口不止 `parsePlan` 一个，Spark 在 `Pars
 
 ### 2.3 从 Token 流到 ParserRuleContext
 
-语法分析的入口是 `SqlBaseParser` 的一条规则。`parsePlan` 走的是 `compoundOrSingleStatement`，`parseQuery` 走 `singleQuery`，`parseExpression` 走 `singleExpression`。Antlr4 生成的 Parser 用自顶向下的 LL(*) 算法在 Token 流上行走，产出的是**具体语法树（Concrete Syntax Tree，CST）**，树上每个节点是一个 `ParserRuleContext` 子类，例如 `QuerySpecificationContext`、`FromClauseContext`、`SelectClauseContext`。
+语法分析的入口是 `SqlBaseParser` 的一条规则。`parsePlan` 走的是 `compoundOrSingleStatement`，`parseQuery` 走 `singleQuery`，`parseExpression` 走 `singleExpression`。Antlr4 生成的 Parser 用自顶向下的 LL(*) 算法在 Token 流上行走，产出的是具体语法树（Concrete Syntax Tree，CST），树上每个节点是一个 `ParserRuleContext` 子类，例如 `QuerySpecificationContext`、`FromClauseContext`、`SelectClauseContext`。
 
 CST 与语法规则一一对应，紧贴文本，保留了几乎所有冗余信息：括号、逗号、`AS` 关键字都在树上。`ParserRuleContext` 提供了三样后面要用的东西：子节点列表（按规则里的出现顺序）、`getText`（把该子树覆盖的原文原样取出来）、以及起止 Token 的位置（`start`、`stop`），后者是错误定位与 `Origin` 的来源。
 
@@ -299,7 +299,7 @@ flowchart TD
 
 ### 4.4 几个流传甚广的错位说法
 
-对照源码，有几个说法需要修正。**TypeCoercion 不是一个独立批次**，它是挂在 `Resolution` 末尾的一组规则；把它当成批次会让人误以为类型推断独立于名字解析，实际上它完全依赖名字解析的结果。**Analyzer 没有 TableAliases 批次**，表别名的处理分散在关系解析与作用域建立里。**`Subquery` 批次只做 `UpdateOuterReferences`**，真正的子查询改写在优化器的 `RewriteSubquery` 批次里，不在分析阶段。**`HiveOnlyCheck`** 在 4.x 的批次列表里已经找不到，早期版本它排在首位，用于在非 Hive 会话里拒绝 Hive 专属命令。
+对照源码，有几个说法需要修正。TypeCoercion 不是一个独立批次，它是挂在 `Resolution` 末尾的一组规则；把它当成批次会让人误以为类型推断独立于名字解析，实际上它完全依赖名字解析的结果。Analyzer 没有 TableAliases 批次，表别名的处理分散在关系解析与作用域建立里。`Subquery` 批次只做 `UpdateOuterReferences`，真正的子查询改写在优化器的 `RewriteSubquery` 批次里，不在分析阶段。`HiveOnlyCheck` 在 4.x 的批次列表里已经找不到，早期版本它排在首位，用于在非 Hive 会话里拒绝 Hive 专属命令。
 
 这些错位说法有个共同起源：把不同版本、不同阶段的规则混在一张表里。Spark 的规则在版本间移动频繁，4.x 更是一次大重构，`ResolveReferences` 内部被拆成了 `resolver` 包里的一整套框架，包括 `NameScope`、`AttributeScopeStack`、`SubqueryScope` 等几十个类。读规则表时先确版本，比背规则名有用。
 

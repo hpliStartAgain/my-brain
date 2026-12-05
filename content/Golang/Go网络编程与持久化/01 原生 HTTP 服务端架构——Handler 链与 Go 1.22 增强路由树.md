@@ -40,7 +40,7 @@ func (f HandlerFunc) ServeHTTP(w ResponseWriter, r *Request) {
 }
 ```
 
-`HandlerFunc` 的作用，好比一个把普通函数「抬升」为接口实例的升格器——它本身没有任何逻辑，只是让一段符合签名的函数能够满足 `Handler` 接口，从而被 `http.Handle("/", ...)` 或 `mux.Handle("/api", ...)` 注册到路由表中。这种设计有一个微妙但重要的推论：**Go 中没有「路由」和「处理器」的类型区分**，一个 `Handler` 既可以是一个叶子节点（真正写响应），也可以是一个分发器（把请求转发给其他 Handler），这为中间件和子路由器提供了统一的类型基础。
+`HandlerFunc` 的作用，好比一个把普通函数「抬升」为接口实例的升格器——它本身没有任何逻辑，只是让一段符合签名的函数能够满足 `Handler` 接口，从而被 `http.Handle("/", ...)` 或 `mux.Handle("/api", ...)` 注册到路由表中。这种设计有一个微妙但重要的推论：Go 中没有「路由」和「处理器」的类型区分，一个 `Handler` 既可以是一个叶子节点（真正写响应），也可以是一个分发器（把请求转发给其他 Handler），这为中间件和子路由器提供了统一的类型基础。
 
 如果把 HTTP 服务端想象成一座大型医院的前台分诊系统，`Handler` 接口就是所有科室必须遵守的「接诊协议」——无论来的是什么病人，分诊台只要求每个科室能回答一个问题：「你能处理这个请求吗？能的话你接诊。」函数本身不会挂号，但通过 `HandlerFunc` 的适配器，它就能被纳入分诊台的排班表。
 
@@ -73,17 +73,17 @@ sequenceDiagram
 
 这段流程中有几个值得驻足的工程细节：
 
-**goroutine-per-connection 模型**。`Server` 在 Accept 到一条新连接后，会立即启动一个全新的 goroutine 来服务这条连接（上图中 `go c.serve(ctx)` 一行）。这个 goroutine 会持续存在，直到连接关闭——对于 HTTP/1.1 Keep-Alive 连接，同一个 goroutine 会循环读取该连接上发来的多个请求。这与 [[Golang/Go并发编程/12 Go 网络编程——netpoller 与 Goroutine-per-Connection]] 中描述的 netpoller 机制密切相关：goroutine 在等待 socket 可读时会被挂起（而非阻塞操作系统线程），这正是 Go 能轻松承载数万并发连接的基础。值得补充的是，这个 goroutine 的生命周期与连接的生命周期绑定，而不是与单个请求绑定——这意味着 handler 中的任何阻塞（譬如一个永不返回的 channel 读取）都会永久占用一条连接的资源，直到客户端或服务器的超时机制将其切断。
+goroutine-per-connection 模型。`Server` 在 Accept 到一条新连接后，会立即启动一个全新的 goroutine 来服务这条连接（上图中 `go c.serve(ctx)` 一行）。这个 goroutine 会持续存在，直到连接关闭——对于 HTTP/1.1 Keep-Alive 连接，同一个 goroutine 会循环读取该连接上发来的多个请求。这与 [[Golang/Go并发编程/12 Go 网络编程——netpoller 与 Goroutine-per-Connection]] 中描述的 netpoller 机制密切相关：goroutine 在等待 socket 可读时会被挂起（而非阻塞操作系统线程），这正是 Go 能轻松承载数万并发连接的基础。值得补充的是，这个 goroutine 的生命周期与连接的生命周期绑定，而不是与单个请求绑定——这意味着 handler 中的任何阻塞（譬如一个永不返回的 channel 读取）都会永久占用一条连接的资源，直到客户端或服务器的超时机制将其切断。
 
-**readRequest 的边界**。`readRequest` 负责从 TCP 字节流中解析出一个完整的 `*http.Request`，包括请求行（方法、URI、协议版本）、所有头部、以及一个惰性读取的 Body（`io.ReadCloser`）。Body 此时并未被读入内存——它只是一个连接到原始 socket 的读取器，业务代码在调用 `r.Body.Read()` 时才会真正触发网络 I/O。这一点对内存占用与请求处理时延都有直接影响：对于 POST 请求，如果业务代码决定不读取 Body（譬如一个鉴权中间件在验证失败后直接返回 401），它仍然有责任调用 `r.Body.Close()` 来释放底层连接资源，否则这条连接上的后续请求将无法被处理。标准库在 handler 返回后会尝试自动关闭 Body，但这种「延迟清理」在高并发场景下会积累大量待释放的资源，成为内存缓慢泄漏的隐蔽源头。
+readRequest 的边界。`readRequest` 负责从 TCP 字节流中解析出一个完整的 `*http.Request`，包括请求行（方法、URI、协议版本）、所有头部、以及一个惰性读取的 Body（`io.ReadCloser`）。Body 此时并未被读入内存——它只是一个连接到原始 socket 的读取器，业务代码在调用 `r.Body.Read()` 时才会真正触发网络 I/O。这一点对内存占用与请求处理时延都有直接影响：对于 POST 请求，如果业务代码决定不读取 Body（譬如一个鉴权中间件在验证失败后直接返回 401），它仍然有责任调用 `r.Body.Close()` 来释放底层连接资源，否则这条连接上的后续请求将无法被处理。标准库在 handler 返回后会尝试自动关闭 Body，但这种「延迟清理」在高并发场景下会积累大量待释放的资源，成为内存缓慢泄漏的隐蔽源头。
 
-**ServeMux 的分派发生在 readRequest 之后**。`Server` 在解析完请求后，会用请求的 `Host + Path` 去查询已注册的 `Handler`（默认是 `DefaultServeMux`，除非 `Server.Handler` 被显式设置）。匹配过程就是下文第 2 章的主题。如果 `Server.Handler` 为空且 `DefaultServeMux` 也没有注册任何模式，`Server` 会返回 404——这个默认行为在生产环境中常常需要被替换为一个自定义的「兜底 handler」，以返回更友好的错误页面或记录未匹配请求的日志。
+ServeMux 的分派发生在 readRequest 之后。`Server` 在解析完请求后，会用请求的 `Host + Path` 去查询已注册的 `Handler`（默认是 `DefaultServeMux`，除非 `Server.Handler` 被显式设置）。匹配过程就是下文第 2 章的主题。如果 `Server.Handler` 为空且 `DefaultServeMux` 也没有注册任何模式，`Server` 会返回 404——这个默认行为在生产环境中常常需要被替换为一个自定义的「兜底 handler」，以返回更友好的错误页面或记录未匹配请求的日志。
 
 ### 1.3 为什么不是更简单的模型
 
 不妨设想一种替代设计：让 `Handler` 的签名返回一个 `Response` 结构体，类似 `func(w, r) Response`。这样看起来更函数式、更纯粹。但这种设计会立即遇到几个难以回避的问题：
 
-其一，**响应可能是流式的**。一个 10 GB 的文件下载不可能先构造完整 Response 再一次性发送；它需要边读边写，而「边写」的语义只有在 `ResponseWriter` 这种可写流接口上才能表达。其二，**头部与状态的写入顺序是重要的**。`WriteHeader(404)` 必须在 Body 之前调用，否则 HTTP 协议不允许再追加头部——这种时序约束用「返回一个完整结构」的模型根本无法表达。其三，**中间件需要双向控制**。中间件既要在请求进入前修改上下文，又要在响应返回后记录指标，这要求 Handler 能在调用链中「包裹」ResponseWriter——而这种包裹只有在 Handler 是一个接受 `ResponseWriter` 参数的函数时才能做到。
+其一，**响应可能是流式的**。一个 10 GB 的文件下载不可能先构造完整 Response 再一次性发送；它需要边读边写，而「边写」的语义只有在 `ResponseWriter` 这种可写流接口上才能表达。其二，头部与状态的写入顺序是重要的。`WriteHeader(404)` 必须在 Body 之前调用，否则 HTTP 协议不允许再追加头部——这种时序约束用「返回一个完整结构」的模型根本无法表达。其三，**中间件需要双向控制**。中间件既要在请求进入前修改上下文，又要在响应返回后记录指标，这要求 Handler 能在调用链中「包裹」ResponseWriter——而这种包裹只有在 Handler 是一个接受 `ResponseWriter` 参数的函数时才能做到。
 
 由此可见，`Handler(ResponseWriter, *Request)` 这个看似原始的签名，实际上是同时承载了流式输出、状态时序控制与中间件组合能力的**最小充分设计**。它不是简单，而是精炼。
 
@@ -121,13 +121,13 @@ type Server struct {
 }
 ```
 
-**`ReadTimeout`** 控制从连接上读取完整请求（包括 Body）的最大时间。它的计时从连接被 Accept 开始，到 `readRequest` 完成 Body 读取为止。对于 POST 请求，如果客户端上传 Body 的速度极慢（即所谓的「慢速客户端攻击」，Slowloris 攻击的一种变体），`ReadTimeout` 会在超时后关闭连接，防止 handler goroutine 被无限期占用。一个常见的误解是 `ReadTimeout` 只覆盖请求头的读取——实际上它覆盖从 Accept 到 Body 读取完成的全过程，这意味着如果 Body 特别大且上传缓慢，整个读取过程必须在 `ReadTimeout` 内完成，否则连接会被切断。
+`ReadTimeout` 控制从连接上读取完整请求（包括 Body）的最大时间。它的计时从连接被 Accept 开始，到 `readRequest` 完成 Body 读取为止。对于 POST 请求，如果客户端上传 Body 的速度极慢（即所谓的「慢速客户端攻击」，Slowloris 攻击的一种变体），`ReadTimeout` 会在超时后关闭连接，防止 handler goroutine 被无限期占用。一个常见的误解是 `ReadTimeout` 只覆盖请求头的读取——实际上它覆盖从 Accept 到 Body 读取完成的全过程，这意味着如果 Body 特别大且上传缓慢，整个读取过程必须在 `ReadTimeout` 内完成，否则连接会被切断。
 
-**`WriteTimeout`** 控制从响应头部开始写入到 Body 写完的最大时间。对于流式响应（SSE、大文件下载），这个超时可能导致连接被意外切断——因为 `WriteTimeout` 的语义是「从第一次 Write 开始计时」，而不是「每次 Write 之间」的间隔。这是一个经常被误用的字段，对长连接场景应当谨慎设置，或者干脆不设置而依赖 handler 内部的超时控制。
+`WriteTimeout` 控制从响应头部开始写入到 Body 写完的最大时间。对于流式响应（SSE、大文件下载），这个超时可能导致连接被意外切断——因为 `WriteTimeout` 的语义是「从第一次 Write 开始计时」，而不是「每次 Write 之间」的间隔。这是一个经常被误用的字段，对长连接场景应当谨慎设置，或者干脆不设置而依赖 handler 内部的超时控制。
 
-**`IdleTimeout`** 是 HTTP/1.1 Keep-Alive 连接在空闲状态下保持打开的最长时间。它决定了连接池中闲置连接的存活窗口，设置过短会增加 TCP 握手的开销，设置过长会累积大量闲置连接占用文件描述符。在负载均衡器后的服务中，这个值应当与上游 LB 的超时协调——如果 LB 的空闲超时比服务的 `IdleTimeout` 长，LB 可能会向一条已经被服务端关闭的连接发送请求，导致 `connection reset by peer` 错误。一种稳健的做法是让服务的 `IdleTimeout` 略长于 LB 的超时（譬如 LB 60s，服务 65s），这样服务端永远不会在 LB 之前关闭连接，避免了这种「竞态关闭」的问题。
+`IdleTimeout` 是 HTTP/1.1 Keep-Alive 连接在空闲状态下保持打开的最长时间。它决定了连接池中闲置连接的存活窗口，设置过短会增加 TCP 握手的开销，设置过长会累积大量闲置连接占用文件描述符。在负载均衡器后的服务中，这个值应当与上游 LB 的超时协调——如果 LB 的空闲超时比服务的 `IdleTimeout` 长，LB 可能会向一条已经被服务端关闭的连接发送请求，导致 `connection reset by peer` 错误。一种稳健的做法是让服务的 `IdleTimeout` 略长于 LB 的超时（譬如 LB 60s，服务 65s），这样服务端永远不会在 LB 之前关闭连接，避免了这种「竞态关闭」的问题。
 
-**`ReadHeaderTimeout`** 是 Go 1.8 新增的字段，它只覆盖请求头部的读取时间，不包括 Body。当你需要为 Body 上传留出更长的时间（譬如文件上传接口）但又不想让慢速头部攻击耗尽资源时，这个字段比 `ReadTimeout` 更精确。在实践中，许多安全加固指南建议同时设置 `ReadHeaderTimeout`（较短，譬如 10s）和 `ReadTimeout`（较长，以适应 Body 上传），这种分层超时的思路与阶梯式防御的理念一脉相承。
+`ReadHeaderTimeout` 是 Go 1.8 新增的字段，它只覆盖请求头部的读取时间，不包括 Body。当你需要为 Body 上传留出更长的时间（譬如文件上传接口）但又不想让慢速头部攻击耗尽资源时，这个字段比 `ReadTimeout` 更精确。在实践中，许多安全加固指南建议同时设置 `ReadHeaderTimeout`（较短，譬如 10s）和 `ReadTimeout`（较长，以适应 Body 上传），这种分层超时的思路与阶梯式防御的理念一脉相承。
 
 ### 1.5 默认 Server 的陷阱
 
@@ -178,7 +178,7 @@ mux.HandleFunc("PUT /users/{id}", updateUser)
 mux.HandleFunc("DELETE /users/{id}", deleteUser)
 ```
 
-没有方法前缀的模式匹配所有方法（与 Go 1.21 行为一致）。这里有一个重要规则：**同一路径下，方法特定模式总是优先于方法通配模式**。当请求 `GET /users/42` 到来时，如果同时存在 `GET /users/{id}` 和 `/users/{id}` 两个注册，前者胜出，不论注册顺序。这一规则的设计意图是允许开发者为特定方法定义精确处理，同时用一个通配模式兜底处理其他方法（譬如返回 405 Method Not Allowed）。
+没有方法前缀的模式匹配所有方法（与 Go 1.21 行为一致）。这里有一个重要规则：同一路径下，方法特定模式总是优先于方法通配模式。当请求 `GET /users/42` 到来时，如果同时存在 `GET /users/{id}` 和 `/users/{id}` 两个注册，前者胜出，不论注册顺序。这一规则的设计意图是允许开发者为特定方法定义精确处理，同时用一个通配模式兜底处理其他方法（譬如返回 405 Method Not Allowed）。
 
 **路径通配符**。`{name}` 匹配到下一个斜杠或字符串结尾之间的任意非空字符串段，`{name...}`（带省略号）匹配包括斜杠在内的剩余路径：
 
@@ -212,12 +212,12 @@ mux.HandleFunc("/users{$}", usersRoot) // 只匹配 /users 这一个字符串
 
 `ServeMux` 在收到一个请求后，需要在所有已注册的模式中选出「最具体」的那一个。这个「最具体」的定义遵循一套确定的优先级规则，可以概括为：
 
-1. **方法特定模式优先于方法通配模式**（在其余条件相同时）。
-2. **固定路径优先于含通配符的路径**——`/users/list` 胜过 `/users/{id}`，因为前者是完全固定的字符串。
-3. **更长的固定前缀优先于较短的固定前缀**——`/users/recent/list` 胜过 `/users/`。
-4. **含通配符的模式中，通配符出现越晚、固定前缀越长的优先**——`/api/v1/users/{id}` 胜过 `/api/{version}/users/{id}`。
+1. 方法特定模式优先于方法通配模式（在其余条件相同时）。
+2. 固定路径优先于含通配符的路径——`/users/list` 胜过 `/users/{id}`，因为前者是完全固定的字符串。
+3. 更长的固定前缀优先于较短的固定前缀——`/users/recent/list` 胜过 `/users/`。
+4. 含通配符的模式中，通配符出现越晚、固定前缀越长的优先——`/api/v1/users/{id}` 胜过 `/api/{version}/users/{id}`。
 
-如果两个模式在优先级规则下「不可区分」（譬如都注册了 `GET /users/{id}`），`ServeMux` 会在**注册第二个模式时立即 panic**，而不是在运行时默默覆盖或随机选取。这个设计选择值得品味：它把配置错误从「运行时的不确定性」提前到了「启动时的必然失败」，与 Go 中「init 函数 panic 暴露初始化错误」的哲学一脉相承。
+如果两个模式在优先级规则下「不可区分」（譬如都注册了 `GET /users/{id}`），`ServeMux` 会在注册第二个模式时立即 panic，而不是在运行时默默覆盖或随机选取。这个设计选择值得品味：它把配置错误从「运行时的不确定性」提前到了「启动时的必然失败」，与 Go 中「init 函数 panic 暴露初始化错误」的哲学一脉相承。
 
 ```go
 mux.HandleFunc("GET /users/{id}", getUser)
@@ -226,7 +226,7 @@ mux.HandleFunc("GET /users/{uid}", getUserAlt) // panic: cannot register duplica
 
 可以用一个比喻来理解这套优先级算法：把每个模式想象成一块带镂空的模具，请求是一块要被打孔的钢板。模具的镂空越精确（固定字符越多、通配符越晚出现），它与钢板的吻合度就越高。如果两块模具在吻合度上完全相等，那说明设计图本身有矛盾——冲压机应当立即报警，而不是偷偷选一块凑合用。
 
-这种 panic 行为有一个容易被忽视的实践影响：**如果你的路由注册分布在多个包的 `init()` 函数中**（这在大型项目里并不罕见），模式冲突的 panic 可能在程序启动的早期阶段就发生，而堆栈信息只会指向标准库内部，不会直接指向冲突的注册位置。排查这类问题的有效手段是在启动日志中捕获 panic 的模式字符串，然后全局搜索该字符串定位注册位置。
+这种 panic 行为有一个容易被忽视的实践影响：如果你的路由注册分布在多个包的 `init()` 函数中（这在大型项目里并不罕见），模式冲突的 panic 可能在程序启动的早期阶段就发生，而堆栈信息只会指向标准库内部，不会直接指向冲突的注册位置。排查这类问题的有效手段是在启动日志中捕获 panic 的模式字符串，然后全局搜索该字符串定位注册位置。
 
 ### 2.4 与 Go 1.21 的行为差异
 
@@ -254,7 +254,7 @@ mux.HandleFunc("GET /users/{uid}", getUserAlt) // panic: cannot register duplica
 
 **没有路由分组与命名空间**。不能像 Gin 那样 `g := mux.Group("/api/v1")`，所有模式都是扁平注册的。对于大型 API，这意味着模式字符串会比较冗长，但同时也意味着路由表是全局可审计的——没有「某个分组下隐式应用了某个中间件」这种暗箱。在微服务架构中，路由分组通常对应着不同的业务域，而扁平注册恰好强制开发者直面「我的服务到底暴露了多少个端点」这个本不该被隐藏的问题。
 
-**性能上限低于 Radix Tree 路由器**。`ServeMux` 的匹配算法在最坏情况下是 O(n) 线性扫描所有注册模式（n 为模式数量），而基于 Radix Tree 的路由器（譬如 Gin、Chi 的底层实现）可以做到 O(k)（k 为路径段数，与路由总数无关）。当路由数量达到数千条时，这种差异会变得可测量；但对于绝大多数服务（路由数百条以内），`ServeMux` 的性能完全足够。一个经验性的量化参照：在 Go 1.22 的基准测试中，`ServeMux` 处理 100 条路由的匹配耗时约数百纳秒，而同场景下 Radix Tree 路由器约数十纳秒——差异在一个数量级内，但两者的绝对值都远小于一次数据库查询或网络调用的开销。因此，除非你的服务确实有数千条路由且对每一点延迟都高度敏感，否则性能不应当成为选择第三方路由器的决定性因素。
+性能上限低于 Radix Tree 路由器。`ServeMux` 的匹配算法在最坏情况下是 O(n) 线性扫描所有注册模式（n 为模式数量），而基于 Radix Tree 的路由器（譬如 Gin、Chi 的底层实现）可以做到 O(k)（k 为路径段数，与路由总数无关）。当路由数量达到数千条时，这种差异会变得可测量；但对于绝大多数服务（路由数百条以内），`ServeMux` 的性能完全足够。一个经验性的量化参照：在 Go 1.22 的基准测试中，`ServeMux` 处理 100 条路由的匹配耗时约数百纳秒，而同场景下 Radix Tree 路由器约数十纳秒——差异在一个数量级内，但两者的绝对值都远小于一次数据库查询或网络调用的开销。因此，除非你的服务确实有数千条路由且对每一点延迟都高度敏感，否则性能不应当成为选择第三方路由器的决定性因素。
 
 ---
 
@@ -280,7 +280,7 @@ type ResponseWriter interface {
 
 **Body 写入阶段**：`Write` 被调用，Body 数据被追加到 socket 缓冲区。此阶段中可以反复 `Write`，但不能再 `WriteHeader`。
 
-这里最关键也最反直觉的规则是：**`WriteHeader` 只能生效一次，第二次及之后的调用会被静默忽略**（标准库会向 stderr 写一条 `http: multiple response.WriteHeader calls` 日志，但不会返回错误给调用方）。结果是中间件中如果有任何「在 handler 执行之后再修改状态码」的尝试——譬如错误恢复中间件想在 panic 之后返回 500——都必须在 handler 调用之前确保头部尚未冻结，否则就会遇到「明明设置了 500，客户端收到的却是 200」的经典故障。
+这里最关键也最反直觉的规则是：`WriteHeader` 只能生效一次，第二次及之后的调用会被静默忽略（标准库会向 stderr 写一条 `http: multiple response.WriteHeader calls` 日志，但不会返回错误给调用方）。结果是中间件中如果有任何「在 handler 执行之后再修改状态码」的尝试——譬如错误恢复中间件想在 panic 之后返回 500——都必须在 handler 调用之前确保头部尚未冻结，否则就会遇到「明明设置了 500，客户端收到的却是 200」的经典故障。
 
 这种设计的根本原因是 HTTP 协议本身的约束：HTTP 响应是单向字节流，状态行与头部必须在 Body 之前完整发出，一旦 Body 的第一个字节落到 TCP 发送缓冲区，状态码就已经对客户端可见，无法再撤回。`ResponseWriter` 的状态机不过是这一协议事实的镜像。
 
@@ -300,9 +300,9 @@ func handler(w http.ResponseWriter, r *http.Request) {
 
 一种防御这种陷阱的工程实践是：在中间件中传入一个「可记录的 ResponseWriter 包装器」（response recorder），它在 `WriteHeader` 被调用时记住状态码，但暂不写入底层连接，而是等到 handler 返回后再决定是否真正发出。这种模式被称为「缓冲中间件」，它允许中间件在 handler 执行过程中修改状态码——代价是所有响应都被缓冲到内存中，直到 handler 返回。对于大响应体，这种缓冲可能导致显著的内存开销，因此通常只对需要错误恢复或响应改写的中间件使用。
 
-**Content-Length 的推断机制**同样值得理解。当 `Write` 被首次调用时，如果头部中尚未设置 `Content-Length` 且没有设置 `Transfer-Encoding: chunked`，标准库会对写入的字节进行缓冲（默认缓冲阈值约为 2 KB），试图在一次写入中推断出完整的响应长度：如果缓冲期内所有 Body 数据都已经到达，就自动计算长度并写入 `Content-Length` 头部；如果缓冲期内 Body 持续产生数据超过阈值，就放弃 `Content-Length`，转为 `Transfer-Encoding: chunked`。
+Content-Length 的推断机制同样值得理解。当 `Write` 被首次调用时，如果头部中尚未设置 `Content-Length` 且没有设置 `Transfer-Encoding: chunked`，标准库会对写入的字节进行缓冲（默认缓冲阈值约为 2 KB），试图在一次写入中推断出完整的响应长度：如果缓冲期内所有 Body 数据都已经到达，就自动计算长度并写入 `Content-Length` 头部；如果缓冲期内 Body 持续产生数据超过阈值，就放弃 `Content-Length`，转为 `Transfer-Encoding: chunked`。
 
-这个 2 KB 缓冲的存在有一个重要的实践意义：**对于小于 2 KB 的响应，即便业务代码没有显式设置 `Content-Length`，客户端仍然能收到正确的长度头**——这对那些不支持分块传输的老旧客户端（譬如某些嵌入式 HTTP 客户端）至关重要。但对于大于 2 KB 的响应，要么显式设置 `Content-Length`，要么接受分块传输——没有第三种选择。
+这个 2 KB 缓冲的存在有一个重要的实践意义：对于小于 2 KB 的响应，即便业务代码没有显式设置 `Content-Length`，客户端仍然能收到正确的长度头——这对那些不支持分块传输的老旧客户端（譬如某些嵌入式 HTTP 客户端）至关重要。但对于大于 2 KB 的响应，要么显式设置 `Content-Length`，要么接受分块传输——没有第三种选择。
 
 > [!info] Content-Length 推断的边界条件
 > 当响应同时设置了 `Content-Length` 和 `Transfer-Encoding: chunked` 时，HTTP/1.1 规范要求 `Transfer-Encoding` 优先（因为它是「逐跳」头部）。标准库在这种情况下会忽略 `Content-Length`。这是一个容易在代理场景中触发问题的细节：如果上游服务同时设置了两者，而你的代理没有正确处理，客户端可能收到不一致的长度信息。
@@ -342,11 +342,11 @@ func handler(w http.ResponseWriter, r *http.Request) {
 
 HTTP 状态码的选择看似简单，但在实践中却常常引发争议。几个容易混淆的场景值得说明：
 
-**204 No Content vs 200 OK with empty body**。两者在语义上有微妙差别：204 明确表示「响应不包含任何 Body」，客户端不应当期望有内容；200 with empty body 则表示「请求成功，响应 Body 恰好为空」。对于 REST API 的 DELETE 操作，204 是更符合惯例的选择；对于返回空数组的 GET 操作，200 with `[]` 更为恰当。
+204 No Content vs 200 OK with empty body。两者在语义上有微妙差别：204 明确表示「响应不包含任何 Body」，客户端不应当期望有内容；200 with empty body 则表示「请求成功，响应 Body 恰好为空」。对于 REST API 的 DELETE 操作，204 是更符合惯例的选择；对于返回空数组的 GET 操作，200 with `[]` 更为恰当。
 
-**301 Moved Permanently vs 308 Permanent Redirect**。两者都表示永久重定向，但 301 允许客户端将 POST 请求改为 GET（这是历史遗留行为），而 308 严格要求保持原始方法不变。对于 REST API，如果你的重定向需要保持 POST/PUT 等方法，应当使用 308 而非 301。
+301 Moved Permanently vs 308 Permanent Redirect。两者都表示永久重定向，但 301 允许客户端将 POST 请求改为 GET（这是历史遗留行为），而 308 严格要求保持原始方法不变。对于 REST API，如果你的重定向需要保持 POST/PUT 等方法，应当使用 308 而非 301。
 
-**500 Internal Server Error vs 502 Bad Gateway vs 503 Service Unavailable**。这三个状态码都表示服务端错误，但语义不同：500 表示本服务内部错误；502 表示本服务作为网关或代理时，从上游收到了无效响应；503 表示服务暂时不可用（通常伴随着 `Retry-After` 头部）。在微服务架构中，正确区分这三种状态码有助于上游服务做出更精确的重试与降级决策。
+500 Internal Server Error vs 502 Bad Gateway vs 503 Service Unavailable。这三个状态码都表示服务端错误，但语义不同：500 表示本服务内部错误；502 表示本服务作为网关或代理时，从上游收到了无效响应；503 表示服务暂时不可用（通常伴随着 `Retry-After` 头部）。在微服务架构中，正确区分这三种状态码有助于上游服务做出更精确的重试与降级决策。
 
 状态码的选择不仅是语义正确性的问题，也直接影响客户端的行为。许多 HTTP 客户端库（包括 `net/http` 的 `Transport`）会根据状态码决定是否自动重试、是否跟随重定向、以及是否向调用方返回错误。错误的状态码可能导致客户端做出不符合预期的决策——譬如用 500 代替 503 可能使客户端的重试机制无法正确触发退避策略，从而在服务过载时加剧问题。
 
@@ -381,7 +381,7 @@ pedia\r\n
 
 **隐式触发**：如前节所述，当 `Write` 产生的数据超过标准库的内部缓冲阈值，且没有设置 `Content-Length`，标准库会自动切换到 chunked 编码。这是最常见的路径，适合那些「不知道响应多大，但反正不小」的场景。隐式触发对业务代码完全透明——开发者不需要写任何额外代码，标准库会根据数据量自动选择最合适的传输编码。
 
-**显式流式写入与 `http.Flusher`**：如果需要在每次 `Write` 之后立即让数据抵达客户端（而不是等待缓冲区满或 handler 返回），就必须使用 `http.Flusher` 接口：
+显式流式写入与 `http.Flusher`：如果需要在每次 `Write` 之后立即让数据抵达客户端（而不是等待缓冲区满或 handler 返回），就必须使用 `http.Flusher` 接口：
 
 ```go
 func streamingHandler(w http.ResponseWriter, r *http.Request) {
@@ -405,7 +405,7 @@ func streamingHandler(w http.ResponseWriter, r *http.Request) {
 
 这段代码实现了一个简化版的 Server-Sent Events（SSE）端点。关键在 `flusher.Flush()` 这一调用——它会把 `bufio.Writer` 中已缓冲的所有数据强制写入底层 `net.Conn`，从而让客户端能立即收到。没有 `Flush()`，客户端可能要等到 4 KB 缓冲区满或者 handler 返回后才能看到数据。
 
-**并非所有 `ResponseWriter` 都实现了 `http.Flusher`**。标准的 `http.response` 实现了它，但如果 ResponseWriter 被中间件包装（譬如一个带缓冲的日志中间件），包装层可能没有暴露 `Flusher` 接口——这就是为什么类型断言 `w.(http.Flusher)` 的 ok-check 是必须的，而不是形式主义的防御代码。这个主题将在 [[02 HTTP 中间件模型与请求防御边界]] 中深入讨论。
+并非所有 `ResponseWriter` 都实现了 `http.Flusher`。标准的 `http.response` 实现了它，但如果 ResponseWriter 被中间件包装（譬如一个带缓冲的日志中间件），包装层可能没有暴露 `Flusher` 接口——这就是为什么类型断言 `w.(http.Flusher)` 的 ok-check 是必须的，而不是形式主义的防御代码。这个主题将在 [[02 HTTP 中间件模型与请求防御边界]] 中深入讨论。
 
 ### 4.3 Go 1.20 的 `http.NewResponseController`
 
@@ -422,7 +422,7 @@ rc := http.NewResponseController(w)
 err := rc.Flush()
 ```
 
-`ResponseController` 会沿着 ResponseWriter 的包装链向下查找，直到找到实现了 `Flusher`（或其他可选接口，譬如 `http.Hijacker`）的底层实现。这种设计的工程价值在于：**中间件可以在不破坏可选接口可达性的前提下透明地包裹 ResponseWriter**——这是中间件模型能正确工作的一个隐性前提。
+`ResponseController` 会沿着 ResponseWriter 的包装链向下查找，直到找到实现了 `Flusher`（或其他可选接口，譬如 `http.Hijacker`）的底层实现。这种设计的工程价值在于：中间件可以在不破坏可选接口可达性的前提下透明地包裹 ResponseWriter——这是中间件模型能正确工作的一个隐性前提。
 
 `ResponseController` 还提供 `SetReadDeadline` 和 `SetWriteDeadline` 方法，允许业务代码对底层连接设置 I/O 截止时间，这在流式长连接场景中用于实现超时控制非常有用。但要注意，这两个方法作用于底层 `net.Conn`，而不是 `ResponseWriter` 的缓冲层——它们控制的是操作系统级别的 socket 超时，与 `Server.WriteTimeout` 的应用层超时是两个不同的机制。
 
@@ -462,7 +462,7 @@ HTTP/2 从根本上改变了响应的传输机制。在 HTTP/1.1 中，chunked �
 
 `net/http` 提供了第一层的全部实现与第二层的基础实现（`ServeMux`）。当业务复杂度较低时，这个组合足够用；当需要复杂的中间件编排、路由分组、自动文档生成或高性能路径匹配时，第三方框架就在第二层介入，但仍然建立在 `net/http` 的传输层之上。
 
-这说明一个经常被忽视的事实：**无论使用 Gin、Echo 还是 Chi，`http.Server` 的 goroutine-per-connection 模型、`ResponseWriter` 的状态机、chunked 编码行为都与直接使用 `net/http` 时完全一致**。框架只替换了路由器，没有替换传输层。这也意味着，理解本文讨论的底层机制，对使用任何框架的开发者都有价值。
+这说明一个经常被忽视的事实：无论使用 Gin、Echo 还是 Chi，`http.Server` 的 goroutine-per-connection 模型、`ResponseWriter` 的状态机、chunked 编码行为都与直接使用 `net/http` 时完全一致。框架只替换了路由器，没有替换传输层。这也意味着，理解本文讨论的底层机制，对使用任何框架的开发者都有价值。
 
 一个直接的推论是：如果你在 Gin 中遇到了「响应被缓冲」、「状态码无法修改」、「流式输出不实时」这类问题，它们的根源不在 Gin，而在 `ResponseWriter` 的状态机——解决方案也应当在 `ResponseWriter` 的层面寻找，而不是试图在框架层面绕过。
 
@@ -470,7 +470,7 @@ HTTP/2 从根本上改变了响应的传输机制。在 HTTP/1.1 中，chunked �
 
 一个实用的决策框架：
 
-**选择原生 `ServeMux`（Go 1.22+）的场景**：路由数量在数百条以内；不需要复杂的中间件链（或者愿意手动组合）；团队成员对标准库更熟悉、对第三方依赖更谨慎；追求最小二进制体积与最长支持周期。在微服务架构中，大多数单一职责的服务都符合这些条件——它们的路由通常只有几十个端点，中间件需求有限（鉴权、日志、recover），标准库完全能胜任。
+选择原生 `ServeMux`（Go 1.22+）的场景：路由数量在数百条以内；不需要复杂的中间件链（或者愿意手动组合）；团队成员对标准库更熟悉、对第三方依赖更谨慎；追求最小二进制体积与最长支持周期。在微服务架构中，大多数单一职责的服务都符合这些条件——它们的路由通常只有几十个端点，中间件需求有限（鉴权、日志、recover），标准库完全能胜任。
 
 **选择第三方路由框架的场景**：路由数量庞大（数千条以上）且对匹配性能敏感；需要丰富的中间件生态（鉴权、限流、日志、指标、Panic 恢复等开箱即用）；需要路由分组与命名空间来组织大型 API；需要路径参数正则校验、自动 Swagger 文档生成等高级能力。在构建 API Gateway、BFF（Backend for Frontend）层或大型单体应用时，这些能力通常是必需的。
 
@@ -501,7 +501,7 @@ http.ListenAndServe(":8080", mux)
 
 **expvar 端点**。`expvar` 包提供了类似的自动注册机制，它在 `/debug/vars` 端点暴露程序的公开变量（通常是计数器、Gauge 等指标），格式为 JSON。这种机制在 Prometheus 普及之前是 Go 服务指标暴露的标准方式，现在仍然在一些遗留系统中使用。
 
-这两个包的存在体现了 `net/http` 的一个设计哲学：**运维能力应当是内建的，而不是外部附加的**。但这种内建能力的默认暴露也是一个需要谨慎处理的安全边界——它再次印证了本文的核心观点：理解 `ServeMux` 的注册机制与 `Server` 的配置边界，是正确构建生产级 Go HTTP 服务的基础。
+这两个包的存在体现了 `net/http` 的一个设计哲学：运维能力应当是内建的，而不是外部附加的。但这种内建能力的默认暴露也是一个需要谨慎处理的安全边界——它再次印证了本文的核心观点：理解 `ServeMux` 的注册机制与 `Server` 的配置边界，是正确构建生产级 Go HTTP 服务的基础。
 
 ### 5.4 不是终局的演进
 

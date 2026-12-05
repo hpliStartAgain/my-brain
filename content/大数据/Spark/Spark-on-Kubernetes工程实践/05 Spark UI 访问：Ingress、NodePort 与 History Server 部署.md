@@ -16,7 +16,7 @@ Spark UI 是诊断作业的第一现场，可它在 Kubernetes 上的可达性�
 
 文章口径为 Spark 4.3.0（2026-10-30 发布）、Kubernetes 1.37；内置 Ingress 一项牵涉上游与 Operator 两条线，凡涉及版本行为处，以对应版本文档与所部署的 Operator 版本为准。
 
-**关键词（Keywords）**: **EventLog**, **History Server**, **Ingress**, **NodePort**, **port-forward**, **driver-svc**, **proxyBase**, **X-Forwarded-Context**, **incomplete application**, headless Service
+关键词（Keywords）: **EventLog**, History Server, **Ingress**, **NodePort**, **port-forward**, **driver-svc**, **proxyBase**, X-Forwarded-Context, incomplete application, headless Service
 
 ---
 
@@ -45,7 +45,7 @@ Spark UI 是诊断作业的第一现场，可它在 Kubernetes 上的可达性�
 
 这一条的机制值得补一句。YARN 那个 `/proxy/<appId>/` 路径不只是一个转发规则，它还挂在一套已经跑通的认证链之后：请求先过 RM 的认证，再带着用户身份被代理到 AM，AM 侧的 Spark UI 才能在 Servlet 里看到一个 remote user，`spark.acls.enable` 才有判定的依据。K8s 的 Ingress 只做 HTTP 路由，它对"谁在请求"没有任何意见，于是身份这一环必须由入口之外的组件补上，否则 Spark 侧那一整套 ACL 配置只是在等一个永远不会到来的用户名。
 
-**K8s 把"入口"这件事从调度系统里摘了出去，交给了一层与 Spark 完全无关的基础设施**，而那一层对"Spark 应用"没有任何概念，只有 Pod、Service、Ingress 这些通用原语。后面所有方案，本质上都是在用通用原语重新拼出一个 Spark 能用的入口。
+K8s 把"入口"这件事从调度系统里摘了出去，交给了一层与 Spark 完全无关的基础设施，而那一层对"Spark 应用"没有任何概念，只有 Pod、Service、Ingress 这些通用原语。后面所有方案，本质上都是在用通用原语重新拼出一个 Spark 能用的入口。
 
 ### 1.3 UI 到底是什么东西
 
@@ -77,7 +77,7 @@ Spark UI 是诊断作业的第一现场，可它在 Kubernetes 上的可达性�
 
 面对"Spark UI 访问不了"这个笼统的抱怨，先把问题拆成两问，判断会清晰很多。第一问是看活作业还是看死作业：活作业的 UI 长在 Driver 进程里，入口方案解决的是"如何把 HTTP 请求送到某个 Pod 的 4040 端口"；死作业的 UI 已经不存在，只能靠 Event Log 重放，入口方案解决的是"如何把请求送到一台长期在线的 History Server"。第二问是看的人是谁：是提交者本人临时看一眼，是值班同学半夜排查，是平台要给全部业务线提供一个带登录的统一入口，还是监控系统要去拉 REST 接口——这四种身份对并发、认证与稳定性的要求完全不同。
 
-**先分"活作业/死作业"，再分"看的人是谁"**，这两问交叉出来的格子里，才放得下具体方案。跳过这一步直接问"Ingress 怎么配"，往往会得到一个能打开、但没人愿意用的入口。
+先分"活作业/死作业"，再分"看的人是谁"，这两问交叉出来的格子里，才放得下具体方案。跳过这一步直接问"Ingress 怎么配"，往往会得到一个能打开、但没人愿意用的入口。
 
 ### 2.2 四条流量路径
 
@@ -106,7 +106,7 @@ flowchart LR
     class C3,S3,C4,S4 svc
 ```
 
-图中的分叉点很直白：port-forward 绕过了 Service 这一层，NodePort 绕过了域名与路径这一层，Ingress 把两者都补上但要求 Service 精确选中目标 Pod，History Server 则把"目标"从 Pod 换成了一个进程。**入口方案的复杂度，基本等于你决定在链路上补几层抽象。**
+图中的分叉点很直白：port-forward 绕过了 Service 这一层，NodePort 绕过了域名与路径这一层，Ingress 把两者都补上但要求 Service 精确选中目标 Pod，History Server 则把"目标"从 Pod 换成了一个进程。入口方案的复杂度，基本等于你决定在链路上补几层抽象。
 
 严格说来 History Server 与前三种不在同一个分类里：前三种解决的是"活作业的 UI 有一条路可达"，第四种解决的是"死作业还剩下什么可看"。把它们画在一张图上，是因为很多平台最终会同时部署两套，而人的直觉容易把二者混为一谈——看到 Ingress 里有一条 `/history` 规则，就以为"UI 的事都办完了"。
 
@@ -165,11 +165,11 @@ sequenceDiagram
 
 ### 3.2 四条能力边界
 
-**port-forward 解决的是"一个人临时进去看一眼"，它从来不是入口。** 把它的边界列清楚，能省掉很多"为什么不能给业务方发个链接"的讨论。
+port-forward 解决的是"一个人临时进去看一眼"，它从来不是入口。 把它的边界列清楚，能省掉很多"为什么不能给业务方发个链接"的讨论。
 
 第一条边界是单人单会话。一条隧道服务一个本地端口，第二个人要看，就得自己再建一条；即便第一个人用 `--address 0.0.0.0` 把本地端口开放给同事，那也是把"共享"建立在某个人的笔记本或跳板机不关机的前提上。
 
-第二条边界是断线即失。网络抖动、跳板机会话超时、`kubectl` 进程被 Ctrl-C，隧道都会立刻消失，且没有任何重连或保活机制。**隧道断掉不会留下任何痕迹，这既是它的安全属性，也是它的运维负债**——安全，是因为不存在一个长期敞开的入口；负债，是因为排障过程可能在第 40 分钟被打断，而现场只剩一句"连接被重置"。
+第二条边界是断线即失。网络抖动、跳板机会话超时、`kubectl` 进程被 Ctrl-C，隧道都会立刻消失，且没有任何重连或保活机制。隧道断掉不会留下任何痕迹，这既是它的安全属性，也是它的运维负债——安全，是因为不存在一个长期敞开的入口；负债，是因为排障过程可能在第 40 分钟被打断，而现场只剩一句"连接被重置"。
 
 第三条边界是权限模型不同。能 `kubectl get pods` 不等于能 port-forward，后者需要 Pod 的 `portforward` 子资源权限；在只给了 `get/list/watch` 的只读角色下，这条隧道建不起来。反过来，能给出去 port-forward 权限，等价于给出去"能连到 Pod 任意端口"的能力，这个授权粒度值得在 RBAC 设计时单独想一想。
 
@@ -212,11 +212,11 @@ kubectl -n spark-prod port-forward svc/settle-nightly-xxxx-driver-svc 4040:4040
 
 NodePort 的思路极其直白：在每个节点上开一个 30000 到 32767 之间的端口，kube-proxy 把它 DNAT 到 Service 后面的 Pod。对使用者来说，只要拿到任意一个节点 IP 加上这个端口，就能进到 UI。
 
-问题出在"端口"这个资源的属性上。NodePort 的端口号是集群范围的，不是命名空间范围的：两个不同命名空间的 Service 不能声明同一个 nodePort。于是当平台上同时跑几十个作业、每个作业都想要一个自己的 UI 端口时，这份账本的管理责任就落到了人头上——谁申请过哪一段、哪个端口可以回收、某个已删除作业留下的 Service 是否还占着号码，全靠人工记录。**NodePort 把管理成本从"一个域名"转移到了"一片端口号"**，而端口号既不可读也不可记。
+问题出在"端口"这个资源的属性上。NodePort 的端口号是集群范围的，不是命名空间范围的：两个不同命名空间的 Service 不能声明同一个 nodePort。于是当平台上同时跑几十个作业、每个作业都想要一个自己的 UI 端口时，这份账本的管理责任就落到了人头上——谁申请过哪一段、哪个端口可以回收、某个已删除作业留下的 Service 是否还占着号码，全靠人工记录。NodePort 把管理成本从"一个域名"转移到了"一片端口号"，而端口号既不可读也不可记。
 
 ### 4.2 每台节点都成了一扇门
 
-第二个代价是暴露面。**NodePort 暴露的不是一个链接，而是集群所有节点 IP 上的同一个端口**——三十台节点就是三十个入口，任何一个节点的 IP 被扫到，这个 UI 就对外可达。企业网络里节点通常在内网，但"内网可达"本身就意味着任何一台被攻陷的跳板机、任何一个能连 VPN 的终端，都能把它翻出来。
+第二个代价是暴露面。NodePort 暴露的不是一个链接，而是集群所有节点 IP 上的同一个端口——三十台节点就是三十个入口，任何一个节点的 IP 被扫到，这个 UI 就对外可达。企业网络里节点通常在内网，但"内网可达"本身就意味着任何一台被攻陷的跳板机、任何一个能连 VPN 的终端，都能把它翻出来。
 
 与之相伴的是认证的缺位。NodePort 工作在四层，它没有 Host、没有路径、没有 Cookie 的概念，也就没有地方挂 SSO。想限制访问，只能用 NetworkPolicy 或安全组按源地址过滤，而这两种手段表达的都是"哪台机器能连"，不是"哪个人能看"。
 
@@ -249,7 +249,7 @@ spec:
       nodePort: 31040        # 集群级唯一，需要登记；不写则随机分配
 ```
 
-提交时还得让 Spark 把标签打对，并在作业结束后把 Service 一起清掉，否则端口账本会在几个月里悄悄漏掉几十个号码。**NodePort 的工程成本不在配置那几行 YAML，而在它引入了一份需要长期维护的端口分配表。**
+提交时还得让 Spark 把标签打对，并在作业结束后把 Service 一起清掉，否则端口账本会在几个月里悄悄漏掉几十个号码。NodePort 的工程成本不在配置那几行 YAML，而在它引入了一份需要长期维护的端口分配表。
 
 ### 4.4 它还剩下的位置
 
@@ -283,7 +283,7 @@ flowchart TD
 
 这两条虚线是整章的重点：前一条说明"前缀"这件事必须由代理告诉 Spark，后一条说明 Spark 会用这个前缀去拼页面里所有的链接。任何一条断掉，表现都是页面能打开、样式与链接全丢。
 
-**Ingress 方案的成败，九成取决于两件事：Service 选得准，前缀说得清。** 其余配置都是细枝末节。
+Ingress 方案的成败，九成取决于两件事：Service 选得准，前缀说得清。 其余配置都是细枝末节。
 
 ### 5.2 关键一：Service 必须指向那个 Driver Pod
 
@@ -309,7 +309,7 @@ Spark UI 的每个链接前都要带一个根路径。这个根路径由 `UIUtil
 
 表里第一行与第三行各自藏着一个坑，值得单独说。
 
-**`spark.ui.proxyBase` 不是 Spark 配置项，而是一个 JVM 系统属性。** 这一点从源码里看得很清楚：UI 只查 `System.getProperty`，而 `--conf` 写进去的东西落在 SparkConf 里，两者并不互通。旧笔记里常见的 `--conf spark.ui.proxyBase=/spark/xxx` 之所以在 YARN 上"看起来能用"，是因为 YARN 的 AM 会自己把这个属性设进 JVM；换到 K8s 上，这条路径不存在了。要让它生效，正确写法是通过 `spark.driver.extraJavaOptions` 传 `-D`（注意 `-D` 会对 Driver 的所有 Java 进程生效），或者干脆用环境变量那一行。
+`spark.ui.proxyBase` 不是 Spark 配置项，而是一个 JVM 系统属性。 这一点从源码里看得很清楚：UI 只查 `System.getProperty`，而 `--conf` 写进去的东西落在 SparkConf 里，两者并不互通。旧笔记里常见的 `--conf spark.ui.proxyBase=/spark/xxx` 之所以在 YARN 上"看起来能用"，是因为 YARN 的 AM 会自己把这个属性设进 JVM；换到 K8s 上，这条路径不存在了。要让它生效，正确写法是通过 `spark.driver.extraJavaOptions` 传 `-D`（注意 `-D` 会对 Driver 的所有 Java 进程生效），或者干脆用环境变量那一行。
 
 第三行的坑在头名上。Spark 读的是 `X-Forwarded-Context`，而 nginx Ingress 的 `nginx.ingress.kubernetes.io/x-forwarded-prefix` 注解注入的是 `X-Forwarded-Prefix`，两个名字看起来是一回事，但在 Spark 眼里后者不存在。这就解释了一类经典现象：注解配了、日志里能看到前缀、页面里的链接却仍然是根路径。要么在 `configuration-snippet` 里补一行 `proxy_set_header X-Forwarded-Context $x_forwarded_prefix;`，要么把前缀交给环境变量。
 
@@ -350,7 +350,7 @@ sequenceDiagram
 
 Spark UI 本身不依赖 WebSocket，也不依赖 SSE，它靠定时轮询 JSON。这意味着代理层最需要的不是"升级连接"，而是三件不起眼的小事：不要把轮询响应缓冲起来（压缩与缓冲叠加会让页面看起来"卡在上一秒"）、把读超时调到一个合理值、以及不要对 `/api/v1` 路径做激进缓存。
 
-真正需要考虑 WebSocket 与 SSE 的，是平台在同一入口后面挂的其它东西。若把 Spark Connect 的 gRPC 端口也塞进同一个 HTTP Ingress，会发现走不通——gRPC 需要 HTTP/2 端到端与专门的注解或后端协议声明；若平台自己做了日志流页面或事件推送，则要显式打开升级（`proxy-http-version`、`proxy-read-timeout`）并关掉响应缓冲。**把"UI 的入口"与"长连接的入口"当成两条入口来设计，比在一条规则上打补丁干净。**
+真正需要考虑 WebSocket 与 SSE 的，是平台在同一入口后面挂的其它东西。若把 Spark Connect 的 gRPC 端口也塞进同一个 HTTP Ingress，会发现走不通——gRPC 需要 HTTP/2 端到端与专门的注解或后端协议声明；若平台自己做了日志流页面或事件推送，则要显式打开升级（`proxy-http-version`、`proxy-read-timeout`）并关掉响应缓冲。把"UI 的入口"与"长连接的入口"当成两条入口来设计，比在一条规则上打补丁干净。
 
 ### 5.6 关键五：认证放在哪一层
 
@@ -358,7 +358,7 @@ Spark 自带一套 UI ACL：`spark.acls.enable`、`spark.ui.view.acls`、`spark.
 
 在 K8s 上这条限制会变得更尖锐。Driver Pod 以镜像里的默认 UID 运行，容器里没有"提交者"这个概念，于是 Spark 认定的"应用所有者"对所有作业都是同一个名字；通过 ACL 只放行 owner 的做法，实际上是把所有人的作业都放给了同一个身份，或者把所有人都挡在外面。再加上同一个命名空间里的作业共享同一套 Ingress 规则，按作业粒度做授权几乎无从下手。
 
-结论是：**认证必须在入口层完成，Spark 的 UI ACL 只负责"拿到身份之后怎么判"。** 可行的落地形态是让 Ingress Controller 前置一个 OIDC 代理（`auth-url` 一类注解），登录之后才允许访问 `/spark` 与 `/history` 前缀；授权粒度做到命名空间或路径前缀一级，同一命名空间内互相可见是这套结构默认接受的结果。要不要再细，取决于平台是否愿意为每个团队维护独立的入口与命名空间——这又是一处成本与隔离度的换算。
+结论是：认证必须在入口层完成，Spark 的 UI ACL 只负责"拿到身份之后怎么判"。 可行的落地形态是让 Ingress Controller 前置一个 OIDC 代理（`auth-url` 一类注解），登录之后才允许访问 `/spark` 与 `/history` 前缀；授权粒度做到命名空间或路径前缀一级，同一命名空间内互相可见是这套结构默认接受的结果。要不要再细，取决于平台是否愿意为每个团队维护独立的入口与命名空间——这又是一处成本与隔离度的换算。
 
 ### 5.7 一份可用的清单
 
@@ -429,9 +429,9 @@ spark-submit \
 
 ### 6.1 先给结论
 
-社区里流传着一种说法：Spark 提供了一族 `spark.kubernetes.ingress.*` 配置，配上 `ingressClassName`、`path`、`annotations`、`TLS` 就能让 Spark 自己把 Ingress 建出来。笔者在 4.3.0 的口径下核对了两处：一是 `running-on-kubernetes.html` 的配置表与整篇文档，二是上游 `resource-managers/kubernetes/core` 下的 `Config.scala`。**上游 4.3.0 的 `spark-submit` 里没有 `spark.kubernetes.ingress.*` 这一族配置**，全文检索 `ingress` 在这些文件里没有命中。
+社区里流传着一种说法：Spark 提供了一族 `spark.kubernetes.ingress.*` 配置，配上 `ingressClassName`、`path`、`annotations`、`TLS` 就能让 Spark 自己把 Ingress 建出来。笔者在 4.3.0 的口径下核对了两处：一是 `running-on-kubernetes.html` 的配置表与整篇文档，二是上游 `resource-managers/kubernetes/core` 下的 `Config.scala`。上游 4.3.0 的 `spark-submit` 里没有 `spark.kubernetes.ingress.*` 这一族配置，全文检索 `ingress` 在这些文件里没有命中。
 
-真正的 Ingress 能力出现在另一条线上：Apache Spark Kubernetes Operator。它有 SPARK-51347 这个议题，明确写着"用户普遍希望能通过 ingress 与 service 把 Driver 暴露给集群外，例如为了访问 Spark UI"；实现落在 `DriverServiceIngressSpec` 与 `DriverServiceIngressUtils`，CRD 字段是 `driverServiceIngressList`。换句话说，**能声明式建 Ingress 的是 Operator 的 CRD，而不是 `spark-submit` 的 `--conf`**。若你的平台用的是纯 `spark-submit`，这一段能力需要自己用脚本或控制器补。
+真正的 Ingress 能力出现在另一条线上：Apache Spark Kubernetes Operator。它有 SPARK-51347 这个议题，明确写着"用户普遍希望能通过 ingress 与 service 把 Driver 暴露给集群外，例如为了访问 Spark UI"；实现落在 `DriverServiceIngressSpec` 与 `DriverServiceIngressUtils`，CRD 字段是 `driverServiceIngressList`。换句话说，能声明式建 Ingress 的是 Operator 的 CRD，而不是 `spark-submit` 的 `--conf`。若你的平台用的是纯 `spark-submit`，这一段能力需要自己用脚本或控制器补。
 
 ### 6.2 上游真正提供的：Service 一族
 
@@ -447,7 +447,7 @@ spark-submit \
 | `spark.kubernetes.driver.service.publishNotReadyAddresses` | `false` | 让 Service 在 Pod 未就绪时就发布 DNS，便于配了就绪探针的 Driver 尽早被 executor 解析 | 4.3.0 |
 | `spark.kubernetes.ingress.*` | 不存在 | 上游没有这一族配置，需 Operator 或外部控制器 | 无 |
 
-表里最后一行是核实结论，不做延伸。前六行则透露了一个设计取向：Spark 关心的是"executor 怎么找到 Driver"、"作业结束时资源怎么收"，它把 Driver 当成集群内部的一个成员，而不是一个对外的服务。**Spark 给你的是服务发现，不是入口暴露**——把这句话记住，很多选型上的期待落差就能提前消掉。
+表里最后一行是核实结论，不做延伸。前六行则透露了一个设计取向：Spark 关心的是"executor 怎么找到 Driver"、"作业结束时资源怎么收"，它把 Driver 当成集群内部的一个成员，而不是一个对外的服务。Spark 给你的是服务发现，不是入口暴露——把这句话记住，很多选型上的期待落差就能提前消掉。
 
 既然没有内置的 Ingress，注解那两个配置项就有了新的用法。`spark.kubernetes.driver.service.annotation.[Name]` 可以把任意注解打到 Driver Service 上，于是"谁负责建 Ingress"这件事可以外包给集群里已有的控制器：外部 DNS 控制器看注解补记录，证书控制器看注解签证书，自研的小控制器看注解生成 Ingress 规则并在作业结束时回收。这条路不改变 Spark 的能力边界，但它把"每个作业手写一份 Ingress"的成本压到了"一次性的控制器开发"，在纯 `spark-submit` 的平台上相当实用。
 
@@ -528,7 +528,7 @@ spec:
 
 ### 6.5 版本口径与一处常见误传
 
-把这一章收成一句话：**能预知的是 Pod 名与标签，不能预知的是 Service 名**——上游如此，Operator 用"你声明名字"绕过了它。网上不少文章给出 `spark.kubernetes.driver.service.name` 这个配置项，声称可以固定 Service 名；笔者在上游 4.3.0 的 K8s 配置源码里没有找到这个键，Service 名的派生逻辑里也没有读取它的分支。这类写法是否在你的发行版或分支上被加过，只能以对应版本的文档与源码为准；把它写进标准模板之前，先在测试集群上 `kubectl get svc` 看一眼实际名字，是最省事的确认方式。
+把这一章收成一句话：能预知的是 Pod 名与标签，不能预知的是 Service 名——上游如此，Operator 用"你声明名字"绕过了它。网上不少文章给出 `spark.kubernetes.driver.service.name` 这个配置项，声称可以固定 Service 名；笔者在上游 4.3.0 的 K8s 配置源码里没有找到这个键，Service 名的派生逻辑里也没有读取它的分支。这类写法是否在你的发行版或分支上被加过，只能以对应版本的文档与源码为准；把它写进标准模板之前，先在测试集群上 `kubectl get svc` 看一眼实际名字，是最省事的确认方式。
 
 ---
 
@@ -538,7 +538,7 @@ spec:
 
 Driver 在运行期间，会把作业生命周期的每一件事以 JSON 事件的形式追加写进 Event Log：应用启动、Job 开始与结束、Stage 提交、Task 开始与结束（含各类指标）、Executor 增减、应用结束。History Server 读这些事件，按顺序重放，就能把当时的 UI 重新构建出来——Jobs、Stages、Tasks、SQL 这些页面都能还原。
 
-**Event Log 是一份事件流，而不是一段录像。** 这个区别决定了两件事：其一，UI 里能被还原的只是被记录过的事件，没写进事件的细节（譬如某些 Driver 侧的日志内容）不会凭空出现；其二，日志的大小与作业的事件密度成正比，一个跑了三天的流式作业可能产出几十 GB 的事件流，而重放它的代价会直接压到 History Server 上。
+Event Log 是一份事件流，而不是一段录像。 这个区别决定了两件事：其一，UI 里能被还原的只是被记录过的事件，没写进事件的细节（譬如某些 Driver 侧的日志内容）不会凭空出现；其二，日志的大小与作业的事件密度成正比，一个跑了三天的流式作业可能产出几十 GB 的事件流，而重放它的代价会直接压到 History Server 上。
 
 ### 7.2 从写入到读取的链路
 
@@ -584,7 +584,7 @@ flowchart LR
 | `spark.history.store.path` | 无 | 把重放结果缓存到本地磁盘 | 重启后不必全部重来 |
 | `spark.history.fs.cleaner.enabled` | `false` | 是否按时间与数量清理日志 | 与对象存储生命周期规则二选一 |
 
-第一行值得单独强调：`spark.eventLog.enabled` 默认是关的。这意味着一套没有显式配置 Event Log 的 Spark on K8s 平台，在作业结束的那一刻就永久失去了这个作业的全部过程证据——不是"不好查"，而是"没有"。**没有 Event Log，就没有事后。**
+第一行值得单独强调：`spark.eventLog.enabled` 默认是关的。这意味着一套没有显式配置 Event Log 的 Spark on K8s 平台，在作业结束的那一刻就永久失去了这个作业的全部过程证据——不是"不好查"，而是"没有"。没有 Event Log，就没有事后。
 
 存储选型上还有一处容易含混的地方：`spark.eventLog.dir` 接受的不只是 HDFS 与对象存储，也可以指向挂到 PVC 上的共享文件系统（NFS、CephFS 之类）。走 PVC 的好处是不必引入对象存储，延迟也更可预期；前提是那块文件系统支持多写者并发追加与目录列举的一致性，否则几十个 Driver 同写一个目录时，会出现彼此看不见对方文件的怪现象。单机路径只适合单机验证，多副本的 History Server 与它无缘。
 
@@ -639,11 +639,11 @@ spec:
 
 ### 7.5 只读语义与 incomplete application
 
-History Server 常被描述成"只读"，这个说法大体正确但不完全。它对存储的读取是只读的，但有两处会写：一是 `store.path` 指向的本地缓存，二是事件日志的压缩（compaction）。当设置了 `spark.history.fs.eventLog.rolling.maxFilesToRetain`，History Server 会把应用较早的分片合并成一份更小的日志，这个过程会丢弃部分事件——**compaction 是有损操作**，官方文档明确提示"压缩之后有些事件在 UI 上不再可见"，并建议开启前先确认会丢什么。
+History Server 常被描述成"只读"，这个说法大体正确但不完全。它对存储的读取是只读的，但有两处会写：一是 `store.path` 指向的本地缓存，二是事件日志的压缩（compaction）。当设置了 `spark.history.fs.eventLog.rolling.maxFilesToRetain`，History Server 会把应用较早的分片合并成一份更小的日志，这个过程会丢弃部分事件——compaction 是有损操作，官方文档明确提示"压缩之后有些事件在 UI 上不再可见"，并建议开启前先确认会丢什么。
 
 incomplete application 是另一个反复被问到的话题，机制可以拆成三层。
 
-第一层是判定方式。History Server 判断一个应用是否结束，不需要全量重放：它从文件尾部取 `spark.history.fs.endEventReparseChunkSize`（默认 1 MB）这么多字节，去找 `ApplicationEnd` 事件。找不到就记为未完成。**清单页比打开作业页便宜得多**，原因就在这里。
+第一层是判定方式。History Server 判断一个应用是否结束，不需要全量重放：它从文件尾部取 `spark.history.fs.endEventReparseChunkSize`（默认 1 MB）这么多字节，去找 `ApplicationEnd` 事件。找不到就记为未完成。清单页比打开作业页便宜得多，原因就在这里。
 
 第二层是收尾动作。作业正常结束时会对日志做一次改名，把它从"进行中"的形态转成最终形态。对象存储上的改名不是廉价操作，也可能失败；一旦失败，这个早已结束的作业就会永远留在未完成列表里。`spark.history.fs.inProgressOptimization.enabled` 默认开启，它让 History Server 维护一份进行中文件的清单以提高扫描效率，代价正是文档里那句提醒：某些完成应用可能因为改名失败而被列为进行中。
 
@@ -667,7 +667,7 @@ History Server 页面打不开、或者打开后转圈很久，排查顺序大�
 
 ### 8.1 "把 UI 暴露出去就等于可观测"
 
-**UI 是"看一次"的工具，不是"一直看"的监控。** 它没有历史聚合，没有告警，没有跨作业的对比视图，而且它的数据是拉取式的——没人打开页面时，页面上的一切指标都不会被记录。把 Ingress 配好、SSO 接上，解决的是"人能进去看"，与"系统能在没人看的时候告诉你出事了"是两件不同的事。
+UI 是"看一次"的工具，不是"一直看"的监控。 它没有历史聚合，没有告警，没有跨作业的对比视图，而且它的数据是拉取式的——没人打开页面时，页面上的一切指标都不会被记录。把 Ingress 配好、SSO 接上，解决的是"人能进去看"，与"系统能在没人看的时候告诉你出事了"是两件不同的事。
 
 更实际的副作用是它会被误用。一旦入口变得容易打开，值班流程里就会出现"先点开 UI 看看"的习惯，而 UI 首屏在有几十个 Stage 的作业上可能要等十几秒；真正该做的是把关键指标送进指标系统，在告警里带上下文，再让人带着线索去开 UI。
 
@@ -711,9 +711,15 @@ History Server 页面打不开、或者打开后转圈很久，排查顺序大�
 
 由此得到一条判断顺序：先分清要看活作业还是死作业；活作业再分清看的人是一个还是一群，一个人用隧道，一群人用 Ingress；只要涉及事后、涉及审计、涉及跨夜复盘，就必须先把 Event Log 与 History Server 立起来，再谈入口的形态。跳过顺序直接配 Ingress，最后往往要返工两次——一次补前缀，一次补历史。
 
-至于取舍，本文反复出现的几个两难都没有标准答案：port-forward 换来的是零暴露面，付出的是不可共享；NodePort 换来的是零依赖，付出的是端口账本与无认证的入口；Ingress 换来的是统一入口与统一认证，付出的是前缀、命名与代理细节的长期维护；集中式 History Server 换来的是省事，付出的是隔离。**入口可以外包，身份不能外包；UI 可以重建，事件不能重造。**
+至于取舍，本文反复出现的几个两难都没有标准答案：port-forward 换来的是零暴露面，付出的是不可共享；NodePort 换来的是零依赖，付出的是端口账本与无认证的入口；Ingress 换来的是统一入口与统一认证，付出的是前缀、命名与代理细节的长期维护；集中式 History Server 换来的是省事，付出的是隔离。入口可以外包，身份不能外包；UI 可以重建，事件不能重造。
 
 ---
+
+> [!info] 关联阅读
+> - [[大数据/Spark/Spark-on-Kubernetes工程实践/00 专栏导览|同专栏导览]]
+> - [[Linux/文件系统/00 专栏导览|Linux 文件系统]]
+> - [[Linux/网络协议栈与IO/00 专栏导览|Linux 网络协议栈]]
+> - [[Java/JVM/00 专栏导览|JVM 专栏]]
 
 ## 参考资料
 

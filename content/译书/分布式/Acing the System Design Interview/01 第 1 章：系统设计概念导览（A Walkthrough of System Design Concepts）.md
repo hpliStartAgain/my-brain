@@ -80,6 +80,7 @@ aliases: ["A Walkthrough of System Design Concepts", "系统设计概念导览"]
 > 关于为什么浏览器和后端服务之间需要一个前端服务，请参见 6.5.1 节和 6.5.2 节。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     subgraph C["客户端"]
         Browser["Browser"]
@@ -111,6 +112,7 @@ flowchart LR
 我们已经观察到流量的增长，并为这种情况做了准备。按照标准最佳实践，我们的服务是无状态的，因此我们可以配置多个完全相同的后端主机，并把每台主机放到世界不同区域的数据中心。参见图 1.2，当客户端通过域名 `beigel.com` 请求我们的后端时，我们使用 GeoDNS 将客户端导向距离它最近的数据中心。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TD
     Client["Client"] --> DNS["GeoDNS"]
     DNS --> US["US DC"]
@@ -129,6 +131,7 @@ flowchart TD
 参照图 1.3，接下来我们会部署一个 Redis 缓存服务，用于响应来自消费者应用的缓存请求。我们会选择一些流量很重的后端端点，让它们从缓存中提供数据。这样做为我们争取了一些时间，因为用户基数和请求负载还在继续增长。现在，系统还需要进一步扩展。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     subgraph C["客户端"]
         Browser["Browser"]
@@ -156,6 +159,7 @@ flowchart LR
 我们的浏览器应用此前一直托管一些对所有用户显示都相同、且不受用户输入影响的静态内容/文件，例如 JavaScript、CSS 库，以及一些图片和视频。我们原先把这些文件放在应用的源代码仓库中，用户会和应用其他内容一起从 Node.js 服务下载这些文件。参照图 1.4，我们决定使用第三方内容分发网络（CDN）来托管这些静态内容。我们选择并开通足够的 CDN 容量来托管这些文件，把文件上传到我们的 CDN 实例，重写代码以便从 CDN 的 URL 获取这些文件，并把这些文件从源代码仓库中移除。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     subgraph C["客户端"]
         Browser["Browser"]
@@ -182,7 +186,24 @@ flowchart LR
 
 参照图 1.5，CDN 会把静态文件的副本存放到世界各地的多个数据中心中，因此用户可以从那个能提供最低时延的数据中心下载这些文件。通常这会是地理上离用户最近的那个数据中心，不过如果最近的数据中心流量过大或出现局部故障，其他数据中心也可能更快。
 
-![图 1.5 CDN 对比示意图](images/chapter-001/page0042_img001.png)
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart LR
+    subgraph Before["未使用 CDN"]
+      U1["用户"] --> Origin["单一源站主机"]
+      U2["用户"] --> Origin
+      U3["用户"] --> Origin
+    end
+    subgraph After["使用 CDN"]
+      A1["用户"] --> E1["就近边缘节点"]
+      A2["用户"] --> E2["就近边缘节点"]
+      A3["用户"] --> E3["就近边缘节点"]
+      E1 --> O2["源站"]
+      E2 --> O2
+      E3 --> O2
+    end
+    Before --> After
+```
 
 *图 1.5 左图展示所有客户端都从同一个主机下载内容。右图展示客户端从 CDN 的多个主机下载内容。*
 
@@ -257,6 +278,7 @@ CD 和实验使新部署和新特性拥有较短的反馈周期。
 除了水平扩展之外，我们还通过功能分区，依据功能和地理位置把数据处理与请求分散到大量地理分布的主机上。我们已经把缓存、Node.js 服务、后端服务和数据库服务分别部署到了不同主机上；对其他服务我们也会这样做，把每个服务都放到其自身的地理分布式主机集群中。图 1.6 展示了我们为 Beigel 增加的共享服务。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     subgraph C["客户端"]
         Browser["Browser"]
@@ -310,6 +332,7 @@ API gateway 是一个反向代理，它会把客户端请求路由到相应的�
 我们的包含 API gateway 及其服务的初始架构如图 1.7 所示。发往某个服务的请求会先经过一个中心化 API gateway。API gateway 会执行上述所有功能，做 DNS 查询，然后再把请求转发给相关服务的某台主机。API gateway 本身还会调用 DNS、身份与访问控制管理、限流配置服务等其他服务。我们还会记录所有通过 API gateway 进行的配置变更。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Browser["Browser"] --> Node["Node.js"]
     Android["Android"] --> Backend["Backend"]
@@ -335,6 +358,7 @@ flowchart LR
 一种解决方案是使用 service mesh，也叫 sidecar 模式。第 6 章会进一步讨论 service mesh。图 1.8 展示了我们的 service mesh。我们可以使用 Istio 之类的 service mesh 框架。每个服务的每台主机都可以运行一个与主服务并列的 sidecar。我们使用 Kubernetes pod 来实现这一点。每个 pod 中既可以包含服务本身（一个容器），也可以包含 sidecar（另一个容器）。我们提供一个管理接口来配置策略，而这些配置可以被分发到所有 sidecar。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TB
     Admin["Administrator"] --> CP["Control plane"]
     CP --> Proxy1["Envoy proxy host (sidecar)"]

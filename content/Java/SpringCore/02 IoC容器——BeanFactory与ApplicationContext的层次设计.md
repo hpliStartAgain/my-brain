@@ -650,7 +650,7 @@ default Object getEarlyBeanReference(Object bean, String beanName) throws BeansE
 
 ### 5.3 @Async 为什么过不去
 
-异步代理由 `AsyncAnnotationBeanPostProcessor` 创建，它的继承链是 `AbstractBeanFactoryAwareAdvisingPostProcessor` → `AbstractAdvisingBeanPostProcessor`。这个基类确实实现了 `SmartInstantiationAwareBeanPostProcessor`，但**没有重写 `getEarlyBeanReference`**，只重写了 `postProcessAfterInitialization`：
+异步代理由 `AsyncAnnotationBeanPostProcessor` 创建，它的继承链是 `AbstractBeanFactoryAwareAdvisingPostProcessor` → `AbstractAdvisingBeanPostProcessor`。这个基类确实实现了 `SmartInstantiationAwareBeanPostProcessor`，但没有重写 `getEarlyBeanReference`，只重写了 `postProcessAfterInitialization`：
 
 ```java
 // AbstractAdvisingBeanPostProcessor（6.x，摘意）：实现了接口，却没重写提前引用

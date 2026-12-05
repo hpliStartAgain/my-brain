@@ -6,9 +6,9 @@ aliases: ["HS2 FD 泄漏", "Redis UDF 连接池泄漏"]
 keywords: [HiveServer2, JedisCluster, 文件描述符, UDF]
 ---
 
-**报告编号**: INC-2026012901    
-**报告日期**: 2026年1月30日  **故障时间**: 2026年1月29日 19:53 - 20:xx    
-**影响范围**: 生产环境 HiveServer2 服务完全不可用  **严重级别**: P0 - 重大生产事故  
+报告编号: INC-2026012901    
+报告日期: 2026年1月30日  故障时间: 2026年1月29日 19:53 - 20:xx    
+影响范围: 生产环境 HiveServer2 服务完全不可用  严重级别: P0 - 重大生产事故  
   
 ---  
   
@@ -33,12 +33,12 @@ keywords: [HiveServer2, JedisCluster, 文件描述符, UDF]
   
 ### 1.2 根本原因  
 
-  >[!FAIL] **自定义 UDF `com.example.adp.redis.AbstractRedisUDF` 存在严重的资源管理缺陷**：  
+  >[!FAIL] 自定义 UDF `com.example.adp.redis.AbstractRedisUDF` 存在严重的资源管理缺陷：  
   >
-  >1. **非单例连接池设计**: `redisClients` 被声明为**实例变量**而非静态变量  
-> 2. **编译期频繁实例化**: Hive 优化器在常量折叠/传播阶段会创建大量临时 UDF 实例  
-> 3. **连接池配置**: 每个实例创建连接池时设置 `MinIdle=5`，立即建立 5 个长连接  
-> 4. **资源无法回收**: UDF 临时实例被 GC 回收后，底层 TCP 连接未被正确关闭  
+  >1. 非单例连接池设计: `redisClients` 被声明为实例变量而非静态变量  
+> 2. 编译期频繁实例化: Hive 优化器在常量折叠/传播阶段会创建大量临时 UDF 实例  
+> 3. 连接池配置: 每个实例创建连接池时设置 `MinIdle=5`，立即建立 5 个长连接  
+> 4. 资源无法回收: UDF 临时实例被 GC 回收后，底层 TCP 连接未被正确关闭  
   
 ### 1.3 影响量化  
   
@@ -62,32 +62,32 @@ keywords: [HiveServer2, JedisCluster, 文件描述符, UDF]
   
 ### 3.1 UDF 执行位置：为什么是 HiveServer2 而非 MR/Tez NodeManager？  
   
-这是理解本次故障的**核心问题**。  
+这是理解本次故障的核心问题。  
 
-  **![[Pasted image 20260130143037.png]]**
+  ![[Pasted image 20260130143037.png]]
   
 #### 关键结论  
   
-**Redis 连接发生在 HiveServer2 而非 NodeManager 的原因**：  
+Redis 连接发生在 HiveServer2 而非 NodeManager 的原因：  
   
 | 阶段 | 执行位置 | 是否创建连接 | 说明 |  
 |------|----------|--------------|------|  
-| SQL 编译优化 | HiveServer2 | ✅ **是** | 常量求值时实例化 UDF 并调用 `evaluate()` |  
+| SQL 编译优化 | HiveServer2 | ✅ 是 | 常量求值时实例化 UDF 并调用 `evaluate()` |  
 | 任务执行 | NodeManager | ✅ 是 | 正常的 UDF 执行流程 |  
   
-问题在于：**编译阶段的 UDF 实例是临时的**，执行完常量求值后即被丢弃，但其创建的连接池和 TCP 连接并未释放。  
+问题在于：编译阶段的 UDF 实例是临时的，执行完常量求值后即被丢弃，但其创建的连接池和 TCP 连接并未释放。  
   
 ### 3.2 常量折叠 (Constant Folding) 机制  
   
 ![[Pasted image 20260130143137.png]]
   
-**常量折叠**是编译器优化技术，在编译期计算常量表达式的值。  
+常量折叠是编译器优化技术，在编译期计算常量表达式的值。  
   
-**触发条件**：  
+触发条件：  
 - 表达式的所有操作数都是编译期可确定的常量  
 - 表达式本身是确定性的（Deterministic）  
   
-**Hive 中的实现**：  
+Hive 中的实现：  
 - 由 `ConstantPropagateProcFactory` 类处理  
 - 在 `SemanticAnalyzer` 阶段执行  
   
@@ -95,9 +95,9 @@ keywords: [HiveServer2, JedisCluster, 文件描述符, UDF]
   
 ![[Pasted image 20260130143434.png]]
   
-**常量传播**将已知常量值传播到后续使用该变量的位置。  
+常量传播将已知常量值传播到后续使用该变量的位置。  
   
-**Hive 配置控制**：  
+Hive 配置控制：  
 ```sql  
 SET hive.optimize.constant.propagation = true;  -- 默认开启  
 ```  
@@ -114,7 +114,7 @@ SET hive.optimize.constant.propagation = true;  -- 默认开启
 2026-01-29T19:50:42 - Executing command: SELECT udf_redis_delivery(...)  
 ```  
   
-**问题链条**：  
+问题链条：  
   ![[Pasted image 20260130143556.png]]
   
 ---  
@@ -192,12 +192,12 @@ public abstract class AbstractRedisUDF extends GenericUDF {
   
 | 编号  | 缺陷描述                          | 严重程度   | 影响               |
 | --- | ----------------------------- | ------ | ---------------- |
-| D1  | `redisClients` 为实例变量而非静态变量    | **严重** | 每个 UDF 实例持有独立连接池 |
-| D2  | `initialize()` 每次创建新的 HashMap | **严重** | 无法复用现有连接         |
-| D3  | `synchronized` 仅锁实例级别         | **严重** | 多实例并发时无法防止重复创建   |
+| D1  | `redisClients` 为实例变量而非静态变量    | 严重 | 每个 UDF 实例持有独立连接池 |
+| D2  | `initialize()` 每次创建新的 HashMap | 严重 | 无法复用现有连接         |
+| D3  | `synchronized` 仅锁实例级别         | 严重 | 多实例并发时无法防止重复创建   |
 | D4  | `MinIdle=5` 设置过高              | 中等     | 加速 FD 耗尽         |
-| D5  | `close()` 依赖 GC 调用，不可靠        | **严重** | 连接无法确保释放         |
-| D6  | 无连接池复用/共享机制                   | **严重** | 每次查询创建新池         |
+| D5  | `close()` 依赖 GC 调用，不可靠        | 严重 | 连接无法确保释放         |
+| D6  | 无连接池复用/共享机制                   | 严重 | 每次查询创建新池         |
   
 ### 4.3 问题可视化  
   ![[Pasted image 20260130143703.png]]
@@ -219,10 +219,10 @@ public abstract class AbstractRedisUDF extends GenericUDF {
 | 1/27 | ~10 次 | ~10 个 | ~50 |  
 | 1/28 | ~8 次 | ~8 个 | ~40 |  
 | 1/29 | ~10 次 | ~10 个 | ~50 |  
-| **日均** | ~10 次 | ~10 个 | ~50 |  
-| **26天累计** | ~260 次 | ~260 个 | **~1,300** |  
+| 日均 | ~10 次 | ~10 个 | ~50 |  
+| 26天累计 | ~260 次 | ~260 个 | ~1,300 |  
   
-**注意**：实际泄漏量可能更高，原因：  
+注意：实际泄漏量可能更高，原因：  
 1. 常量传播优化可能多次实例化 UDF  
 2. 日志可能未记录所有实例化  
 3. JMX 显示 pool590+ 表明实际创建了更多实例  
@@ -231,7 +231,7 @@ public abstract class AbstractRedisUDF extends GenericUDF {
   
 ![[Pasted image 20260130143846.png]]
   
-**结论**：  
+结论：  
 - 过去因为有周期性重启（运维操作或其他原因），FD 定期被释放  
 - 1月3日到29日期间没有重启，给了泄漏足够的累积时间  
   
@@ -335,20 +335,20 @@ public abstract class AbstractRedisUDF extends GenericUDF {
   
 ### 6.4 部署步骤  
   
-1. **代码修复**  
+1. 代码修复  
    - 按照上述方案修改 `AbstractRedisUDF.java`  
    - 进行单元测试和集成测试  
   
-2. **重新打包**  
+2. 重新打包  
    ```bash  
    mvn clean package -DskipTests   # 生成新的 adp_udf-3.1.jar
    ```
-3. **灰度发布**  
+3. 灰度发布  
    - 先在测试环境验证  
    - 选择一个低流量 HS2 节点进行灰度  
    - 监控 FD 使用情况 72 小时  
   
-4. **全量发布**  
+4. 全量发布  
    - 滚动更新所有 HS2 节点  
    - 更新 Hive 函数注册  
   
@@ -372,18 +372,18 @@ public abstract class AbstractRedisUDF extends GenericUDF {
   
 ### 7.3 运维建议  
   
-1. **定期重启策略**（短期缓解）  
+1. 定期重启策略（短期缓解）  
    ```bash  
    # 建议每周重启一次 HS2（错峰）  
    0 3 * * 0 systemctl restart hive-server2  
    ```  
-2. **ulimit 调整**  
+2. ulimit 调整  
    ```bash  
    # /etc/security/limits.d/hive.conf  
    hive soft nofile 200000
    hive hard nofile 200000
    ```  
-3. **FD 使用监控脚本**  
+3. FD 使用监控脚本  
    ```bash  
    #!/bin/bash  
    # 每分钟检查 HS2 进程 FD 使用情况  

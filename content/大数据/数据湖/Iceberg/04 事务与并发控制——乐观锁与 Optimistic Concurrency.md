@@ -104,7 +104,7 @@ Tasks.foreach(ops)
 
 HMS 把表元数据存在关系库里，`metadata_location` 是 `TABLE_PARAMS` 里的一行参数。Iceberg 的 `HiveTableOperations` 提交流程是：先把新的 `metadata.json` 写到存储上，再读回 HMS 里的当前表参数与本地的基准路径比对一次，最后才做替换。替换有两条互斥的路径，选哪一条取决于表属性 `engine.hive.lock-enabled`（默认 `true`）。
 
-默认路径是加锁：取一把 HMS 表锁（`MetastoreLock`），持锁期间调 `alter_table` 改参数，串行化完全由这把锁提供，这时 `persistTable` 传下去的条件值是 `null`，不会再走条件更新。把 `engine.hive.lock-enabled` 关掉之后才改走另一条：调用 `alter_table` 时往 `EnvironmentContext` 里塞两个键——`expected_parameter_key=metadata_location` 与 `expected_parameter_value=<base 的路径>`，由 HMS 在自己的数据库事务里比对，不一致就拒绝。换句话说，**CAS 的判定发生在 HMS 的 RDBMS 事务内**，而不是 Iceberg 客户端，这是"原子性来自 catalog"最直白的一例。
+默认路径是加锁：取一把 HMS 表锁（`MetastoreLock`），持锁期间调 `alter_table` 改参数，串行化完全由这把锁提供，这时 `persistTable` 传下去的条件值是 `null`，不会再走条件更新。把 `engine.hive.lock-enabled` 关掉之后才改走另一条：调用 `alter_table` 时往 `EnvironmentContext` 里塞两个键——`expected_parameter_key=metadata_location` 与 `expected_parameter_value=<base 的路径>`，由 HMS 在自己的数据库事务里比对，不一致就拒绝。换句话说，CAS 的判定发生在 HMS 的 RDBMS 事务内，而不是 Iceberg 客户端，这是"原子性来自 catalog"最直白的一例。
 
 两条路径失败时抛出的消息不同，排障时区分得开：
 
@@ -170,7 +170,7 @@ Iceberg 官方文档对这一点的措辞很重："A Hadoop catalog ... can only
 - Hadoop 侧的条件创建由 HADOOP-19256 引入，落在 S3A 的 `createFile` 路径上，配置项是 `fs.s3a.create.conditional.enabled`，写侧选项是 `fs.option.create.conditional.overwrite`。它约束的是"新建文件"，不是"目录内改名"。
 - Iceberg 1.12 的 `HadoopTableOperations` 仍然只有 rename 一条路径，没有任何条件创建的调用；官方 AWS 文档也仍然写着"文件系统类 catalog 要保证原子性，需要给 HadoopCatalog 配 DynamoDB 锁管理器，因为 S3 不提供文件的写入互斥"。
 
-所以"对象存储的条件写救活了 HadoopCatalog"这句话，方向对，时态错。能力在存储层已经出现，甚至在 S3A 这一层已经可用，但 **Iceberg 的提交路径没有采用它**；今天在 S3 上跑 HadoopCatalog 多写者，仍然是那个会丢提交的组合。把这条判断写进选型材料时，最好连版本与路径一起写清，否则过一两年它会变成一句需要重新核实的断言。
+所以"对象存储的条件写救活了 HadoopCatalog"这句话，方向对，时态错。能力在存储层已经出现，甚至在 S3A 这一层已经可用，但 Iceberg 的提交路径没有采用它；今天在 S3 上跑 HadoopCatalog 多写者，仍然是那个会丢提交的组合。把这条判断写进选型材料时，最好连版本与路径一起写清，否则过一两年它会变成一句需要重新核实的断言。
 
 ### 2.6 三种实现的失败面
 
@@ -228,7 +228,7 @@ flowchart TD
 4. 基于刷新后的 `base` 造新的 `metadata.json`，把新快照加进去；
 5. 调 `ops.commit(base, updated)` 换指针。
 
-请注意第 2 步的位置：**校验在写 manifest list 之前**。这个顺序不是偶然，它意味着校验失败的提交连 manifest list 都不会写，留下的垃圾只有数据文件与 manifest；也意味着校验读的是最新元数据里的 manifest 文件，而不是写方本地缓存的任何快照列表。
+请注意第 2 步的位置：校验在写 manifest list 之前。这个顺序不是偶然，它意味着校验失败的提交连 manifest list 都不会写，留下的垃圾只有数据文件与 manifest；也意味着校验读的是最新元数据里的 manifest 文件，而不是写方本地缓存的任何快照列表。
 
 从成本上看，重试最贵的一步不是校验，而是第 3 步那份 manifest list。规范对此有一段常被引用的说明：新 manifest 里的文件条目把序号写成 `null`，读取时由 manifest list 里的序号继承；提交失败要重试时，序号需要重新分配，而"改序号只需重写 manifest list，manifest 本身可以复用"。这就是为什么 Iceberg 的追加写冲突成本通常远小于重写数据本身——重试时复用的是本次与 base 已有的 manifest，改的只是一份小的 list。
 
@@ -245,7 +245,7 @@ Iceberg 没有"读集"这个概念。Delta 那套模型里，事务要登记自�
 
 operation 集合的差别值得单独讲。`replace` 被排除在"新增文件"的判定之外，是因为 `rewrite_data_files` 这类操作会把小文件换成大文件、却不改变行集合——如果把它算成"并发追加"，那么只要 compaction 跑过一次，同分区的 `merge` 就再也提交不上去。但在"删除文件"的判定里，`replace` 又在名单内：compaction 删掉的旧文件如果落在我声明的范围内，我仍然会收到 `Found conflicting deleted files ...`。
 
-两侧的差别可以概括成一句话：**compaction 新增的文件不算冲突**，删掉的文件照样算。理由在语义里——新增的大文件里装的是老数据，不会让我漏处理任何行；被删掉的文件如果正是我读过或要动的，我的计算基础就没了。Delta 那套模型对后一种情况的处置是 `ConcurrentDeleteReadException`，机制不同，结论相近。
+两侧的差别可以概括成一句话：compaction 新增的文件不算冲突，删掉的文件照样算。理由在语义里——新增的大文件里装的是老数据，不会让我漏处理任何行；被删掉的文件如果正是我读过或要动的，我的计算基础就没了。Delta 那套模型对后一种情况的处置是 `ConcurrentDeleteReadException`，机制不同，结论相近。
 
 `startingSnapshotId` 的来源分两档：操作显式调用 `validateFromSnapshot(snapshotId)` 时用它，否则为 `null`，表示"沿祖先链一直查到表的第一个快照"。第二档看起来代价很高，但因为只读新增快照创建的 manifest，实际开销与"这段时间提交了多少次、每次产生几个 manifest"成正比，与表的文件总量无关。Spark 的 DataFrame overwrite 还提供 `validate-from-snapshot-id` 选项，文档特别提醒它"应当是任何读取之前那一刻的快照"，换句话说，写方自己要知道读是从哪一版开始的。
 
@@ -293,7 +293,7 @@ flowchart TD
     class C,D,E,F,P,Z q
 ```
 
-这张图也说明了判定的方向性：它问的是"**对方的变更有没有进入我的声明范围**"，而不是"我的读取有没有被对方破坏"。两者在追加密集的表上结论相同，在删除密集的表上差别很大——前者更宽（对方删了任何落在我范围内的文件都算），后者更窄（只关心我读过的文件）。
+这张图也说明了判定的方向性：它问的是"对方的变更有没有进入我的声明范围"，而不是"我的读取有没有被对方破坏"。两者在追加密集的表上结论相同，在删除密集的表上差别很大——前者更宽（对方删了任何落在我范围内的文件都算），后者更窄（只关心我读过的文件）。
 
 ### 3.4 append 与 append 为什么永远能合并
 

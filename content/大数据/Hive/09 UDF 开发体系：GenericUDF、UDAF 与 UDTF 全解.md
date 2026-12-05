@@ -35,7 +35,7 @@ aliases: []
 
 Hive 的类型系统建在 `TypeInfo` 上，而表达式树的每个节点在编译期就要有确定的类型，否则后续的隐式转换、比较运算、分区裁剪、join 键匹配全都无从谈起。UDF 的输出类型不能靠"跑一遍看看返回什么"来确定，所以 `GenericUDF.initialize` 被设计成一个**在编译期就会被调用的方法**：它接收实参的 ObjectInspector 数组，返回输出的 ObjectInspector。源码里这条路径很清楚，语义分析阶段构造函数表达式时，`ExprNodeGenericFuncDesc.newInstance` 会直接调用 `genericUDF.initializeAndFoldConstants(childrenOIs)` 并把返回的 OI 当作节点类型，见 `ql/src/java/org/apache/hadoop/hive/ql/plan/ExprNodeGenericFuncDesc.java` 的 `newInstance` 方法。
 
-这个设计带来第一个反直觉的后果：**UDF 的代码在编译期就在 HiveServer2 的 JVM 里跑过一次**。参数全是常量的函数会被折叠，折叠的含义就是拿常量去调 `evaluate`，把结果包成 `ConstantObjectInspector`；参数含列的函数走 `initialize` 但不折叠，可 `initialize` 里的静态块、连接池、正则编译照样执行。于是"UDF 只在执行器上跑"这个假设从一开始就不成立：HS2 里那份类加载与副作用，与 container 里那份是两套东西。
+这个设计带来第一个反直觉的后果：UDF 的代码在编译期就在 HiveServer2 的 JVM 里跑过一次。参数全是常量的函数会被折叠，折叠的含义就是拿常量去调 `evaluate`，把结果包成 `ConstantObjectInspector`；参数含列的函数走 `initialize` 但不折叠，可 `initialize` 里的静态块、连接池、正则编译照样执行。于是"UDF 只在执行器上跑"这个假设从一开始就不成立：HS2 里那份类加载与副作用，与 container 里那份是两套东西。
 
 第二个后果与错误定位有关。因为初始化发生在编译期，很多 UDF 的类型错误会在 `EXPLAIN` 阶段就抛出来，报错信息形如 `UDFArgumentTypeException: ... expected string`，位置指向 SQL 的那一行；而运行期才暴露的问题——比如容器里加载的 hive-exec 与编译期不是同一份——报错则离 SQL 很远，通常只剩一句 `Map operator initialization failed`。两类错误的取证方式完全不同，混在一起会浪费大量时间。
 
@@ -449,7 +449,7 @@ UDTF 的成本与输入行数不成正比，而与**输出行数**成正比。�
 
 `ADD JAR` 是 session 级操作。它把 jar 的 URI 加进当前 HiveServer2 session 的资源列表，只对这条连接后续的语句生效；换一条连接、换一个 HS2 实例，都要重新加。要让所有 session 都带上，只能改服务端配置 `hive.aux.jars.path`，代价是每个 HS2 实例都得配同一份路径、同一份文件，配置漂移会让同一个函数在不同实例上行为不同。Hive 另有一个 `hive.reloadable.aux.jars.path`，配合 `RELOAD` 命令可以在不重启 HS2 的前提下刷新插件 jar，这是升级 UDF 时少数不必滚动重启的路径。
 
-资源进入 session 之后，还要跟着作业走到每个 task。MapReduce 引擎把 jar 列表塞进 `tmpjars`，由每个 task 的 JVM 在启动时把它们挂到 classpath；Tez 引擎把资源作为 DAG 的本地化资源分发到每个 container，由 container 里的类加载器加载。两种方式的结果一样：**每个 container 都要为这个 UDF 类做一次字节码读取、验证、链接与静态初始化**。成本不线性于 jar 的大小，而线性于 container 数量乘以首次触达的类数量；一个 1 万 container 的作业，每个 container 首次加载一个 jar 的固定开销在几十毫秒量级（量级判断），按 CPU 时间累计就是分钟级，墙钟上则表现为整个作业的启动阶段被拉长——因为 container 是并行启动的，这笔账不会简单相加，但会均匀地摊到每个 container 的 headroom 里。jar 越大、依赖越深，这条成本越明显。
+资源进入 session 之后，还要跟着作业走到每个 task。MapReduce 引擎把 jar 列表塞进 `tmpjars`，由每个 task 的 JVM 在启动时把它们挂到 classpath；Tez 引擎把资源作为 DAG 的本地化资源分发到每个 container，由 container 里的类加载器加载。两种方式的结果一样：每个 container 都要为这个 UDF 类做一次字节码读取、验证、链接与静态初始化。成本不线性于 jar 的大小，而线性于 container 数量乘以首次触达的类数量；一个 1 万 container 的作业，每个 container 首次加载一个 jar 的固定开销在几十毫秒量级（量级判断），按 CPU 时间累计就是分钟级，墙钟上则表现为整个作业的启动阶段被拉长——因为 container 是并行启动的，这笔账不会简单相加，但会均匀地摊到每个 container 的 headroom 里。jar 越大、依赖越深，这条成本越明显。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -496,7 +496,7 @@ UDF 的 jar 编译时依赖 hive-exec 的类，运行时要与容器里那份 hi
 
 "UDF 阻断优化"这句话需要拆开看，四件事的结论并不一样。
 
-常量折叠并不被阻断，但门槛很高。父类的 `initializeAndFoldConstants` 只在四个条件同时满足时折叠：所有实参都是 `ConstantObjectInspector`、`getRequiredFiles()` 与 `getRequiredJars()` 都为空、`FunctionRegistry.isConsistentWithinQuery(this)` 为真、输出 OI 支持常量。参数含列的函数不满足第一条，自带资源的函数不满足第二条，标了 `@UDFType(deterministic = false)` 的函数不满足第三条。所以"把 UDF 当黑盒"更准确的说法是：**它只在参数全是字面量时被当作可计算的白盒，其余时候都是黑盒**。折叠发生在编译链路的哪一段、规则如何排序，见 [[03 SQL 编译全链路：从 HQL 到 Operator Tree]]；这套机制的副作用在第 9 章展开——折叠意味着编译期真的执行 `evaluate`。
+常量折叠并不被阻断，但门槛很高。父类的 `initializeAndFoldConstants` 只在四个条件同时满足时折叠：所有实参都是 `ConstantObjectInspector`、`getRequiredFiles()` 与 `getRequiredJars()` 都为空、`FunctionRegistry.isConsistentWithinQuery(this)` 为真、输出 OI 支持常量。参数含列的函数不满足第一条，自带资源的函数不满足第二条，标了 `@UDFType(deterministic = false)` 的函数不满足第三条。所以"把 UDF 当黑盒"更准确的说法是：它只在参数全是字面量时被当作可计算的白盒，其余时候都是黑盒。折叠发生在编译链路的哪一段、规则如何排序，见 [[03 SQL 编译全链路：从 HQL 到 Operator Tree]]；这套机制的副作用在第 9 章展开——折叠意味着编译期真的执行 `evaluate`。
 
 谓词下推只能停在扫描算子的上层。一个含 UDF 的过滤条件可以下推到 `TableScan`，由扫描算子逐行求值，从而在 join 之前把行数降下来；但它不会被翻译成 ORC 的 `SearchArgument` 或 Parquet 的 `FilterPredicate`，因为存储层的下推只认简单的列比较与逻辑组合。结果是 IO 一点没少：该读的 stripe、该解的页照样读，只是读完更早地把行丢掉。分区裁剪的损失更隐蔽：自定义 UDF 出现在分区谓词里时，走服务端 `getPartitionsByExpr` 的裁剪路径失效，`PartitionPruner` 会退回客户端逐个分区求值（源码里 `hasUserFunctions` 的分类就是这条分叉），分区表小时无感，百万分区的表上就是一次全量元数据拉取加本地求值。
 

@@ -10,7 +10,7 @@ aliases: []
 
 **摘要：**
 
-凌晨两点，`rm1` 的 JVM 被一段没有上限的重试逻辑把堆顶满，随后是十几秒的 Full GC，ZooKeeper 会话过期，选主锁节点消失，`rm2` 抢到锁成为新的 Active。二十分钟后集群看起来一切正常：网页能打开、`yarn node -list` 照常、新作业能提交。但那天晚上真正丢掉工作的作业，死因跟 RM 一点关系都没有——它的 AM 在切换后没能重新注册，被框架自己判了死刑。这个错位是本文的起点：**RM HA 只买"集群还能接活"**，跑着的应用死不死，由另外三件事决定。
+凌晨两点，`rm1` 的 JVM 被一段没有上限的重试逻辑把堆顶满，随后是十几秒的 Full GC，ZooKeeper 会话过期，选主锁节点消失，`rm2` 抢到锁成为新的 Active。二十分钟后集群看起来一切正常：网页能打开、`yarn node -list` 照常、新作业能提交。但那天晚上真正丢掉工作的作业，死因跟 RM 一点关系都没有——它的 AM 在切换后没能重新注册，被框架自己判了死刑。这个错位是本文的起点：RM HA 只买"集群还能接活"，跑着的应用死不死，由另外三件事决定。
 
 全文按四条线推进。第一条是选主与状态存储：ZooKeeper 用一把锁决定谁是 Active，用一组 znode 记住应用与 attempt 的状态，而这两件事只覆盖"账目"，不覆盖"进程"。第二条是切换之后 AM 的命运：旧 AM 收不到什么"重启命令"，它只是在下一次 `allocate` 上撞到一个 `ApplicationMasterNotRegisteredException`，然后要么重注册继续，要么被新 attempt 取代。第三条是 work-preserving restart 的四个前提，以及它在 RM 与 NM 两侧必须一致这个最容易踩的坑。第四条是重试语义：`yarn.resourcemanager.am.max-attempts` 的三层上限、attempt 编号的读法、MapReduce 能从 history 里捞回多少进度，以及 Spark 为什么全量重算。
 
@@ -66,7 +66,7 @@ ZooKeeper 判定会话过期，`rm1` 持有的临时节点被删除。`rm2` 监�
 
 官方文档里有一句话值得记住：在 Hadoop 2.4 之前，ResourceManager 是 YARN 集群的单点。HA 的引入方式是 Active/Standby 双机——任一时刻只有一个 Active，其余处于 Standby 等待接管，接管可以由管理员用 CLI 触发，也可以在开启自动故障转移后由内嵌的故障转移控制器触发。
 
-HDFS 的做法要多一层：除了 NameNode 主备，还要另起一个 `DFSZKFailoverController` 进程，由它去 ZooKeeper 抢锁、监控 NameNode 健康、必要时做隔离，细节见 [[大数据/Hadoop/HDFS/06 NameNode 高可用——QJM 协议与 Active-Standby 切换机制|NameNode HA]]。YARN 没有照抄这个结构，它把选主逻辑内嵌进 RM 进程：3.x 里对应的类是 `ActiveStandbyElectorBasedElectorService`，底层复用 Hadoop 公共库的 `ActiveStandbyElector`。**没有独立的 ZKFC 守护进程**，RM 自己既是候选人也是裁判。
+HDFS 的做法要多一层：除了 NameNode 主备，还要另起一个 `DFSZKFailoverController` 进程，由它去 ZooKeeper 抢锁、监控 NameNode 健康、必要时做隔离，细节见 [[大数据/Hadoop/HDFS/06 NameNode 高可用——QJM 协议与 Active-Standby 切换机制|NameNode HA]]。YARN 没有照抄这个结构，它把选主逻辑内嵌进 RM 进程：3.x 里对应的类是 `ActiveStandbyElectorBasedElectorService`，底层复用 Hadoop 公共库的 `ActiveStandbyElector`。没有独立的 ZKFC 守护进程，RM 自己既是候选人也是裁判。
 
 采用内嵌方式之后，选主的 znode 结构非常简单，全部落在 `yarn.resourcemanager.ha.automatic-failover.zk-base-path` 之下（默认 `/yarn-leader-election`）：
 
@@ -110,7 +110,7 @@ sequenceDiagram
 
 Active/Standby 架构最怕的不是切换慢，而是同时出现两个 Active。如果两个 RM 都认为自己是 Active，它们会各自把状态写进存储、各自给 NM 下发指令，最后状态存储里的记录取决于谁写得晚，集群就进入不可信状态。
 
-YARN 对这一点的处理方式是让状态存储本身成为单写者。`ZKRMStateStore` 在语义上只接受一个写入者，也就是持有选主锁的那个 RM，锁不在手里的 RM 即使进程还活着，写入也会失败；状态存储里另有一个 `RM_ZK_FENCING_LOCK` 节点承担隔离职责。官方文档把这件事说得很直白：只有 ZooKeeper 版的状态存储支持 fencing，因此**HA 集群必须用 ZK 状态存储**。
+YARN 对这一点的处理方式是让状态存储本身成为单写者。`ZKRMStateStore` 在语义上只接受一个写入者，也就是持有选主锁的那个 RM，锁不在手里的 RM 即使进程还活着，写入也会失败；状态存储里另有一个 `RM_ZK_FENCING_LOCK` 节点承担隔离职责。官方文档把这件事说得很直白：只有 ZooKeeper 版的状态存储支持 fencing，因此HA 集群必须用 ZK 状态存储。
 
 这也解释了一个常见的配置误解。有人在 HA 集群里配 `FileSystemRMStateStore`，看到两个 RM 都能正常启动、也都能切换，就认为可用。真实情况是：HDFS 版存储不提供 fencing，两个 RM 可能同时写同一个目录，切换过程中状态记录会互相覆盖，而被覆盖的那部分恰好是"谁在跑、跑到第几次 attempt"这类关键信息。这类故障不会立刻报错，只在某次切换后表现为"应用凭空多了几个 attempt"或"应用状态倒退"，极难排查。
 
@@ -285,7 +285,7 @@ work-preserving 要真正生效，四个前提必须同时成立。缺任何一�
 
 第一个前提是**状态存储可共享且能隔离**：`yarn.resourcemanager.recovery.enabled` 为 `true`，存储类是 `ZKRMStateStore`，两个 RM 连同一套 ZooKeeper。少了这条，切换后新 Active 手里没有应用记录，后面三步都无从谈起。
 
-第二个前提是**开关在 RM 与 NM 两侧一致**。`yarn.resourcemanager.work-preserving-recovery.enabled` 在 3.3.x 的默认值是 `true`（注意键名末尾是 `enabled` 而不是 `enable`，写错的那个键会被当成未知配置静默忽略），而 `yarn.resourcemanager.recovery.enabled` 默认是 `false`——**默认值的组合才是真相**：只开着 work-preserving 而没开 recovery，等于什么都没发生；两个都开、但 yarn-site.xml 只同步到了 RM 节点，NM 会按自己的默认或旧配置走清理分支。
+第二个前提是开关在 RM 与 NM 两侧一致。`yarn.resourcemanager.work-preserving-recovery.enabled` 在 3.3.x 的默认值是 `true`（注意键名末尾是 `enabled` 而不是 `enable`，写错的那个键会被当成未知配置静默忽略），而 `yarn.resourcemanager.recovery.enabled` 默认是 `false`——**默认值的组合才是真相**：只开着 work-preserving 而没开 recovery，等于什么都没发生；两个都开、但 yarn-site.xml 只同步到了 RM 节点，NM 会按自己的默认或旧配置走清理分支。
 
 第三个前提是**NM 与容器进程都还活着**。RM 切换不杀容器，但也不复活容器；如果故障本身把某台机器的 NM 与容器一起带走了，work-preserving 只能让 RM 的账重建得漂亮一点，不能把那台机器上的进程找回来。
 
@@ -534,7 +534,7 @@ HA 的验收不能只看"切换成功"，要把控制面与运行面分开验。
 | 集群水位 | `GET /ws/v1/cluster/metrics` 的 `activeNodes`、`appsRunning`、`containersPending` | 节点数与运行中的应用数回到切换前量级 | 计数器随 RM 重启归零，累计值不能与前值直接比较 |
 | 状态存储 | ZooKeeper 客户端数 `/rmstore/ZKRMStateRoot/RM_APP` 的子节点数，配合 RM 日志里的存储初始化行 | 子节点数与当前应用数同量级，日志无加载失败 | 只读检查，别在切换窗口里写 znode |
 
-第三行要单独说。Standby 的 Web 页面会自动重定向到 Active（除 About 页），所以在 Standby 上打开 8088 看到的其实是 Active 的界面——**页面能打开，不能证明这台 RM 是 Active**。负载均衡如果按"网页能否打开"探活，会把流量和探活都指向一个重定向端点，切换后依旧可用，故障后却无法定位。`/isActive` 返回 200 或 405 的语义是明确的，用它做探活才不会被重定向骗过。
+第三行要单独说。Standby 的 Web 页面会自动重定向到 Active（除 About 页），所以在 Standby 上打开 8088 看到的其实是 Active 的界面——页面能打开，不能证明这台 RM 是 Active。负载均衡如果按"网页能否打开"探活，会把流量和探活都指向一个重定向端点，切换后依旧可用，故障后却无法定位。`/isActive` 返回 200 或 405 的语义是明确的，用它做探活才不会被重定向骗过。
 
 集群水位这一行有一个容易忽略的坑：`/ws/v1/cluster/metrics` 里既有实时量也有累计计数器，RM 重启会把 `appsSubmitted`、`containersLaunched` 这类计数器清零，拿切换前的数值与切换后的数值直接相减，会得出"应用全丢了"的错误结论。判断恢复情况要盯 `activeNodes`、`appsRunning`、`containersPending` 这三个实时量，它们反映的是当下，不带历史。
 

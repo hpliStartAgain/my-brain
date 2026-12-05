@@ -426,7 +426,7 @@ boolean newSynchronization = (getTransactionSynchronization() != SYNCHRONIZATION
 return prepareTransactionStatus(definition, transaction, false, newSynchronization, debugEnabled, null);
 ```
 
-`newTransaction=false`、`transaction` 复用同一个事务对象、没有挂起资源。同步器虽然名义上开启，但 `newTransactionStatus` 里还有一层判断 `actualNewSynchronization = newSynchronization && !isSynchronizationActive()`——外层已经激活过，所以这里不会重复初始化。归到对象上，`REQUIRED` 的"加入"就是**复用同一个 `ConnectionHolder`**，不新建任何东西。
+`newTransaction=false`、`transaction` 复用同一个事务对象、没有挂起资源。同步器虽然名义上开启，但 `newTransactionStatus` 里还有一层判断 `actualNewSynchronization = newSynchronization && !isSynchronizationActive()`——外层已经激活过，所以这里不会重复初始化。归到对象上，`REQUIRED` 的"加入"就是复用同一个 `ConnectionHolder`，不新建任何东西。
 
 问题出在这个共享上。参与方失败时，回滚动作不能真的把连接回滚掉——那会把发起方也一起拖死——于是管理器退一步，只把连接标记为 rollback-only：
 
@@ -940,7 +940,7 @@ public void afterCompletion(int status) {
 
 第一个断点在 `determineTransactionManager`（2.3 节的解析顺序）。多数据源场景里，注解没写 qualifier、容器里又有两个 `TransactionManager` 时，解析会按类型找唯一候选；有 `@Primary` 就选它，没有就抛 `NoUniqueBeanDefinitionException`。所以这一类的两种表现差异极大：一种是启动期就炸，报"期望单个匹配但找到两个"，很好定位；另一种是两个数据源各配了管理器、其中一个标了 `@Primary`，注解没指定，于是每次都用主管理器开事务，而 SQL 发到了从数据源的 `JdbcTemplate` 上——事务确实开了，只是开在另一条连接上，从库的那条写入不在事务里。
 
-第二个断点在绑定的 key。`bindResource(obtainDataSource(), holder)` 用的是 `DataSource` 对象本身，所以"同一个事务"的前提是**同一个 `DataSource` 实例**。如果两个 `JdbcTemplate` 分别由包装过的 `DataSource`（譬如 `TransactionAwareDataSourceProxy`、`LazyConnectionDataSourceProxy`）创建，key 可能与管理器持有的那个不是同一个对象；Spring 用 `TransactionSynchronizationUtils.unwrapResourceIfNecessary` 处理常见包装，但自己 `new` 出来的包装类不在处理范围内。
+第二个断点在绑定的 key。`bindResource(obtainDataSource(), holder)` 用的是 `DataSource` 对象本身，所以"同一个事务"的前提是同一个 `DataSource` 实例。如果两个 `JdbcTemplate` 分别由包装过的 `DataSource`（譬如 `TransactionAwareDataSourceProxy`、`LazyConnectionDataSourceProxy`）创建，key 可能与管理器持有的那个不是同一个对象；Spring 用 `TransactionSynchronizationUtils.unwrapResourceIfNecessary` 处理常见包装，但自己 `new` 出来的包装类不在处理范围内。
 
 这一类的修法不是"加一个 `@Transactional`"，而是让管理器、数据源、DAO 三者指向同一个对象：注解上写管理器 bean 名，DAO 用对应的数据源，跨库操作就别指望一个本地事务兜住——那是分布式事务的题目。
 

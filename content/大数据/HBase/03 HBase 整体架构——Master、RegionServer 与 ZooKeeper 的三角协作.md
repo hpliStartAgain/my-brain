@@ -96,7 +96,7 @@ graph TB
 
 Master 的职责可以被压缩成一句话：所有需要"全局唯一决策"的操作都归它，所有需要"逐行搬运数据"的操作都不归它。
 
-具体展开是五类。**表的生命周期**：`createTable`、`deleteTable`、`truncateTable`、`modifyTable`（改列族属性）、`enableTable`/`disableTable`，这些操作要同时改动 `hbase:meta`、HDFS 目录与多个 RegionServer 的状态，属于典型的多方一致问题。**Region 的分配与迁移**：决定每个 Region 由哪台 RegionServer 服务，包括启动时的初始分配、RegionServer 故障后的重新分配、跨机器的迁移。**负载均衡**：周期性地计算出迁移计划，`hbase.balancer.period` 默认 300000 毫秒，也就是五分钟一轮。**`hbase:meta` 的维护**：`CatalogJanitor` 定期扫描 meta，清理已合并或已分裂的旧行，并报告空洞与重叠。**故障恢复的编排**：感知 RegionServer 下线之后，启动 WAL 分割与 Region 重分配。
+具体展开是五类。**表的生命周期**：`createTable`、`deleteTable`、`truncateTable`、`modifyTable`（改列族属性）、`enableTable`/`disableTable`，这些操作要同时改动 `hbase:meta`、HDFS 目录与多个 RegionServer 的状态，属于典型的多方一致问题。Region 的分配与迁移：决定每个 Region 由哪台 RegionServer 服务，包括启动时的初始分配、RegionServer 故障后的重新分配、跨机器的迁移。**负载均衡**：周期性地计算出迁移计划，`hbase.balancer.period` 默认 300000 毫秒，也就是五分钟一轮。`hbase:meta` 的维护：`CatalogJanitor` 定期扫描 meta，清理已合并或已分裂的旧行，并报告空洞与重叠。**故障恢复的编排**：感知 RegionServer 下线之后，启动 WAL 分割与 Region 重分配。
 
 判断一个操作要不要 Master，有个很省事的办法：问它是否会改变"某一行数据归谁管"。会，就归 Master；不会，就不归。`Put` 不改变归属，所以不归 Master；`splitRegion` 改变了两个女儿 Region 的归属，所以归 Master。
 
@@ -321,7 +321,7 @@ ZK 故障对 HBase 的影响分阶段，每阶段的判据与处置都不同；�
 
 严格按机制推演，答案是"可以，但窗口极短，实际不可依赖"。可以，是因为客户端读写走的是与 RegionServer 的直接连接，只要连接还在、缓存的位置还有效、目标 Region 没有被迁移，读写就不需要 ZK 参与。窗口极短，是因为 RegionServer 自己在 ZK 会话过期后会主动 abort，一旦 RS 退出，客户端的连接就断了，缓存再有效也没有对端可以发送。
 
-换句话说，ZK 挂了"HBase 全停"这件事，**执行者是 RS 的自杀逻辑**，而不是客户端的定位失败。这个区分在排查时很有用：如果你看到客户端在报定位错误但 RegionServer 进程都还在，那问题多半在 ZK 的读路径或者客户端配置；如果看到 RegionServer 成批退出，那才是会话过期的连锁反应。
+换句话说，ZK 挂了"HBase 全停"这件事，执行者是 RS 的自杀逻辑，而不是客户端的定位失败。这个区分在排查时很有用：如果你看到客户端在报定位错误但 RegionServer 进程都还在，那问题多半在 ZK 的读路径或者客户端配置；如果看到 RegionServer 成批退出，那才是会话过期的连锁反应。
 
 没有降级路径的根因在于一致性要求。Region 的归属必须全局唯一，任何一个时刻都不能有两台 RS 同时认为自己服务同一个 Region；这份"唯一性"需要一个所有参与者都认可的仲裁者，ZK 就是这个仲裁者。换成 etcd 或用 Raft 自建协调层的尝试改变的是技术栈，不是"必须有一个协调层"这个事实。
 

@@ -349,7 +349,7 @@ graph TD
 方式一跳过了 `TrafficMonitorHandler`（因为它在 `MyBusinessHandler` 之后，更靠近 tail），方式二经过了所有出站 Handler。如果你的 `TrafficMonitorHandler` 负责统计出站流量，方式一会导致流量统计不准确——响应数据没有被统计。
 
 > [!warning] 出站操作起点的选择规则
-> - **在业务 Handler 内发送响应**：用 `ctx.writeAndFlush()`（从当前位置向前传播，经过编码器、SSL 等）；
+> - 在业务 Handler 内发送响应：用 `ctx.writeAndFlush()`（从当前位置向前传播，经过编码器、SSL 等）；
 > - 在 Pipeline 外部（如定时任务）发送消息：用 `channel.writeAndFlush()`（从 tail 开始，经过所有出站 Handler）；
 > - 在某个 Handler 中需要绕过部分 Handler 直接发送：用 `ctx.pipeline().context(HandlerClass.class).writeAndFlush()`（指定起始位置）。
 
@@ -573,7 +573,7 @@ future.addListener(f -> {
 
 `ChannelPipeline` 支持在运行时动态添加、移除、替换 Handler，这个能力在某些场景下非常强大。
 
-**场景一：HTTP 升级 WebSocket。** WebSocket 握手是通过一个特殊的 HTTP 请求（Upgrade 请求）完成的。在握手成功之前，Pipeline 需要包含 HTTP 编解码器；握手成功之后，Pipeline 需要切换为 WebSocket 编解码器：
+场景一：HTTP 升级 WebSocket。 WebSocket 握手是通过一个特殊的 HTTP 请求（Upgrade 请求）完成的。在握手成功之前，Pipeline 需要包含 HTTP 编解码器；握手成功之后，Pipeline 需要切换为 WebSocket 编解码器：
 
 ```java
 public class WebSocketUpgradeHandler extends SimpleChannelInboundHandler<FullHttpRequest> {
@@ -677,6 +677,11 @@ Pipeline 的设计也反映了 Netty 对"可组合性"的追求。每个 Handler
 但可组合性也有代价——Handler 之间的隐式依赖（顺序、类型、状态）增加了配置的复杂度。一个错误的 Pipeline 配置可能导致消息类型不匹配（解码器输出的类型不是业务 Handler 期望的）、顺序错误（编码器在业务 Handler 之后导致 `ctx.write()` 不经过编码器）、状态丢失（动态移除 Handler 时缓冲区被丢弃）。这些代价是可组合性的固有挑战，Netty 通过 `ChannelInitializer` 的集中配置、文档约定、`@Sharable` 的显式声明等机制来缓解，但最终仍需要配置者对 Pipeline 的行为有清晰的理解。组合带来的灵活性并非免费，它把"正确"的责任从框架转交给了使用者的约定。
 
 ---
+
+> [!info] 关联阅读
+> - [[Java/Netty/00 专栏导览|同专栏导览]]
+> - [[Linux/网络协议栈与IO/00 专栏导览|Linux 网络协议栈]]
+> - [[Java/JVM/00 专栏导览|JVM 专栏]]
 
 ## 参考资料
 

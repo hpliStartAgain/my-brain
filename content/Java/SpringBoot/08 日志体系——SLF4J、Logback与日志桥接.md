@@ -34,7 +34,7 @@ JCL 的思路在单 ClassLoader 的普通应用里没问题，但它把"发现�
 
 JCL 与 SLF4J 都在解这道题，差别在"什么时候做决定"。JCL 把决定推迟到运行时，好处是同一个 jar 能适配任意环境，代价是决定过程本身引入了不确定性；SLF4J 把决定固定在构建期，好处是运行时零探测、行为完全由类路径决定，代价是类路径一旦被传递依赖污染，问题就只能在运行期以"日志消失"或"栈溢出"的形式暴露出来。
 
-后者听起来更糟，其实更好排查：类路径是静态的、可枚举的、能用 `mvn dependency:tree` 打印出来的，而类加载器在容器里的委派行为是动态的、依赖部署顺序的。**SLF4J 用"配置错误可枚举"换掉了"运行时行为不可预测"**，这笔交换是它胜出的根本原因。
+后者听起来更糟，其实更好排查：类路径是静态的、可枚举的、能用 `mvn dependency:tree` 打印出来的，而类加载器在容器里的委派行为是动态的、依赖部署顺序的。SLF4J 用"配置错误可枚举"换掉了"运行时行为不可预测"，这笔交换是它胜出的根本原因。
 
 分层之后，一个日志调用要穿过四段：
 
@@ -212,7 +212,7 @@ SLF4J(W): Ignoring binding found at [jar:file:/.../slf4j-log4j12-1.7.36.jar!/org
 
 `jul-to-slf4j` 是矩阵里唯一无法类替换的模块，也因此有三个特例值得单独展开。
 
-第一，它必须被安装。SLF4J 文档给的用法是调用 `SLF4JBridgeHandler.install()`。Spring Boot 替你做了一半：`LogbackLoggingSystem.beforeInitialize()` 里会检查两件事——`org.slf4j.bridge.SLF4JBridgeHandler` 这个类在不在类路径上，以及 JUL 根 Logger 当前的 Handler 数量是否为 0，或者是否为 1 且那一个是 `java.util.logging.ConsoleHandler`。两个条件都满足才会安装，同时把那个 `ConsoleHandler` 摘掉，避免同一条日志走两条路。也就是说，只要有人先装了自己的 JUL Handler（很多老 SDK 会这么做），**Boot 的桥接安装就会放弃**，此后 JUL 的日志不进 SLF4J，级别控制与格式统一都失效。这是"日志有两套格式"问题最常见的成因。
+第一，它必须被安装。SLF4J 文档给的用法是调用 `SLF4JBridgeHandler.install()`。Spring Boot 替你做了一半：`LogbackLoggingSystem.beforeInitialize()` 里会检查两件事——`org.slf4j.bridge.SLF4JBridgeHandler` 这个类在不在类路径上，以及 JUL 根 Logger 当前的 Handler 数量是否为 0，或者是否为 1 且那一个是 `java.util.logging.ConsoleHandler`。两个条件都满足才会安装，同时把那个 `ConsoleHandler` 摘掉，避免同一条日志走两条路。也就是说，只要有人先装了自己的 JUL Handler（很多老 SDK 会这么做），Boot 的桥接安装就会放弃，此后 JUL 的日志不进 SLF4J，级别控制与格式统一都失效。这是"日志有两套格式"问题最常见的成因。
 
 第二，安装只是入场券，代价在翻译。SLF4J 文档写得很直白：`jul-to-slf4j` 不走类替换，它必须先把 `LogRecord` 构造出来，无论对应的 SLF4J 级别是否开启；因此对**被禁用的日志语句**，翻译开销可以达到 60 倍，对已启用的语句也有可测量的额外开销。文档同时给出了解法：Logback 0.9.25 之后可以用 `LevelChangePropagator` 把级别变化同步给 JUL，让 JUL 自己在入口就挡住被禁用的记录。Boot 正是这么做的——`LogbackLoggingSystem.stopAndReset()` 在检测到桥接 Handler 已安装时，会往 `LoggerContext` 上挂一个 `setResetJUL(true)` 的 `LevelChangePropagator`。
 
@@ -319,7 +319,7 @@ Spring Boot 的日志初始化由 `LoggingApplicationListener` 承担，分两�
 4. 摘掉那个静音过滤器，此后日志正常输出；
 5. 调用 `initializeFinalLoggingLevels()`，绑定 `logging.group.*`，再把 `logging.level.*` 逐条 `setLogLevel`。
 
-第五步的位置决定了优先级：**`application.yml` 里的 `logging.level.*` 会覆盖 XML 里写的 `<root level="...">` 或 `<logger level="...">`**，因为级别设置发生在配置文件加载之后。有人把 XML 改了三遍没生效，问题就出在这一步——他的级别是在 yml 里被覆盖掉的。
+第五步的位置决定了优先级：`application.yml` 里的 `logging.level.*` 会覆盖 XML 里写的 `<root level="...">` 或 `<logger level="...">`，因为级别设置发生在配置文件加载之后。有人把 XML 改了三遍没生效，问题就出在这一步——他的级别是在 yml 里被覆盖掉的。
 
 第三件事的细节值得单独画出来，因为它是"日志配置为什么不生效"这类问题的总入口。
 
@@ -620,7 +620,7 @@ flowchart LR
 
 ### 6.4 代价二：把 OOM 变成静默丢日志
 
-异步日志更隐蔽的一面在进程边界上。队列是堆内的数据结构，每个排队的事件对象持有消息字符串、参数数组、MDC 快照、线程名、logger 名等引用。日志量暴涨时队列积压，积压的引用让这些对象无法回收，堆占用随之上升；一旦触发 OOM，JVM 退出，队列里所有尚未落盘的事件随进程一起消失——异步在这里做的其实是**把内存压力和日志完整性绑成同一件事**，而不是在保护可用性。
+异步日志更隐蔽的一面在进程边界上。队列是堆内的数据结构，每个排队的事件对象持有消息字符串、参数数组、MDC 快照、线程名、logger 名等引用。日志量暴涨时队列积压，积压的引用让这些对象无法回收，堆占用随之上升；一旦触发 OOM，JVM 退出，队列里所有尚未落盘的事件随进程一起消失——异步在这里做的其实是把内存压力和日志完整性绑成同一件事，而不是在保护可用性。
 
 关闭路径上也有一处固定的缺口。Boot 默认注册了日志关闭钩子（`logging.register-shutdown-hook=true`），`LogbackLoggingSystem` 的关闭处理器调用 `getLoggerContext().stop()`，进而触发 `AsyncAppender.stop()`：它会 `worker.join(maxFlushTime)`，若 Worker 在超时内没退出，就打印
 
@@ -686,7 +686,7 @@ log4j2.contextSelector=org.apache.logging.log4j.core.async.AsyncLoggerContextSel
 
 ### 7.1 参数化省掉的是什么
 
-`logger.debug("order {} for user {}", orderId, userId)` 与字符串拼接的差别经常被总结成"占位符避免了拼接"，这句话对，但不完整。我们不妨把它拆成两个动作看：实参求值发生在调用方，格式化发生在日志实现内部；**参数化日志延迟的是后者，不是前者**。
+`logger.debug("order {} for user {}", orderId, userId)` 与字符串拼接的差别经常被总结成"占位符避免了拼接"，这句话对，但不完整。我们不妨把它拆成两个动作看：实参求值发生在调用方，格式化发生在日志实现内部；参数化日志延迟的是后者，不是前者。
 
 ```java
 // 实参是两个 long 和一个 String，代价可忽略；格式化被推迟到确认需要时才执行
@@ -880,7 +880,7 @@ executor.execute(() -> {
 
 日志体系的复杂性没有消失，它只是被转移了。SLF4J 把"选哪个实现"从运行期转移到构建期，代价是依赖树必须可控；桥接把"改旧代码"转移到"改类路径"，代价是类路径必须成对地排除；异步 Appender 把"I/O 等待"转移到"内存队列"，代价是队列满时的两种坏选择；结构化日志把"采集端解析"转移到"产生端序列化"，代价是每条事件的编码开销与体积。
 
-把这几笔转移摆在一起，可以看到一条共同的方法论：每一次把复杂性从运行时推到配置期，都要求配置期本身是可验证的。类路径能用 `dependency:tree` 验证，滚动策略能用 status 输出验证，级别可以用启动日志第一行验证，队列深度可以自己加 Gauge 验证。**凡是不能验证的配置项，就等于不存在**——`totalSizeCap` 被忽略是这个论断最直白的例证。
+把这几笔转移摆在一起，可以看到一条共同的方法论：每一次把复杂性从运行时推到配置期，都要求配置期本身是可验证的。类路径能用 `dependency:tree` 验证，滚动策略能用 status 输出验证，级别可以用启动日志第一行验证，队列深度可以自己加 Gauge 验证。凡是不能验证的配置项，就等于不存在——`totalSizeCap` 被忽略是这个论断最直白的例证。
 
 因此生产上的日志配置不该当成一组"抄来的 XML"，而应当成一份契约：应用承诺产出什么形态的日志（行数级、字段、级别、脱敏），由谁保证它完整（`discardingThreshold`、`maxFlushTime`、滚动上限），以及不完整时如何被发现（对账、指标、status）。契约里的每一条都要有对应的验证手段，否则它只是文档里的一句话。
 

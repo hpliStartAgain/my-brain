@@ -246,7 +246,7 @@ public abstract class SimpleChannelInboundHandler<I> extends ChannelInboundHandl
 }
 ```
 
-**规则二：出站消息由 Netty 自动释放。** `channel.writeAndFlush(msg)` 后，Netty 在数据实际写入网络（或写失败）后会自动释放 `msg`。调用者不应该在 `writeAndFlush()` 之后再次释放，否则引用计数会变为负数，抛出 `IllegalReferenceCountException`。
+规则二：出站消息由 Netty 自动释放。 `channel.writeAndFlush(msg)` 后，Netty 在数据实际写入网络（或写失败）后会自动释放 `msg`。调用者不应该在 `writeAndFlush()` 之后再次释放，否则引用计数会变为负数，抛出 `IllegalReferenceCountException`。
 
 **规则三**：自己创建的 ByteBuf 自己负责释放。 如果在 Handler 中创建了 `ByteBuf` 但没有通过 `write()` 传出（譬如构建了响应但发送失败），必须手动释放：
 
@@ -521,7 +521,7 @@ graph LR
 
 **slice 零拷贝**：如前所述，`buf.slice(offset, length)` 返回的是原缓冲区某段内存的只读视图，不拷贝数据。在解析消息时，可以直接用 `slice` 引用原始字节数据中的某个字段，而不是将字段数据拷贝到新的 `ByteBuf`。譬如解析一个包含 header 和 payload 的消息，可以用 `slice` 分别引用 header 部分和 payload 部分，避免拷贝。
 
-**FileRegion（sendfile 系统调用）**：在 Netty 中，将文件内容发送给客户端时，可以使用 `DefaultFileRegion`，它封装了 JDK `FileChannel.transferTo()`，底层触发 Linux 的 `sendfile()` 系统调用，实现内核态的零拷贝文件传输——数据从文件直接传输到网卡，不经过用户态：
+FileRegion（sendfile 系统调用）：在 Netty 中，将文件内容发送给客户端时，可以使用 `DefaultFileRegion`，它封装了 JDK `FileChannel.transferTo()`，底层触发 Linux 的 `sendfile()` 系统调用，实现内核态的零拷贝文件传输——数据从文件直接传输到网卡，不经过用户态：
 
 ```java
 // 零拷贝文件发送
@@ -647,11 +647,11 @@ public void channelRead(ChannelHandlerContext ctx, Object msg) {
 ctx.fireChannelRead(msg);  // 往下传，不在这里释放
 ```
 
-**规范二：优先使用 SimpleChannelInboundHandler。** 在 Handler 只处理某种特定类型的消息时，继承 `SimpleChannelInboundHandler`，自动处理引用计数。
+规范二：优先使用 SimpleChannelInboundHandler。 在 Handler 只处理某种特定类型的消息时，继承 `SimpleChannelInboundHandler`，自动处理引用计数。
 
-**规范三：writeAndFlush 之后不要再 release。** `writeAndFlush` 会在写完后自动释放 `ByteBuf`，再次 `release` 会导致引用计数为负。
+规范三：writeAndFlush 之后不要再 release。 `writeAndFlush` 会在写完后自动释放 `ByteBuf`，再次 `release` 会导致引用计数为负。
 
-**规范四：slice/duplicate 后，传出范围前先 retain。** 派生缓冲区共享原缓冲区的引用计数但不会自动 `retain`，跨作用域传递前必须显式 `retain`。
+规范四：slice/duplicate 后，传出范围前先 retain。 派生缓冲区共享原缓冲区的引用计数但不会自动 `retain`，跨作用域传递前必须显式 `retain`。
 
 **规范五**：异常路径同样需要释放。 在 try-catch 中，异常发生时如果 `ByteBuf` 还没传出，必须手动释放。
 

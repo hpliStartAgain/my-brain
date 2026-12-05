@@ -20,7 +20,7 @@ Spring Boot 最出名的承诺是"引入一个 starter，对应的组件就能�
 
 设想一个订单服务，它要连 Redis 做购物车缓存，要序列化 `LocalDateTime`，还要一个数据源。在没有自动装配的年代，这三件事各对应一段配置：`RedisConnectionFactory` 与 `RedisTemplate` 的构造、`ObjectMapper` 上挂 `JavaTimeModule`、`DataSource` 与连接池参数的装配。这段配置会在十个工程里被复制十遍，复制之后开始各自漂移——一个工程给连接池配了超时，另一个没配；一个用 Lettuce，另一个换了 Jedis。漂移之后，任何一次依赖升级都变成考古。
 
-Spring Framework 其实已经提供了复用手段：把配置类打成 jar，下游用 `@Import` 引入，或者让 `@ComponentScan` 扫到。但这套手段有一个结构性的缺口，被引入的配置类无法感知下游工程是否已经自己准备了同名组件。它可以硬写，后果是覆盖掉用户的定制；它可以不写，后果是用户的定制被绕过。自动装配补上的正是这一层协商语义：**在不被告知的情况下猜你需要什么，并且在你自己已经准备好的时候主动退让**。
+Spring Framework 其实已经提供了复用手段：把配置类打成 jar，下游用 `@Import` 引入，或者让 `@ComponentScan` 扫到。但这套手段有一个结构性的缺口，被引入的配置类无法感知下游工程是否已经自己准备了同名组件。它可以硬写，后果是覆盖掉用户的定制；它可以不写，后果是用户的定制被绕过。自动装配补上的正是这一层协商语义：在不被告知的情况下猜你需要什么，并且在你自己已经准备好的时候主动退让。
 
 这层协商分三段落地，彼此不可替代。版本对齐由 Maven 的 BOM 与 starter 的依赖聚合完成，属于构建期；默认配置由自动配置类里的 `@Bean` 方法提供，属于装配期；礼让机制由 `@Conditional` 家族承担，同样属于装配期。比较常见的误解是把三段混成一段，以为"引入 starter 就有 Bean"是依赖管理的结果，其实依赖只管把类放进 classpath，真正把类变成容器里对象的是装配期那一段代码。
 
@@ -313,7 +313,7 @@ protected AutoConfigurationEntry getAutoConfigurationEntry(AnnotationMetadata an
 
 ### 6.3 @ConditionalOnMissingBean 只看得到定义
 
-`OnBeanCondition` 的判定路径值得逐句读。它从 `ConditionContext` 取 `ConfigurableListableBeanFactory`，对每个待查类型调用 `getBeanNamesForType(type, true, false)`——第二个参数允许非单例，第三个参数 `allowEagerInit` 为 false，意味着**只查定义，不实例化**。拿到名字后再按 `autowireCandidate`、`defaultCandidate` 过滤，剔除 `scopedTarget` 之类的内部名，最后按 `SearchStrategy` 合并，默认是 `ALL`，即包含父容器。
+`OnBeanCondition` 的判定路径值得逐句读。它从 `ConditionContext` 取 `ConfigurableListableBeanFactory`，对每个待查类型调用 `getBeanNamesForType(type, true, false)`——第二个参数允许非单例，第三个参数 `allowEagerInit` 为 false，意味着只查定义，不实例化。拿到名字后再按 `autowireCandidate`、`defaultCandidate` 过滤，剔除 `scopedTarget` 之类的内部名，最后按 `SearchStrategy` 合并，默认是 `ALL`，即包含父容器。
 
 这段代码揭示了三个直接后果。第一，它能看到"稍后才被实例化"的定义，但看不到"还没被注册"的定义，于是顺序敏感。第二，`@Bean(autowireCandidate = false)` 或 `defaultCandidate = false` 的 Bean 对条件是隐形的，自动配置照装，你以为覆盖了其实并存。第三，父容器里同类型的 Bean 会让子容器的自动配置退让，多上下文结构的工程要留意这条。
 
@@ -395,7 +395,7 @@ sequenceDiagram
 
 三条来源在第 4 章已经列过，这里只补两个排查要点。
 
-第一，被排除的类**不会出现在 Negative matches 里**，它出现在 Exclusions 栏。理由很简单：排除发生在条件求值之前，被排除的类根本没有进入条件求值的名单。这一点极容易误判——报告里既没有它在 Positive 也没有在 Negative，如果不去看 Exclusions，就会得出"报告里没提它，说明它没问题"的错误结论。而如果连 Exclusions 里也没有，那就要往下一段走：它可能连候选清单都没进。
+第一，被排除的类不会出现在 Negative matches 里，它出现在 Exclusions 栏。理由很简单：排除发生在条件求值之前，被排除的类根本没有进入条件求值的名单。这一点极容易误判——报告里既没有它在 Positive 也没有在 Negative，如果不去看 Exclusions，就会得出"报告里没提它，说明它没问题"的错误结论。而如果连 Exclusions 里也没有，那就要往下一段走：它可能连候选清单都没进。
 
 第二，排除项静默失效的三种情形：类名拼错、类不在 classpath、类根本不是自动配置类。第三种在类存在时会抛校验异常，前两种则完全静默。分环境配置里藏一行 `spring.autoconfigure.exclude` 也是常见来源，搜的时候要连 `application-*.yml`、配置中心的远端配置一起搜。
 

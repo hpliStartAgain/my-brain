@@ -55,11 +55,11 @@ flowchart TD
 4. MemStore 的字节数超过阈值，触发一次 flush，把当前跳表整段有序写出成一个 HFile——这是一次纯顺序写，写完的文件此后不再修改；
 5. 后台 Compaction 把多个 HFile 合并成更大的 HFile，顺带兑现墓碑与 TTL。
 
-**代价一：写放大。** 一条记录从写入到最终被合并掉，至少要经历 WAL 一次、flush 一次，再被 Compaction 搬运若干次；HDFS 的三副本又把每一次物理写放大三倍。具体被重写几遍取决于合并策略与 Region 大小，在 L0 到 L1 的常规节奏下，个位数到十几次都算常见（示例量级，非实测数字）。LSM 的这笔账在 [[中间件/Leveldb/01 LevelDB 全局架构——LSM-Tree 的写优化设计|LevelDB 那一篇]] 里已经算得很细，此处的结论是：HBase 用磁盘带宽换写入吞吐，这笔账不会消失，只会在 Compaction 排队时以另一种形式回到你面前。
+代价一：写放大。 一条记录从写入到最终被合并掉，至少要经历 WAL 一次、flush 一次，再被 Compaction 搬运若干次；HDFS 的三副本又把每一次物理写放大三倍。具体被重写几遍取决于合并策略与 Region 大小，在 L0 到 L1 的常规节奏下，个位数到十几次都算常见（示例量级，非实测数字）。LSM 的这笔账在 [[中间件/Leveldb/01 LevelDB 全局架构——LSM-Tree 的写优化设计|LevelDB 那一篇]] 里已经算得很细，此处的结论是：HBase 用磁盘带宽换写入吞吐，这笔账不会消失，只会在 Compaction 排队时以另一种形式回到你面前。
 
-**代价二：读放大与空间放大。** 读一行要同时问 MemStore 与全部 HFile，文件越多，读越慢；墓碑与多版本占着磁盘空间等 Compaction 回收。这两笔账分别在 [[大数据/HBase/06 HBase 读取链路深度解析——BlockCache、Scanner 与多版本合并|读取链路]] 与 [[大数据/HBase/07 HBase Compaction 机制深度解析——Minor、Major 与写放大的三角关系|Compaction 机制]] 里展开。
+代价二：读放大与空间放大。 读一行要同时问 MemStore 与全部 HFile，文件越多，读越慢；墓碑与多版本占着磁盘空间等 Compaction 回收。这两笔账分别在 [[大数据/HBase/06 HBase 读取链路深度解析——BlockCache、Scanner 与多版本合并|读取链路]] 与 [[大数据/HBase/07 HBase Compaction 机制深度解析——Minor、Major 与写放大的三角关系|Compaction 机制]] 里展开。
 
-**代价三：写不动的时候会拒绝。** MemStore 不是无底洞。单个 Region 的 MemStore 超过 `hbase.hregion.memstore.flush.size`（默认 128MB）的 4 倍（`hbase.hregion.memstore.block.multiplier` 默认 4），RegionServer 直接抛 `RegionTooBusyException`，日志里能搜到 `Blocking updates for 'Put' on region ... memstore size ... is >= than blocking` 这类字样；Store 的文件数超过 `hbase.hstore.blockingStoreFiles`（2.x 默认 16，1.x 为 10），flush 会阻塞写入最长 `hbase.hstore.blockingWaitTime`（默认 90000 毫秒）。这两条阈值是"顺序写折叠"策略的止血阀：宁可拒绝请求，也不能让 MemStore 撑爆堆。
+代价三：写不动的时候会拒绝。 MemStore 不是无底洞。单个 Region 的 MemStore 超过 `hbase.hregion.memstore.flush.size`（默认 128MB）的 4 倍（`hbase.hregion.memstore.block.multiplier` 默认 4），RegionServer 直接抛 `RegionTooBusyException`，日志里能搜到 `Blocking updates for 'Put' on region ... memstore size ... is >= than blocking` 这类字样；Store 的文件数超过 `hbase.hstore.blockingStoreFiles`（2.x 默认 16，1.x 为 10），flush 会阻塞写入最长 `hbase.hstore.blockingWaitTime`（默认 90000 毫秒）。这两条阈值是"顺序写折叠"策略的止血阀：宁可拒绝请求，也不能让 MemStore 撑爆堆。
 
 ### 1.3 限制二：没有索引
 
@@ -76,7 +76,7 @@ HDFS 的索引只到块一级：给定文件名，它能告诉你第几块在哪
 
 第一层是 HBase 最容易被忽略的设计：`hbase:meta` 本身就是一张 HBase 表，也按行键排序、也会分裂、也归某个 RegionServer 管，那么"meta 在哪"这个问题就必须由 HBase 之外的东西回答——答案是 ZooKeeper 上的一个 znode。第二层的行键构造得相当讲究，形如 `<表名>,<Region 起止行键的编码>,<Region 名后缀>`，于是同一张表的所有 Region 在 meta 里是连续存放的，客户端一次前缀 Scan 就能取回整张表的路由表；2.x 去掉了 1.x 时代的 `-ROOT-` 表，把定位链路从四级压缩到三级。第三层是 HFile 的块索引（[[大数据/HBase/04 HBase 存储引擎深度解析——LSM-Tree、MemStore 与 HFile 的设计奥秘|04 存储引擎]]那一篇拆过 block 结构与索引编制方式），2.0 之后索引可以是多级的 root、intermediate、leaf，让一个上百 GB 的 HFile 也能在两次块读之内落到目标数据块。第四层才是真正的比较，数据块默认 64KB（列族属性 `BLOCKSIZE`），块内按五元组有序，二分即可。
 
-**代价：热点。** 排序的物理后果是"行键相邻即物理相邻，物理相邻即同一个 Region，同一个 Region 即同一台 RegionServer"。一旦行键是单调递增的（时间戳前缀、自增序列、按天递增的业务号），所有新写入就都压在表的最后一个 Region 上；集群有 50 台 RegionServer、5000 个 Region，承压的永远只有 1 台。这不是实现缺陷，而是"索引即排序"这个决策的必然后果——你要求有序，就得接受位置由键决定。缓解手段一抓一把：加盐前缀、反转、哈希、预分区，每一手都在削范围扫描的能力。加盐之后"取某用户一段时间的记录"这种 Scan 仍然成立（同一前缀内部依旧有序），而"取全局时间区间"则被彻底打散到所有 Region 上。
+代价：热点。 排序的物理后果是"行键相邻即物理相邻，物理相邻即同一个 Region，同一个 Region 即同一台 RegionServer"。一旦行键是单调递增的（时间戳前缀、自增序列、按天递增的业务号），所有新写入就都压在表的最后一个 Region 上；集群有 50 台 RegionServer、5000 个 Region，承压的永远只有 1 台。这不是实现缺陷，而是"索引即排序"这个决策的必然后果——你要求有序，就得接受位置由键决定。缓解手段一抓一把：加盐前缀、反转、哈希、预分区，每一手都在削范围扫描的能力。加盐之后"取某用户一段时间的记录"这种 Scan 仍然成立（同一前缀内部依旧有序），而"取全局时间区间"则被彻底打散到所有 Region 上。
 
 顺带说清一个常被混淆的机制：`hbase.hregion.max.filesize` 在 2.x 的默认值是 10GB，配套的 `hbase.hregion.max.filesize.jitter` 默认 0.25，意思是分裂点在这个值上下浮动四分之一。它防的是"所有 Region 同时涨到 10GB、同时分裂"的分裂风暴，不是防热点；把 jitter 当成热点解药，是读文档时很容易犯的一次错。分裂点怎么选、分裂之后由谁负责把 Region 摊平，是另一套机制，见 [[大数据/HBase/08 HBase Region 分裂与负载均衡——水平扩展的工程底层|Region 分裂与负载均衡]]。
 
@@ -92,9 +92,9 @@ HDFS 上一次读的固定开销是：向 NameNode 要块位置（本地有缓�
 
 第三层是 Bloom Filter。列族属性 `BLOOMFILTER` 取 `ROW`（默认）、`ROWCOL` 或 `NONE`，过滤器以 HFile 的 meta block 形式随文件存放，打开文件时整块加载进内存。查某个行键时先问每一份 HFile"我可能包含它吗"，一次比较就能把读放大从"文件数"砍到"可能命中的那一两份"。代价写在文件里：Bloom 块常驻内存，`ROWCOL` 的精度更高但体积更大。
 
-**代价：内存账。** RegionServer 的堆被三笔固定开销切走：BlockCache 0.4、MemStore 0.4，加起来 0.8，剩下 20% 要装 RPC 队列、Scanner 上下文、Cell 临时对象、GC 元数据，以及一切没预料到的东西。这个 0.8 是 HBase 容量规划里最硬的一条线：调大 BlockCache 必然挤 MemStore，flush 更频繁、写放大更大；调大 MemStore 必然挤 BlockCache，缓存命中率下降、读延迟上升。想突破 0.8 只有一条路，把 BlockCache 挪到 off-heap 的 BucketCache 上，代价是块在堆外是序列化存放的，命中时要反序列化回堆内，而且 bucket 尺寸与总容量要对齐，配置比堆内 LRU 复杂得多。
+代价：内存账。 RegionServer 的堆被三笔固定开销切走：BlockCache 0.4、MemStore 0.4，加起来 0.8，剩下 20% 要装 RPC 队列、Scanner 上下文、Cell 临时对象、GC 元数据，以及一切没预料到的东西。这个 0.8 是 HBase 容量规划里最硬的一条线：调大 BlockCache 必然挤 MemStore，flush 更频繁、写放大更大；调大 MemStore 必然挤 BlockCache，缓存命中率下降、读延迟上升。想突破 0.8 只有一条路，把 BlockCache 挪到 off-heap 的 BucketCache 上，代价是块在堆外是序列化存放的，命中时要反序列化回堆内，而且 bucket 尺寸与总容量要对齐，配置比堆内 LRU 复杂得多。
 
-**代价：低延迟是概率性的。** 缓存未命中时请求照样要落回 HDFS，所以 HBase 的延迟分布由"热数据占比加读放大"共同决定，没有任何一个参数能把它变成 Redis。工程上能做的，是让 BlockCache 里装的是索引与热点数据块，让 Bloom 把无关文件挡在门外，剩下的交给容量规划。
+代价：低延迟是概率性的。 缓存未命中时请求照样要落回 HDFS，所以 HBase 的延迟分布由"热数据占比加读放大"共同决定，没有任何一个参数能把它变成 Redis。工程上能做的，是让 BlockCache 里装的是索引与热点数据块，让 Bloom 把无关文件挡在门外，剩下的交给容量规划。
 
 ### 1.5 三笔账合起来看
 
@@ -158,7 +158,7 @@ HBase 取的是这份契约，而且取法相当忠实。2006 年底 Powerset �
 
 第三环是元数据分层。ZK 的 znode 容量有限（单节点数据量在 1MB 量级，实际用起来只放几百字节的元数据），装不下"所有 Region 到 RegionServer 的映射"，所以这份映射必须放在一张 HBase 表里；而那张表自身也需要一个位置指针，只好再放回 ZK。三级结构由此形成：ZK 指针、`hbase:meta` 表、用户表。1.x 时代是四级（ZK 指 `-ROOT-`、`-ROOT-` 指 `.META.`、`.META.` 指用户 Region），2.x 砍掉 `-ROOT-` 之后收敛为三级。
 
-第四环是状态收敛的可见化。既然映射分散在 ZK、`hbase:meta` 与 RegionServer 的内存里，那么"把一个 Region 从 A 机器搬到 B 机器"就不再是一次函数调用，而是三处状态依次改写、任何一步都可能失败的分布式过程。这个过程有个专门的名字：Region 处于 transition（RIT）。**运维对象由此诞生。**
+第四环是状态收敛的可见化。既然映射分散在 ZK、`hbase:meta` 与 RegionServer 的内存里，那么"把一个 Region 从 A 机器搬到 B 机器"就不再是一次函数调用，而是三处状态依次改写、任何一步都可能失败的分布式过程。这个过程有个专门的名字：Region 处于 transition（RIT）。运维对象由此诞生。
 
 把 BigTable 的 tablet 交接比作路边换司机，车靠边停一下，方向盘递过去就完事；HBase 的 Region 交接更像给一辆行驶中的车换轮子，三处状态必须依次落定，任何一处卡住，车就得停下来等——等多久、谁来判定、卡住了怎么收场，全都变成了要写进值班手册的事。
 
@@ -191,7 +191,7 @@ flowchart TB
 
 ### 2.4 Master 到底做什么：一句被简化过的话
 
-流行说法是"BigTable 的单 Master 只做元数据，HBase 的 Master 还要做 Region 分配，于是引入了 assignment 的复杂性"。这句话的**结论对，前提不准确**。BigTable 论文里 master 的职责写得很清楚：给 tablet server 分配 tablet、检测 tablet server 的加入与过期、做负载均衡、回收 GFS 上的垃圾文件。也就是说，分配与均衡在 BigTable 里同样由 master 承担，HBase 并没有在这里新增职责。
+流行说法是"BigTable 的单 Master 只做元数据，HBase 的 Master 还要做 Region 分配，于是引入了 assignment 的复杂性"。这句话的结论对，前提不准确。BigTable 论文里 master 的职责写得很清楚：给 tablet server 分配 tablet、检测 tablet server 的加入与过期、做负载均衡、回收 GFS 上的垃圾文件。也就是说，分配与均衡在 BigTable 里同样由 master 承担，HBase 并没有在这里新增职责。
 
 真正的差异在状态的存放方式与可见性。BigTable 把 tablet 的位置与归属收敛在 METADATA tablet 里，master 与 tablet server 之间的交接对客户端是一段不可见的内部过程；HBase 把同一件事拆成**三处持久状态**：ZK 里的 RegionServer 会话与 meta 位置，`hbase:meta` 表里的 `info:server`、`info:splitA`、`info:splitB` 等列，以及 2.x 引入的 procedure store（`MasterProcWALs` 目录下的过程日志）。三处状态的收敛过程必须以某种方式被描述、被恢复、被人工干预，于是 assignment 从一个函数变成了一套状态机，`RIT`、`PleaseHoldException`、assignment 超时这些概念才成为日常运维词汇。
 
@@ -335,7 +335,7 @@ flowchart TD
 
 ### 4.2 全局 memstore 预算被所有列族平分
 
-RegionServer 上给 MemStore 的钱是一笔定额：`hbase.regionserver.global.memstore.size`，默认 0.4，含义是这台机器 JVM 堆的 40% 作为**所有列族、所有 Region 的 MemStore 之和**的上限。注意这句话里的三个"所有"：不是单表，不是单 Region，也不是单列族。
+RegionServer 上给 MemStore 的钱是一笔定额：`hbase.regionserver.global.memstore.size`，默认 0.4，含义是这台机器 JVM 堆的 40% 作为所有列族、所有 Region 的 MemStore 之和的上限。注意这句话里的三个"所有"：不是单表，不是单 Region，也不是单列族。
 
 围绕这笔定额有三个关键机制。其一是水位线：当全局 MemStore 用量达到上限的 95%（`hbase.regionserver.global.memstore.size.lower.limit` 默认 0.95）时，RegionServer 开始挑选最大的几个 Store 强制 flush；一旦真的顶到 100%，所有写入被阻塞，日志里会出现 `Blocking updates ... because global memstore size` 一类的信息。其二是单 Region 阈值：每个 Region 打开时会算一个 memstore flush size，取值是 `hbase.hregion.memstore.flush.size`（默认 128MB）与"全局预算分给这台机器上 Region 的那一份"之间的较小者，具体拆分逻辑以对应版本源码为准，但方向很明确——Region 越多，每个 Region 能分到的缓冲越小。其三是选择性 flush：多列族场景下，全局水位触发时不必把所有 Store 一起 flush，`FlushLargeStoresPolicy` 只挑超过"下限"的那些，下限取 `flush.size ÷ 列族数`，且不低于 `hbase.hregion.percolumnfamilyflush.size.lower.bound.min`（默认 16777216 字节，即 16MB）。
 
@@ -355,7 +355,7 @@ RegionServer 上给 MemStore 的钱是一笔定额：`hbase.regionserver.global.
 
 ### 4.4 判据：通常只建一个列族
 
-**通常只建一个列族。** 这不是风格建议，是 4.2 与 4.3 两节推出来的结论。多列族要成立，必须有"单列族做不到"的硬理由，而现实中站得住的只有两类。
+通常只建一个列族。 这不是风格建议，是 4.2 与 4.3 两节推出来的结论。多列族要成立，必须有"单列族做不到"的硬理由，而现实中站得住的只有两类。
 
 第一类是生命周期完全不同。列族的 TTL、`VERSIONS`、`MIN_VERSIONS`、`KEEP_DELETED_CELLS`、压缩算法、`DATA_BLOCK_ENCODING` 都是列族级属性，无法按列限定符单独设置。会话数据七天后要清、用户画像要永久保留，两条数据放进同一个列族，就只能取最长的 TTL，让过期数据留在磁盘上靠应用层过滤，或者靠定期重写整表来清理。这种情况下分族是正当的。
 

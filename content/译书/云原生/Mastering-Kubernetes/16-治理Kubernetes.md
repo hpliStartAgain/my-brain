@@ -166,7 +166,7 @@ OPA 有自己的特殊语言称为 Rego (https://www.openpolicyagent.org/docs/la
 
 以下图表显示了 OPA/Gatekeeper 的架构：
 
-![图 16.1: OPA/Gatekeeper 架构](images/ch16-fig01.png)
+![图 16.1: OPA/Gatekeeper 架构](images/ch16-fig01.jpg)
 
 总的来说，OPA/Gatekeeper 非常强大，但与其他 Kubernetes 策略引擎相比似乎有点笨重，因为 OPA 策略引擎是通过 Gatekeeper 附加在 Kubernetes 之上的。
 
@@ -190,7 +190,7 @@ jsPolicy 提供验证、变更和控制器策略。控制器策略允许你对�
 
 以下图表显示了 jsPolicy 的架构：
 
-![图 16.2: jsPolicy 架构](images/ch16-fig02.png)
+![图 16.2: jsPolicy 架构](images/ch16-fig02.jpg)
 
 在这一点上，我不会承诺使用 jsPolicy，因为它可能已被放弃。但是，如果 Loft 或其他人决定投资它，它可能成为 Kubernetes 策略引擎领域的一个竞争者。
 
@@ -228,7 +228,7 @@ Kyverno 是一个专门为 Kubernetes 设计的策略引擎。如果你有一些
 
 以下图表显示了 Kyverno 架构：
 
-![图 16.4: Kyverno 架构](images/ch16-fig04.png)
+![图 16.4: Kyverno 架构](images/ch16-fig04.jpg)
 
 Kyverno 涵盖了很多领域，并具有许多特性：
 
@@ -357,7 +357,7 @@ kyverno-verify-mutating-webhook-cfg          1          40m
 
 以下图表显示了典型 Kyverno 安装的结果：
 
-![图 16.5: 典型 Kyverno 安装](images/ch16-fig05.png)
+![图 16.5: 典型 Kyverno 安装](images/ch16-fig05.jpg)
 
 #### 安装 Pod 安全策略
 
@@ -600,7 +600,7 @@ Kyverno 策略可能有以下设置：
 
 下面的图表展示了 Kyverno 策略及其规则的结构（省略了策略设置）：
 
-![图 16.6: Kyverno 规则结构](images/ch16-fig06.png)
+![图 16.6: Kyverno 规则结构](images/ch16-fig06.jpg)
 
 让我们逐一介绍不同的声明，并探讨一些高级主题。
 
@@ -1594,11 +1594,11 @@ Forwarding from [::1]:8080 -> 8080
 
 kube-system 中的失败是由于我们使用 Kyverno 安装的最佳实践安全策略造成的。我们可以向下滚动查看有关失败的更多详细信息：
 
-![图 16.8: Policy Reporter UI – 结果](images/ch16-fig08.png)
+Policy Reporter 的结果视图会列出失败策略、受影响资源、命名空间、严重级别与具体违规原因，便于从概览逐层定位到对象。
 
 我们还可以从侧边栏选择"Policy Reports"选项，然后查看通过的结果。我们还可以使用不同条件（如策略、种类、类别、严重性和命名空间）过滤策略报告：
 
-![图 16.9: Policy Reporter UI – 策略报告](images/ch16-fig09.png)
+策略报告视图还支持按策略、资源类型、类别、严重性和命名空间过滤，并可以同时检查通过与未通过的报告。
 
 总的来说，Policy Reporter UI 外观精美，为探索、过滤和搜索策略报告提供了很好的选择。
 

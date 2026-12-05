@@ -10,7 +10,7 @@ aliases: [BlueStore, FileStore, OSD 存储引擎, BlueRocksDB]
 
 **摘要：**
 
-BlueStore 是 Ceph 从 Luminous 版本（2017 年）开始替代 FileStore 的新一代本地存储引擎，其核心设计是**绕过本地文件系统，直接管理裸块设备**。这一看似激进的决定，源于 FileStore 在处理 COW 文件系统时的双写问题、对象元数据查询性能瓶颈、以及异步写带来的数据安全隐患。本文先剖析 FileStore 的历史局限，再沿三层展开 BlueStore 的全貌：其一是数据面，裸设备直管、空间分配与大小写路径；其二是元数据面，onode 为何放进 RocksDB、onode 缓存与 osd_memory_target 如何构成内存调优的主链路；其三是控制面，OSD 的线程模型、op 优先级与慢请求（Slow Ops）的成因分类。最后落到压缩、校验和、写放大分析与运维视角的日常操作，回答两个问题：BlueStore 凭什么把 OSD 写性能提升 1-2x，以及你在生产中应当盯住哪些参数与警告。
+BlueStore 是 Ceph 从 Luminous 版本（2017 年）开始替代 FileStore 的新一代本地存储引擎，其核心设计是绕过本地文件系统，直接管理裸块设备。这一看似激进的决定，源于 FileStore 在处理 COW 文件系统时的双写问题、对象元数据查询性能瓶颈、以及异步写带来的数据安全隐患。本文先剖析 FileStore 的历史局限，再沿三层展开 BlueStore 的全貌：其一是数据面，裸设备直管、空间分配与大小写路径；其二是元数据面，onode 为何放进 RocksDB、onode 缓存与 osd_memory_target 如何构成内存调优的主链路；其三是控制面，OSD 的线程模型、op 优先级与慢请求（Slow Ops）的成因分类。最后落到压缩、校验和、写放大分析与运维视角的日常操作，回答两个问题：BlueStore 凭什么把 OSD 写性能提升 1-2x，以及你在生产中应当盯住哪些参数与警告。
 
 ---
 
@@ -18,7 +18,7 @@ BlueStore 是 Ceph 从 Luminous 版本（2017 年）开始替代 FileStore 的�
 
 ### 1.1 FileStore 的设计思路
 
-在 BlueStore 出现之前，Ceph OSD 使用 **FileStore** 作为本地存储引擎。FileStore 的思路非常直觉：**复用操作系统的本地文件系统**（ext4、XFS、btrfs）来存储 RADOS 对象。
+在 BlueStore 出现之前，Ceph OSD 使用 **FileStore** 作为本地存储引擎。FileStore 的思路非常直觉：复用操作系统的本地文件系统（ext4、XFS、btrfs）来存储 RADOS 对象。
 
 每个 RADOS 对象在 FileStore 中对应本地文件系统上的一个或多个文件：
 - 对象数据（data）存储为文件内容
@@ -31,7 +31,7 @@ BlueStore 是 Ceph 从 Luminous 版本（2017 年）开始替代 FileStore 的�
 
 ### 1.2 FileStore 的三大痛点
 
-**痛点一：双写问题（Double Write）**
+痛点一：双写问题（Double Write）
 
 FileStore 使用一个**journal（日志）**实现事务语义——写操作先写 journal，journal 完成后再写数据文件。如果使用 XFS 等非 COW 文件系统，这个两步过程产生**双写**：数据被写两次（一次写 journal，一次写数据文件），实际写吞吐只有磁盘顺序写带宽的一半。
 
@@ -39,7 +39,7 @@ FileStore 使用一个**journal（日志）**实现事务语义——写操作�
 
 历史上社区并非没有绕开双写的尝试：早期 FileStore 用户可以在 btrfs 这类 COW 文件系统上关闭 journal，让文件系统自身的写时复制承担事务语义，数据只写一次。但 btrfs 在生产环境中的稳定性始终不够成熟，这条路没有走通，journal + XFS 成为事实上的标准组合——也把双写问题固化了下来，直到 BlueStore 出现才被连根拔起。
 
-**痛点二：文件系统元数据开销**
+痛点二：文件系统元数据开销
 
 FileStore 存储的 RADOS 对象最终是文件系统上的文件。当一个 Pool 中有数百万个对象（小文件）时，文件系统的目录层级、inode 表、目录项等元数据开销非常显著。
 
@@ -55,8 +55,8 @@ FileStore 写数据时，先写 journal，journal 完成后异步（background�
 这意味着 FileStore 的数据校验只覆盖了写入 journal 这一步，journal → 数据文件的回放过程缺乏端到端的校验。
 
 > [!note] 设计哲学
-> FileStore 的这些问题，根源都在于**在已有的文件系统抽象之上构建另一个存储语义**。文件系统为通用场景设计，它的元数据结构（inode、目录、dentry）并不匹配 RADOS 的对象模型；它的可靠性机制（journal/WAL）不能完整覆盖 RADOS 的语义需求。
-> BlueStore 的决策是：**不复用已有抽象，直接面向 RADOS 对象的需求设计**。付出的代价是实现复杂度大幅上升，但换来的是性能、可靠性、功能的全面提升。
+> FileStore 的这些问题，根源都在于在已有的文件系统抽象之上构建另一个存储语义。文件系统为通用场景设计，它的元数据结构（inode、目录、dentry）并不匹配 RADOS 的对象模型；它的可靠性机制（journal/WAL）不能完整覆盖 RADOS 的语义需求。
+> BlueStore 的决策是：不复用已有抽象，直接面向 RADOS 对象的需求设计。付出的代价是实现复杂度大幅上升，但换来的是性能、可靠性、功能的全面提升。
 
 ### 1.3 重写的时机与代价
 
@@ -74,7 +74,7 @@ BlueStore 直接操作**裸块设备**（`/dev/sdb`、`/dev/nvme0n1` 等），�
 
 - **数据空间**：存储 RADOS 对象的数据（data），用自定义的 Block Allocator 管理空闲空间
 - **元数据**：存储在内嵌的 RocksDB 中（对象名、Extent 映射、对象属性、omap 等）
-- **WAL（Write-Ahead Log）**：可选地存储在独立的 NVMe 设备上（与数据盘分离）
+- WAL（Write-Ahead Log）：可选地存储在独立的 NVMe 设备上（与数据盘分离）
 
 下图给出 OSD 进程内部与物理存储的对应关系，注意 RocksDB 的 SST 与 WAL 可以分别落在不同设备上：
 
@@ -132,13 +132,13 @@ WAL 盘：与 DB 盘共用，或使用更小的 Optane NVMe
 
 裸设备上没有文件系统替你记账，每一个字节放在哪、哪些字节空闲，都要 BlueStore 自己回答。这套账本由三层结构组成，理解它们是理解 BlueStore 行为的基础：
 
-**ONode（对象元数据节点）**：每个 RADOS 对象对应一个 onode，它是对象在内存中的元数据表示，持久化形态是 RocksDB 里的一条记录。onode 里记着对象的大小、修改时间、xattrs、omap 头，以及最关键的**Extent 映射**——对象内每个逻辑区间（lextent）对应哪个物理 blob。
+ONode（对象元数据节点）：每个 RADOS 对象对应一个 onode，它是对象在内存中的元数据表示，持久化形态是 RocksDB 里的一条记录。onode 里记着对象的大小、修改时间、xattrs、omap 头，以及最关键的**Extent 映射**——对象内每个逻辑区间（lextent）对应哪个物理 blob。
 
-**Extent 与 Blob**：对象数据不要求连续存放。一个 4MB 的 RBD 对象可能由若干个 lextent 拼成，每个 lextent 指向一个 blob，blob 再映射到磁盘上一段或多段物理区间（pextent）。这种两级映射给了分配器极大的自由：写新数据永远分配新位置，旧位置留给快照引用，这正是写时复制（Copy-on-Write, COW）得以廉价实现的前提。
+Extent 与 Blob：对象数据不要求连续存放。一个 4MB 的 RBD 对象可能由若干个 lextent 拼成，每个 lextent 指向一个 blob，blob 再映射到磁盘上一段或多段物理区间（pextent）。这种两级映射给了分配器极大的自由：写新数据永远分配新位置，旧位置留给快照引用，这正是写时复制（Copy-on-Write, COW）得以廉价实现的前提。
 
 这里还有一个容易被忽略的细节：blob 可以被多个 lextent **共享引用**。快照场景下，对象的历史版本与当前版本指向同一个物理 blob，引用计数大于一；此时对任何一个版本做覆盖写，BlueStore 都会先拆分 blob（clone），让写者拿到私有副本，其余引用继续指向原块。这套共享与拆分机制是 RBD 快照与克隆近乎零成本的底层支撑，但也是碎片化的推手之一——每一次拆分都把连续空间切成更小的块。
 
-**Bitmap Allocator**：空闲空间用位图管理，每一位对应一个分配粒度（由 `bluestore_min_alloc_size` 决定，HDD 默认 64KB、SSD 默认 4KB）。位图状态持久化在 RocksDB 中，OSD 重启时从 RocksDB 装载，不需要全盘扫描。Ceph 还提供 stupid、avl 等其他分配器实现，Pacific（16.2）起又为 HDD 引入了 hybrid 混合分配器——小块用首次适配、大块用 AVL 树，以缓解大容量 HDD 上长期运行后的空间碎片化。生产上选哪种，建议先用 `ceph-bluestore-tool` 观察碎片化评分再决定，而不是凭版本号想当然。
+Bitmap Allocator：空闲空间用位图管理，每一位对应一个分配粒度（由 `bluestore_min_alloc_size` 决定，HDD 默认 64KB、SSD 默认 4KB）。位图状态持久化在 RocksDB 中，OSD 重启时从 RocksDB 装载，不需要全盘扫描。Ceph 还提供 stupid、avl 等其他分配器实现，Pacific（16.2）起又为 HDD 引入了 hybrid 混合分配器——小块用首次适配、大块用 AVL 树，以缓解大容量 HDD 上长期运行后的空间碎片化。生产上选哪种，建议先用 `ceph-bluestore-tool` 观察碎片化评分再决定，而不是凭版本号想当然。
 
 这套设计的好处是彻底摆脱了文件系统的元数据税，坏处是 BlueStore 必须自己处理碎片问题——文件系统几十年的成熟度，换成了几百行分配器代码的维护责任，这正是第 1 章所说"复杂度转移"的落点。
 
@@ -197,13 +197,13 @@ graph LR
 
 既然每次对象读写都要先拿到 onode，onode 的获取速度就成了元数据路径的咽喉。BlueStore 的对策是两级缓存，而这两级缓存的内存预算，最终都汇流到 `osd_memory_target` 这一个旋钮上——这是 BlueStore 内存调优最重要的一条链路：
 
-**第一级是 onode 缓存（meta 缓存）**：最近使用的 onode 以完整对象形态驻留内存，命中则完全绕过 RocksDB。它像随身口袋里揣着的高频索引卡，翻找不必跑楼下档案室；onode 的内存开销不可忽略——一个带复杂 extent 映射的对象，其 onode 可能占用数 KB 到数十 KB 内存，缓存百万个活跃 onode 就意味着数 GB 量级的需求。
+第一级是 onode 缓存（meta 缓存）：最近使用的 onode 以完整对象形态驻留内存，命中则完全绕过 RocksDB。它像随身口袋里揣着的高频索引卡，翻找不必跑楼下档案室；onode 的内存开销不可忽略——一个带复杂 extent 映射的对象，其 onode 可能占用数 KB 到数十 KB 内存，缓存百万个活跃 onode 就意味着数 GB 量级的需求。
 
-**第二级是 KV 缓存（RocksDB block cache）**：onode 未命中时需要查 RocksDB，此时 block cache 能把热点 SST 数据块留在内存里，把一次磁盘读变成一次内存拷贝。BlueStore 通过选项向 RocksDB 注入缓存预算，两极缓存的权重由 `bluestore_cache_kv_ratio`、`bluestore_cache_meta_ratio` 等参数控制。
+第二级是 KV 缓存（RocksDB block cache）：onode 未命中时需要查 RocksDB，此时 block cache 能把热点 SST 数据块留在内存里，把一次磁盘读变成一次内存拷贝。BlueStore 通过选项向 RocksDB 注入缓存预算，两极缓存的权重由 `bluestore_cache_kv_ratio`、`bluestore_cache_meta_ratio` 等参数控制。
 
-**自治调优（autotune）**：从 Nautilus 起，BlueStore 默认开启 `bluestore_cache_autotune`，运行时按命中率动态调整三类缓存（KV、元数据、数据）的配比，而总预算由 `osd_memory_target`（默认 4GiB）约束。其实现依赖 tcmalloc 的堆采样与内存归还：OSD 周期性评估缓存价值，把低价值内存释放回操作系统，使进程 RSS 稳定在目标值附近波动。相关的两个下界参数是 `osd_memory_base`（进程基础开销）与 `osd_memory_cache_min`（缓存最低保障），它们保证自治算法不会把内存压缩到伤及基本功能。
+自治调优（autotune）：从 Nautilus 起，BlueStore 默认开启 `bluestore_cache_autotune`，运行时按命中率动态调整三类缓存（KV、元数据、数据）的配比，而总预算由 `osd_memory_target`（默认 4GiB）约束。其实现依赖 tcmalloc 的堆采样与内存归还：OSD 周期性评估缓存价值，把低价值内存释放回操作系统，使进程 RSS 稳定在目标值附近波动。相关的两个下界参数是 `osd_memory_base`（进程基础开销）与 `osd_memory_cache_min`（缓存最低保障），它们保证自治算法不会把内存压缩到伤及基本功能。
 
-这条链路为什么重要？因为它是**海量小对象场景内存告急的根因解释**。譬如一个 RGW 集群存了十亿个几 KB 的小对象，每个对象一条 onode 记录，即便缓存只覆盖 10% 的活跃对象，内存需求也是数十 GB 级——这不是"参数没调好"，而是工作负载的元数据规模决定的。理解了这一点，你才能在第 7 章的调优表里做出正确取舍：要么提高 `osd_memory_target`，要么在业务侧合并小对象，而不是反复重启 OSD 期待奇迹。
+这条链路为什么重要？因为它是海量小对象场景内存告急的根因解释。譬如一个 RGW 集群存了十亿个几 KB 的小对象，每个对象一条 onode 记录，即便缓存只覆盖 10% 的活跃对象，内存需求也是数十 GB 级——这不是"参数没调好"，而是工作负载的元数据规模决定的。理解了这一点，你才能在第 7 章的调优表里做出正确取舍：要么提高 `osd_memory_target`，要么在业务侧合并小对象，而不是反复重启 OSD 期待奇迹。
 
 > [!info] 核心概念：onode 缓存未命中的代价
 > 一次 onode 缓存未命中，意味着至少一次 RocksDB 点查；如果目标记录不在 MemTable 或 L0，还要穿过 SST 层级——最坏情况下一次点查放大为多次随机读。这就是为什么 DB 盘用 NVMe 能显著改善小对象性能：它缩短的不是数据路径，而是元数据路径。
@@ -214,11 +214,11 @@ graph LR
 
 更细的一个设计是：onode 本体从**共享内存 arena** 中分配，配合引用计数跨线程共享。这样做的动机有二：其一，同一个热点对象可能同时被多条请求引用，arena 分配让"谁负责释放"变成引用计数问题而非所有权问题；其二，缓存回收（trim）时可以按 shard 统一裁决，把最冷的 onode 连同其 arena 内存整体归还，避免内存碎片在进程堆里越积越多。RocksDB 侧的 block cache 同样按 shard 组织，以减少高并发下的缓存锁竞争。
 
-这套机制对使用者的启示是：**不要用外部手段（譬如 cgroup 硬限）去"帮" OSD 控内存**。BlueStore 的内存自治是一个闭环——缓存价值评估、释放、再分配都在进程内完成，外部硬限只会打断闭环，让自治算法在错误的信息上决策。我们给足 `osd_memory_target`，剩下的交给它自己。
+这套机制对使用者的启示是：不要用外部手段（譬如 cgroup 硬限）去"帮" OSD 控内存。BlueStore 的内存自治是一个闭环——缓存价值评估、释放、再分配都在进程内完成，外部硬限只会打断闭环，让自治算法在错误的信息上决策。我们给足 `osd_memory_target`，剩下的交给它自己。
 
 ### 3.4 omap：目录树与海量元数据的落点
 
-onode 之外，RocksDB 还承载着 omap——对象级键值空间的持久化形态。这个设计的影响远超 BlueStore 本身：CephFS 的目录项与 inode 属性、RGW 的 bucket 索引，最终都压在 omap 之上（参见 [[中间件/Ceph/08 CephFS——MDS、多活元数据与实践边界|08 CephFS 篇]]）。换句话说，**DB 盘的性能就是这些上层系统的元数据性能**：一个 bucket 里千万个对象索引、一个目录下百万个文件项，每一次列举与查找都是 RocksDB 的迭代器操作，而迭代器的代价与 SST 层数、key 疏密直接相关。这也是为什么海量小文件场景的容量规划，重点从来不是数据盘而是 DB 盘——位图、索引、omap 全在后者身上。
+onode 之外，RocksDB 还承载着 omap——对象级键值空间的持久化形态。这个设计的影响远超 BlueStore 本身：CephFS 的目录项与 inode 属性、RGW 的 bucket 索引，最终都压在 omap 之上（参见 [[中间件/Ceph/08 CephFS——MDS、多活元数据与实践边界|08 CephFS 篇]]）。换句话说，DB 盘的性能就是这些上层系统的元数据性能：一个 bucket 里千万个对象索引、一个目录下百万个文件项，每一次列举与查找都是 RocksDB 的迭代器操作，而迭代器的代价与 SST 层数、key 疏密直接相关。这也是为什么海量小文件场景的容量规划，重点从来不是数据盘而是 DB 盘——位图、索引、omap 全在后者身上。
 
 ---
 
@@ -228,7 +228,7 @@ onode 之外，RocksDB 还承载着 omap——对象级键值空间的持久化�
 
 BlueStore 对小写（< min_alloc_size，通常 4KB 或 64KB）和大写（>= min_alloc_size）采用不同的写入路径，这是一个重要的性能优化。
 
-**min_alloc_size** 是 BlueStore 的最小分配单元：
+min_alloc_size 是 BlueStore 的最小分配单元：
 - HDD 默认 64KB（HDD 的 4KB 随机写代价极高，64KB 顺序写效率更好）
 - SSD 默认 4KB（SSD 随机写性能好）
 
@@ -258,8 +258,8 @@ graph TD
 
 1. **分配新块**：通过 Allocator 在数据盘上分配新的空闲块（不覆盖旧数据，而是分配新位置）
 2. **写数据到新块**：将数据写入新分配的块（异步，非 WAL）
-3. **写 RocksDB WAL**：将"新块地址 → 对象 Extent 映射的更新"写入 RocksDB WAL（同步，确保持久化）
-4. **数据写完后更新 RocksDB 元数据**：RocksDB 的 WAL 回放，更新 Extent 映射
+3. 写 RocksDB WAL：将"新块地址 → 对象 Extent 映射的更新"写入 RocksDB WAL（同步，确保持久化）
+4. 数据写完后更新 RocksDB 元数据：RocksDB 的 WAL 回放，更新 Extent 映射
 
 这个流程消除了 FileStore 的双写问题：对象数据只写一次（直接写到最终位置），RocksDB WAL 只记录元数据变更（而不是数据本身），WAL 写入量极小。
 
@@ -269,7 +269,7 @@ graph TD
 
 BlueStore 对小写使用 **WAL 写**路径：
 
-1. 将小写数据**直接写入 RocksDB WAL**（RocksDB 本身是 append-only 的日志结构，WAL 写是顺序写，性能好）
+1. 将小写数据直接写入 RocksDB WAL（RocksDB 本身是 append-only 的日志结构，WAL 写是顺序写，性能好）
 2. WAL 在 RocksDB 的后台 Compaction 中最终合并到 SST 文件，或者在下次对同一块的大写时将 WAL 中的数据合并到数据块
 
 这种方式对小写非常高效，但对读取有影响——读取时可能需要从 RocksDB 中读取 WAL 合并的数据，增加读路径的复杂度。围绕这条路径有两个值得记住的参数：`bluestore_prefer_deferred_size_hdd/ssd` 决定多小的写走延迟路径，`bluestore_deferred_batch_ops` 控制延迟写攒批的粒度。前者是 HDD 与 SSD 上表现分化最明显的参数之一——HDD 上延迟写省下的随机写代价远大于 SSD，但代价是后续读取可能要穿透 RocksDB，具体取舍必须结合读写比例实测，没有普适答案。
@@ -278,7 +278,7 @@ BlueStore 对小写使用 **WAL 写**路径：
 
 ### 4.4 压缩：zstd、snappy 与 lz4
 
-BlueStore 在数据落盘前可做透明压缩，读取时解压，且支持 **per-pool 的压缩指纹**——同一个集群里，归档池开 zstd、数据库备份池开 snappy、时序池干脆不压，各走各的策略。pool 级设置会覆盖 store 级默认值，常用操作如 `ceph osd pool set <pool> compression_mode aggressive`。除模式外，还有三个参数值得了解：`compression_algorithm` 选算法，`compression_required_ratio`（默认 0.875 附近）规定压缩后与原大小的比值必须优于该阈值才真正落盘压缩块，`compression_min_blob_size` 避免对过小的块做无谓压缩。
+BlueStore 在数据落盘前可做透明压缩，读取时解压，且支持 per-pool 的压缩指纹——同一个集群里，归档池开 zstd、数据库备份池开 snappy、时序池干脆不压，各走各的策略。pool 级设置会覆盖 store 级默认值，常用操作如 `ceph osd pool set <pool> compression_mode aggressive`。除模式外，还有三个参数值得了解：`compression_algorithm` 选算法，`compression_required_ratio`（默认 0.875 附近）规定压缩后与原大小的比值必须优于该阈值才真正落盘压缩块，`compression_min_blob_size` 避免对过小的块做无谓压缩。
 
 | 算法 | 速度 | 压缩比 | 适用场景 |
 | :--- | :---: | :---: | :--- |
@@ -291,7 +291,7 @@ BlueStore 在数据落盘前可做透明压缩，读取时解压，且支持 **p
 
 ### 4.5 校验和与静默损坏的防线
 
-BlueStore 在**写入数据时计算校验和（Checksum）**，在读取时验证，实现端到端的数据完整性保护。这是 FileStore 不具备的能力。
+BlueStore 在写入数据时计算校验和（Checksum），在读取时验证，实现端到端的数据完整性保护。这是 FileStore 不具备的能力。
 
 Checksum 覆盖范围：
 - 对象数据的每个 block（默认 4KB 或 64KB 粒度）
@@ -301,9 +301,9 @@ Checksum 覆盖范围：
 
 | 算法 | 计算速度 | 检测能力 | 适用场景 |
 | :--- | :---: | :---: | :--- |
-| **none** | 最快 | 无 | 不需要数据完整性检查 |
+| none | 最快 | 无 | 不需要数据完整性检查 |
 | **crc32c** | 快（硬件加速） | 好 | 默认，推荐 HDD |
-| **crc32c_16 / crc32c_8** | 快 | 更细粒度 | 需要小粒度定位损坏块时 |
+| crc32c_16 / crc32c_8 | 快 | 更细粒度 | 需要小粒度定位损坏块时 |
 | **xxhash32** | 极快 | 好 | 推荐高速 SSD |
 | **xxhash64** | 极快 | 更好 | 推荐 NVMe，高并发场景 |
 
@@ -311,7 +311,7 @@ Checksum 覆盖范围：
 > 磁盘（尤其是 HDD）存在一种故障模式：磁盘硬件不报告错误，但返回的数据实际上与写入时不同（bit rot、磁头错位等）。操作系统和上层应用无法感知，数据悄无声息地损坏。
 > BlueStore 的端到端 Checksum 是检测这类问题的关键手段。配合 Scrub（定期扫描，详见 [[中间件/Ceph/06 Scrub 与数据校验——静默错误的防线|06 Scrub 篇]]），可以在数据被用户读到之前发现并自动修复静默损坏。
 
-这里值得把两种防线的分工说透：**校验和是单副本的自证**——读一块数据，重算摘要与存储的摘要对比，能发现"这块数据自己坏了"；**Scrub 是副本间的互证**——比对 Primary 与 Replica 的同一对象，能发现"副本之间不一致"。前者不需要网络，后者不依赖校验和覆盖完整，两者互补才构成完整防线。Deep Scrub 读数据时会顺带验证校验和，所以校验和算法的选择也直接影响 Deep Scrub 的 CPU 成本。
+这里值得把两种防线的分工说透：**校验和是单副本的自证**——读一块数据，重算摘要与存储的摘要对比，能发现"这块数据自己坏了"；Scrub 是副本间的互证——比对 Primary 与 Replica 的同一对象，能发现"副本之间不一致"。前者不需要网络，后者不依赖校验和覆盖完整，两者互补才构成完整防线。Deep Scrub 读数据时会顺带验证校验和，所以校验和算法的选择也直接影响 Deep Scrub 的 CPU 成本。
 
 ---
 
@@ -330,13 +330,13 @@ object_key → [(offset_in_object, length, disk_offset), ...]
 
 **omap 数据**：对象的持久化 KV 映射（对象头部存储 omap 的 RocksDB key 前缀）。CephFS 的文件目录 inode 大量使用 omap。
 
-**空间分配信息（Allocator 状态）**：记录数据盘上哪些块已使用、哪些块空闲。Ceph Nautilus 引入了基于 Bitmap 的 Allocator，状态直接存储在 RocksDB 中（不需要单独的文件）。
+空间分配信息（Allocator 状态）：记录数据盘上哪些块已使用、哪些块空闲。Ceph Nautilus 引入了基于 Bitmap 的 Allocator，状态直接存储在 RocksDB 中（不需要单独的文件）。
 
 ### 5.2 RocksDB 的性能是 BlueStore 的关键
 
 由于几乎所有对象的读写都需要查询 RocksDB（获取 Extent 映射），RocksDB 的性能直接决定了 OSD 的 IO 性能。
 
-**为什么 DB 盘（NVMe）能显著提升性能**：
+为什么 DB 盘（NVMe）能显著提升性能：
 
 RocksDB 是 LSM-Tree 结构（参见 [[中间件/Leveldb/01 LevelDB 全局架构——LSM-Tree 的写优化设计]]，Compaction 机制详见 [[中间件/Leveldb/04 Compaction——分层合并与版本管理|LevelDB Compaction 篇]]），写入数据时先写内存 MemTable，再刷新到磁盘 SST 文件。SST 文件在后台定期 Compaction（合并）。Compaction 会产生大量随机读 + 顺序写，如果 SST 文件在 HDD 上，Compaction 期间的 IO 竞争会导致对象读写延迟显著升高（因为 HDD 的随机 IO 能力有限）。
 
@@ -363,7 +363,7 @@ BlueFS 管理 DB 盘和 WAL 盘（如果有），这些设备也是直接以裸�
 
 理解了 BlueStore 内部，再把镜头拉远看 OSD 进程整体。一个客户端写请求到达 OSD 后的旅程是：Messenger 收包 → 进入 op 队列 → 工作线程取出并加 PG 锁 → 调用 BlueStore 提交 IO → 回调完成并应答。这条流水线的每个环节都可能是延迟来源，而 OSD 对它的改造有一条清晰的历史线索。
 
-Luminous（2017）之前，OSD 的客户端操作走单一线程池，所有 PG 的请求在同一组线程上排队，一把大锁保护共享状态，多核扩展性很差。Luminous 引入**分片 op 队列（sharded op queues）**：队列按 PG 哈希拆成多个 shard，每个 shard 绑定独立线程（HDD 默认 5 个 shard、每 shard 1 线程；SSD 默认 8 个 shard、每 shard 2 线程），不同 PG 的请求互不干扰，锁粒度随分片摊薄。这次改造与 BlueStore 同年落地并非巧合——两者共同构成了 Luminous 性能跃升的基础。
+Luminous（2017）之前，OSD 的客户端操作走单一线程池，所有 PG 的请求在同一组线程上排队，一把大锁保护共享状态，多核扩展性很差。Luminous 引入分片 op 队列（sharded op queues）：队列按 PG 哈希拆成多个 shard，每个 shard 绑定独立线程（HDD 默认 5 个 shard、每 shard 1 线程；SSD 默认 8 个 shard、每 shard 2 线程），不同 PG 的请求互不干扰，锁粒度随分片摊薄。这次改造与 BlueStore 同年落地并非巧合——两者共同构成了 Luminous 性能跃升的基础。
 
 顺带一提网络层：社区在 2016 年前后试验过基于 DPDK 的用户态网络栈（配合 async messenger），希望绕过内核协议栈降低延迟，但复杂的部署要求与有限的收益使它终究没有成为生产主流，主流路径至今仍是内核 TCP 之上的 async messenger。对多数使用者而言，网络调优的优先级远低于磁盘与内存——慢请求的大头从来不在网卡上。
 
@@ -391,7 +391,7 @@ graph TD
 
 ### 6.2 op 队列与优先级
 
-队列不是先来先服务的。OSD 的 op 队列按**优先级（priority）**调度，默认使用加权优先级队列（WeightedPriorityQueue, WPQ）——Kraken 引入、Luminous 起成为默认——高优先级的 op 优先出队。优先级体系里有两个关键默认值：客户端操作 `osd_client_op_priority` 为 63，恢复操作 `osd_recovery_op_priority` 仅为 3，相差二十倍。这个悬殊的差距是刻意设计：**恢复流量必须给业务让路**，宁可恢复慢一点，也不能让在线请求在队列里饿死。
+队列不是先来先服务的。OSD 的 op 队列按优先级（priority）调度，默认使用加权优先级队列（WeightedPriorityQueue, WPQ）——Kraken 引入、Luminous 起成为默认——高优先级的 op 优先出队。优先级体系里有两个关键默认值：客户端操作 `osd_client_op_priority` 为 63，恢复操作 `osd_recovery_op_priority` 仅为 3，相差二十倍。这个悬殊的差距是刻意设计：**恢复流量必须给业务让路**，宁可恢复慢一点，也不能让在线请求在队列里饿死。
 
 不过优先级只解决"谁先走"，不解决"队列归属"。`osd_op_queue_cut_off` 参数决定不同优先级的 op 进入哪一层队列（低优先级队列或高优先级队列），影响的是 Primary 与副本之间 op 的调度顺序；较新版本还引入了 mClock 调度器，试图用 QoS 模型为客户端、恢复、Scrub 分别预留带宽，是否默认启用随版本而异，升级前应查阅对应 release notes。这些机制的共同目标只有一个：让不同类型的 IO 在同一块磁盘上按业务价值分配带宽，而不是按到达顺序拼运气。
 
@@ -406,7 +406,7 @@ graph TD
 | **磁盘饱和** | 慢请求集中在个别 OSD，持续整个高峰期 | 该 OSD 设备 util 长期 100%，`iostat` 写延迟抬升 |
 | **恢复抢 IO** | 集群刚经历 OSD 故障/扩容后集中出现 | `ceph -s` 显示 recovery/backfill 活跃，恢复速率与慢请求此消彼长 |
 | **锁等待** | op 卡在 PG 锁或 BlueStore 内部锁上 | `dump_ops_in_flight` 显示大量 op 停在锁等待阶段 |
-| **Compaction 停顿** | 周期性尖刺，与 RocksDB 后台合并同步 | `perf dump rocksdb` 中 stall 指标增长，DB 盘延迟抖动 |
+| Compaction 停顿 | 周期性尖刺，与 RocksDB 后台合并同步 | `perf dump rocksdb` 中 stall 指标增长，DB 盘延迟抖动 |
 
 诊断的标准动作是两条命令：`ceph daemon osd.N dump_historic_ops` 看已完成请求的耗时分布，`ceph daemon osd.N dump_ops_in_flight` 看当前卡住的 op 停在哪个阶段。前者回答"慢了多少"，后者回答"慢在哪一步"——两者结合，四类成因基本可以当场分辨，笔者建议把这两条做成别名常备手边。此外，集群日志里的 slow request 行通常自带线索：op 停在 waiting for locks 附近多为锁等待，waiting for io 多为设备层排队，而成批出现且集中在恢复中的 PG 上，多半是恢复抢 IO。先读日志再跑工具，是最省力的诊断顺序。
 
@@ -417,7 +417,7 @@ graph TD
 
 既然磁盘带宽是稀缺资源，与其让所有请求涌到设备层排队爆炸，不如在上游有序放行——这就是限流（Throttling）的设计意图。BlueStore 在提交路径上按字节数与"IO 代价"双重计费：`bluestore_throttle_bytes` 限制在途数据量，`bluestore_throttle_deferred_bytes` 单独约束走 WAL 延迟路径的量，`bluestore_throttle_cost_per_io_hdd/ssd` 把每个 op 折算成等效字节数参与计费，超过阈值的请求就地排队等待。代价参数按设备类型区分，正是因为 HDD 与 SSD 的"一个 IO 值多少带宽"完全不同。
 
-恢复路径同样有限流：恢复 op 的优先级（前述的 3）决定它在队列中的地位，`osd_recovery_max_active` 等参数控制同时恢复的对象数，配合 `osd_recovery_sleep_*` 在恢复批次之间主动留白，把设备让给业务流量。这套机制的本质与景区限流异曲同工——**与其让游客在山道上堵死，不如在门口按容量放行**。队列有界，延迟才有上界；这也是为什么调大限流参数"看起来恢复更快了"，却常常以业务 P99 延迟恶化为代价。
+恢复路径同样有限流：恢复 op 的优先级（前述的 3）决定它在队列中的地位，`osd_recovery_max_active` 等参数控制同时恢复的对象数，配合 `osd_recovery_sleep_*` 在恢复批次之间主动留白，把设备让给业务流量。这套机制的本质与景区限流异曲同工——与其让游客在山道上堵死，不如在门口按容量放行。队列有界，延迟才有上界；这也是为什么调大限流参数"看起来恢复更快了"，却常常以业务 P99 延迟恶化为代价。
 
 > [!note] 设计哲学：延迟的可预测性比吞吐的峰值更重要
 > 限流、优先级、恢复让路，三套机制共享同一个信念：分布式存储面向的是成千上万的并发客户端，一次失控的队列堆积会同时惩罚所有用户，而有序的排队只惩罚排在后面的那一部分。把队列留在可控的地方、把延迟的上界交给机制而不是运气，是存储引擎对上层应用最朴素的承诺。
@@ -448,7 +448,7 @@ sequenceDiagram
     O->>O: 逐 PG 进入 Peering，之后恢复服务
 ```
 
-这个序列解释了两个常见的运维现象。其一，**大容量且碎片化严重的 OSD 启动慢**——分配器位图要从 RocksDB 装载，位图大小与磁盘容量、碎片程度正相关，几十 TB 的 HDD 冷启动花几分钟并不罕见。其二，**启动后 PG 短暂不可用是正常的**——Peering 需要时间，此时 `ceph -s` 里出现短暂 degraded 属于正常过程，不要急于干预（Peering 的细节在 [[中间件/Ceph/05 PG 状态机与数据一致性——Peering、Recovery 与 Backfill|05 PG 状态机篇]] 展开）。
+这个序列解释了两个常见的运维现象。其一，大容量且碎片化严重的 OSD 启动慢——分配器位图要从 RocksDB 装载，位图大小与磁盘容量、碎片程度正相关，几十 TB 的 HDD 冷启动花几分钟并不罕见。其二，启动后 PG 短暂不可用是正常的——Peering 需要时间，此时 `ceph -s` 里出现短暂 degraded 属于正常过程，不要急于干预（Peering 的细节在 [[中间件/Ceph/05 PG 状态机与数据一致性——Peering、Recovery 与 Backfill|05 PG 状态机篇]] 展开）。
 
 ### 7.2 bluefs-bdev：DB/WAL 盘的迁移与扩容
 
@@ -466,7 +466,7 @@ BlueStore 相关的集群警告（HEALTH_WARN）有几类高频面孔，处置�
 
 | 警告 | 含义 | 处置建议 |
 | :--- | :--- | :--- |
-| **BlueStore spurious read errors** | 读返回 EIO 但重试成功，多为瞬时介质错误 | 查 `dmesg` 与 SMART 确认介质状态；对相关 PG 触发 deep-scrub 验证；持续出现则准备换盘 |
+| BlueStore spurious read errors | 读返回 EIO 但重试成功，多为瞬时介质错误 | 查 `dmesg` 与 SMART 确认介质状态；对相关 PG 触发 deep-scrub 验证；持续出现则准备换盘 |
 | **BlueFS 碎片化偏高** | 分配器空闲空间零散，大对象写性能下降 | 用 `bluestore allocator score` 查看评分；扩容 DB 盘或规划数据重平衡 |
 | **BlueFS 空间不足** | DB 盘接近写满，omap 增长超预期 | 先 `bluefs-bdev-expand`；根治靠业务侧清理（bucket 索引、目录项）或迁移到更大 DB 盘 |
 | **slow ops 持续** | 请求延迟超阈值（默认 30s） | 按第 6 章四分类定位，勿盲目重启 |
@@ -512,7 +512,7 @@ BlueStore 在写密集场景（小 IO 随机写）的提升最显著，主要得
 BlueStore 的存储效率并非完美。由于 RocksDB 的 LSM-Tree 特性，元数据存在写放大（Write Amplification）：
 
 - **RocksDB WAL**：每次对象写操作都有一次 RocksDB WAL 写入（记录 Extent 映射变更）
-- **RocksDB Compaction**：LSM-Tree 的多层 Compaction 会将每条元数据记录重写多次
+- RocksDB Compaction：LSM-Tree 的多层 Compaction 会将每条元数据记录重写多次
 
 对于元数据密集型工作负载（如 RGW 的海量小对象），RocksDB 的写放大是需要关注的问题。Ceph 提供了 `bluestore_prefer_deferred_size` 等参数来调整小写的处理方式，平衡延迟和写放大。
 
@@ -520,7 +520,7 @@ BlueStore 的存储效率并非完美。由于 RocksDB 的 LSM-Tree 特性，元
 
 | 来源 | 机制 | 缓解手段 |
 | :--- | :--- | :--- |
-| **RocksDB Compaction** | 元数据随 LSM 层级下沉被反复重写，写放大系数与层深相关 | DB 盘上 NVMe 吞吐换放大；控制 SST 大小与层深；参见 [[中间件/Leveldb/04 Compaction——分层合并与版本管理|LevelDB Compaction 篇]] |
+| RocksDB Compaction | 元数据随 LSM 层级下沉被反复重写，写放大系数与层深相关 | DB 盘上 NVMe 吞吐换放大；控制 SST 大小与层深；参见 [[中间件/Leveldb/04 Compaction——分层合并与版本管理|LevelDB Compaction 篇]] |
 | **COW 与分配粒度** | 小写按 min_alloc_size 分配新块，HDD 上 4KB 写实占 64KB；快照共享 blob 被写时拆分 | 调大 prefer_deferred_size 让小写走 WAL；按设备选 min_alloc_size；业务侧避免过度打快照 |
 | **WAL 与校验和元数据** | 每次写附带 WAL 记录与 csum 记录，元数据流量与业务流量同量级增长 | deferred 批量合并 WAL 写；权衡 csum 块粒度；压缩减少落盘字节 |
 
@@ -553,7 +553,7 @@ Scrub 是 Ceph 的主动数据校验机制：OSD 定期扫描自己管理的 PG�
 
 **Scrub（轻量级）**：比较同一 PG 的 Primary OSD 和 Replica OSD 上的对象元数据（对象列表、大小、修改时间、xattrs），不读取对象完整数据。速度快，通常每天执行一次。
 
-**Deep Scrub（深度）**：读取对象的完整数据，计算 Checksum 并与存储的 Checksum 对比。速度慢（需要读取全部数据），通常每周或每月执行一次，对 IO 影响较大，建议在业务低峰期进行。
+Deep Scrub（深度）：读取对象的完整数据，计算 Checksum 并与存储的 Checksum 对比。速度慢（需要读取全部数据），通常每周或每月执行一次，对 IO 影响较大，建议在业务低峰期进行。
 
 调度上，Scrub 的优先级同样低于客户端 IO——它与 Recovery 共享"让路"的待遇，但比 Recovery 更容易与业务峰值撞车，因为它按时间窗口周期性触发，而 Recovery 只在故障后出现。`osd_scrub_load_threshold` 一类参数允许在集群负载过高时推迟 Scrub，配合时间窗口基本可以做到"业务无感"；不过推迟不等于取消，`osd_scrub_max_interval` 到期后集群会强制执行，这是防止 Scrub 被"永远推迟"的兜底——校验债和恢复债一样，迟早要还。
 
@@ -586,7 +586,7 @@ Scrub 与第 4 章的校验和机制是同一道防线的两段：校验和负�
 
 ## 第 10 章 小结
 
-BlueStore 的本质是一个**为 RADOS 对象语义量身定制的存储引擎**，通过以下核心设计超越了 FileStore：
+BlueStore 的本质是一个为 RADOS 对象语义量身定制的存储引擎，通过以下核心设计超越了 FileStore：
 
 1. **裸设备直管**：绕过本地文件系统，消除文件系统元数据开销和双写问题，写性能提升最高 2x
 2. **RocksDB 内嵌**：将对象元数据（Extent 映射、xattrs、omap）统一存储在 RocksDB 中，元数据查询稳定高效，支持原子事务

@@ -14,7 +14,7 @@ aliases: []
 
 ## 第 88 章：关于 50% 的那点事（That 50% Thing）
 
-**Tanya Reilly｜Squarespace**
+Tanya Reilly｜Squarespace
 
 传统的运维模式是：软件工程师把服务“扔到墙那边”，交给专门的团队去保证它在生产环境中跑起来。系统管理员靠英雄主义把站点维持在线，同时再把那些棱角磨平、自动化掉。救火，本来就是工作的一部分。
 
@@ -38,7 +38,7 @@ SRE 已经抛弃了很多系统管理员时代的英雄文化。我们会小心�
 
 ## 第 89 章：追随安全关键系统的路径（Following the Path of Safety-Critical Systems）
 
-**Heidy Khlaaf｜Adelard**
+Heidy Khlaaf｜Adelard
 
 安全关键系统（SCS, safety-critical systems）是指：一旦失效或误动作，可能导致人员死亡或重伤、设备或财产遭受严重损失，或对环境造成危害的系统。尽管风险如此之高，这类系统却常常充斥着复杂软件，从而引入更多有害行为的可能性。因此，这些系统往往要接受严格的监管框架，并要求使用严谨的开发技术，以尽量降低负面行为。
 
@@ -59,7 +59,7 @@ IEC 61508 中各类开发方法的使用，很大程度上取决于系统所要�
 
 ## 第 90 章：适用且可行的静态分析（Applicable and Achievable Static Analysis）
 
-**Heidy Khlaaf｜Adelard**
+Heidy Khlaaf｜Adelard
 
 静态分析（SA, static analysis）是一种在不执行代码的情况下分析软件属性的方法，其严谨程度差异很大，从语法检查（例如 lint）到形式化验证（formal verification）都包含在内。SA 可以是人工的，也可以是自动的；前者通常需要数学证明，后者则依赖静态分析器自动检查。
 
@@ -130,7 +130,7 @@ SRE 或运维团队的一项重要职责，就是主动管理风险。这类工�
 
 ## 第 93 章：危机中的 SRE（SRE in Crisis）
 
-**Niall Murphy｜Microsoft**
+Niall Murphy｜Microsoft
 
 引发大规模骚乱的种族关系紧张；硅谷里新创业公司不断涌现；在英国煽动起来的反移民情绪；来自亚洲的致命疫情。听起来像今天，但那是 1968 年。
 
@@ -158,7 +158,7 @@ SRE 或运维团队的一项重要职责，就是主动管理风险。这类工�
 
 ## 第 94 章：预期风险的边界（Expected Risk Limitations）
 
-**Blake Bisset｜Microsoft Azure**
+Blake Bisset｜Microsoft Azure
 
 我通常采用两种主要的风险分析方法。
 
@@ -180,7 +180,7 @@ SRE 或运维团队的一项重要职责，就是主动管理风险。这类工�
 
 ## 第 95 章：超越局部风险：把愤怒的小鸟也算进去（Beyond Local Risk: Accounting for Angry Birds）
 
-**Blake Bisset｜Microsoft Azure**
+Blake Bisset｜Microsoft Azure
 
 数据驱动分析，只有在应用于我们已经知道自己存在的问题时，才能给出我们想要的工程投入指导——或者说，至少是我们本该知道的问题。它们已经在风险登记册里：我们见过、并且如果真的把历史实现风险量化起来，通常还见过不少次的东西。
 
@@ -202,7 +202,7 @@ SRE 或运维团队的一项重要职责，就是主动管理风险。这类工�
 
 ## 第 96 章：来自软件安全极客的一句话（A Word from Software Safety Nerds）
 
-**J. Paul Reed｜Netflix**
+J. Paul Reed｜Netflix
 
 任何被安排去照料哪怕是最普通服务的 SRE，迟早都会迎来一个 Bad Day™。事故结束后，我们会进入 postmortem。运营复盘——如果你的故障没有真的造成死亡，这大概是我们软件开发者和运维工程师更准确的说法——对你来说大概率并不陌生。也许你不知道的是：软件安全领域里的人，正在越来越关注安全这个概念，以及我们作为个人、团队和整个组织如何从事故中学习。
 
@@ -228,7 +228,7 @@ SRE 或运维团队的一项重要职责，就是主动管理风险。这类工�
 
 ## 第 97 章：事故：一扇窥见缺口的窗（Incidents: A Window into Gaps）
 
-**Lorin Hochstein｜Netflix**
+Lorin Hochstein｜Netflix
 
 事故迫使我们面对一个现实：系统并不总会按照我们的预期运行。这让人不舒服，而我们总希望通过弄清系统为什么坏掉，来重新获得这种信心。但我们从事故里能学到的不止是“如何防止同样的问题再次发生”。我们还能识别出组织内部存在的一系列缺口（gaps）——那些我们有机会修补的缺陷。
 
@@ -250,7 +250,7 @@ SRE 或运维团队的一项重要职责，就是主动管理风险。这类工�
 
 ## 第 98 章：SRE 的第三时代（The Third Age of SRE）
 
-**Björn “Beorn” Rabenstein｜Grafana Labs**
+Björn “Beorn” Rabenstein｜Grafana Labs
 
 在第一个时代，SRE 还是 Google 的专属知识，只有通过扩散，外界才慢慢知道它。
 

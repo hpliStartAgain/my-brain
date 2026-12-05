@@ -20,7 +20,7 @@ aliases: []
 
 它们还有一个共同的"收尾"性质：前面所有篇章讨论的都是"如何把数据包送到"，本篇的两个组件是数据包上路之前的最后两道关——NetworkPolicy 在语义层决定"这条路该不该走"，CoreDNS 在寻址层决定"这条路通往谁"。一个集群即使 CNI 与 Service 全部正常，只要这两个组件任一出问题，从用户视角看就是"网络坏了"——这也是它们值得单独一篇的分量所在。
 
-理解它们各自"管哪一段"是排障的第一步：NetworkPolicy 作用在**报文进入/离开 Pod 的那一刻**（filter 层），CoreDNS 作用在**连接建立之前的寻址环节**（应用层语义）。两者没有数据路径上的交集，但共同定义了"一次通信在语义上是否成立"。把它们并置的另一个好处是能看到 Kubernetes 声明式 API 的两个极端：NetworkPolicy 是"声明意图、由各 CNI 自由实现"的弱规范（语义有实现差异），CoreDNS 则是"功能强收敛、行为高度确定"的强实现——同一个"声明式"哲学，在两个组件上走出了完全不同的形态。
+理解它们各自"管哪一段"是排障的第一步：NetworkPolicy 作用在报文进入/离开 Pod 的那一刻（filter 层），CoreDNS 作用在**连接建立之前的寻址环节**（应用层语义）。两者没有数据路径上的交集，但共同定义了"一次通信在语义上是否成立"。把它们并置的另一个好处是能看到 Kubernetes 声明式 API 的两个极端：NetworkPolicy 是"声明意图、由各 CNI 自由实现"的弱规范（语义有实现差异），CoreDNS 则是"功能强收敛、行为高度确定"的强实现——同一个"声明式"哲学，在两个组件上走出了完全不同的形态。
 
 排障时还有一个更朴素的定位顺序值得先立起来：凡是"服务名不通"，先怀疑 DNS；凡是"IP 通但特定端口/方向不通"，先怀疑策略；凡是"所有 Pod 都不通"，先怀疑 CNI 数据面。这条口诀把本篇与前六篇的分工压缩成一句话——拿到一个"不通"的工单，先用它把嫌疑域砍到一层，再进对应章节的细排。
 
@@ -30,11 +30,11 @@ aliases: []
 
 ### 2.1 默认全连通的安全债
 
-Kubernetes 的 Pod 网络有一条贯穿始终的默认假设：**任意 Pod 可以与任意 Pod 通信**。这条假设让集群开箱即通，也让它在安全视角下毫无边界——没有策略时，前端 Pod 可以直接连数据库，一个被攻陷的服务可以扫描整个 Pod CIDR 寻找下一个目标。在单一团队的小集群里这只是理论风险；在多租户、多业务混部、或要过合规审计（PCI-DSS 的最小权限条款是常客）的集群里，它是要命的债。
+Kubernetes 的 Pod 网络有一条贯穿始终的默认假设：任意 Pod 可以与任意 Pod 通信。这条假设让集群开箱即通，也让它在安全视角下毫无边界——没有策略时，前端 Pod 可以直接连数据库，一个被攻陷的服务可以扫描整个 Pod CIDR 寻找下一个目标。在单一团队的小集群里这只是理论风险；在多租户、多业务混部、或要过合规审计（PCI-DSS 的最小权限条款是常客）的集群里，它是要命的债。
 
 这个"默认全通"不是疏忽，而是有意的选择：Kubernetes 把"连通性"定义为基线保障，把"隔离"留给了可选的策略层。这个选择的历史背景是早期容器网络的首要难题是"让 Pod 互通"本身，安全是后话；但它留下了一个至今仍在的默认暴露面——绝大多数中小集群的所有 Pod，至今仍在白名单之外裸奔。
 
-NetworkPolicy 给出的答案是**白名单模型**：一个 Pod 一旦被某条策略的 `podSelector` 选中，它就进入受保护状态——只允许被显式声明的流量，其余一律拒绝。没被任何策略选中的 Pod 则维持默认的全连通。这个"声明即生效"的语义是整个模型的轴心：**NetworkPolicy 里没有"拒绝"这个动词**，只有"允许"——拒绝是白名单模型的默认余量。这一条语义是整个机制里最反直觉、也最容易写错的地方，后面会反复回到它。
+NetworkPolicy 给出的答案是**白名单模型**：一个 Pod 一旦被某条策略的 `podSelector` 选中，它就进入受保护状态——只允许被显式声明的流量，其余一律拒绝。没被任何策略选中的 Pod 则维持默认的全连通。这个"声明即生效"的语义是整个模型的轴心：NetworkPolicy 里没有"拒绝"这个动词，只有"允许"——拒绝是白名单模型的默认余量。这一条语义是整个机制里最反直觉、也最容易写错的地方，后面会反复回到它。
 
 从安全架构的视角看，NetworkPolicy 是纵深防御里"网络层"的那一道——它与应用层的 mTLS、鉴权、审计不是替代关系而是叠加关系：应用层管"调用是否合法"，网络层管"连接是否被允许存在"。一个被攻陷的容器即使绕过了应用层鉴权，Egress 策略仍能挡住它向外部 C2 服务器的回连——这就是"网络层兜底"在攻击链上的真实价值。
 
@@ -132,7 +132,7 @@ graph LR
 
 ### 2.5 policyTypes 的隐式陷阱
 
-`policyTypes` 声明本策略管 Ingress、Egress 还是两者，省略时按内容自动推断：有 `ingress` 规则就带上 `Ingress`，有 `egress` 规则就带上 `Egress`。真正危险的是另一种写法——**显式声明了 `Egress` 却没写任何 `egress` 规则**：在白名单模型下，这意味着"此方向已被管理、但没有任何允许项"，结果是所有出站流量被静默拒绝。DNS 断流、外部 API 连不通，表象五花八门，根因都是这一行。
+`policyTypes` 声明本策略管 Ingress、Egress 还是两者，省略时按内容自动推断：有 `ingress` 规则就带上 `Ingress`，有 `egress` 规则就带上 `Egress`。真正危险的是另一种写法——显式声明了 `Egress` 却没写任何 `egress` 规则：在白名单模型下，这意味着"此方向已被管理、但没有任何允许项"，结果是所有出站流量被静默拒绝。DNS 断流、外部 API 连不通，表象五花八门，根因都是这一行。
 
 ```yaml
 # 危险写法：声明了 Egress 但没有任何 egress 规则
@@ -154,7 +154,7 @@ spec:
 
 `ipBlock` 是策略体系里唯一能描述"集群外对端"的手段（`cidr` + `except`），常用于"允许出口到外部 RDS"或"拒绝内网敏感段"。但它的语义边界要记清：ipBlock 匹配报文的**源/目的 IP**，不感知 Pod 身份——在 CNI 用了 SNAT（如跨节点 masquerade）的场景里，对端看到的源 IP 可能已被改写，ipBlock 的匹配会落在改写后的地址上。命名端口（`port: http` 写端口名）则把规则与具体端口号解耦，但不是所有 CNI 都完整支持——支持度差异正是下一节"实现面"要谈的主题。
 
-还有一条几乎从不被写进文档、但在生产里真实的边界：**NetworkPolicy 对"同节点通信"也生效**。两个 Pod 同在一个节点上、走同一个 bridge 通信时，它们的流量同样过该节点的 filter 链——"同一节点"不构成豁免。这个细节在"为什么同节点能通、跨节点不通"或反过来的故障里是最后一块拼图。
+还有一条几乎从不被写进文档、但在生产里真实的边界：NetworkPolicy 对"同节点通信"也生效。两个 Pod 同在一个节点上、走同一个 bridge 通信时，它们的流量同样过该节点的 filter 链——"同一节点"不构成豁免。这个细节在"为什么同节点能通、跨节点不通"或反过来的故障里是最后一块拼图。
 
 ---
 
@@ -164,7 +164,7 @@ spec:
 
 NetworkPolicy 是 Kubernetes 里少见的"声明了 API、但没绑定实现"的资源——`kubectl apply` 一个 NetworkPolicy 不会报错，但若你的 CNI 不实现它，规则就只是躺在 etcd 里的愿望清单。这也是它与传统防火墙的本质差异：iptables `-A INPUT -j DROP` 是即时生效的命令，NetworkPolicy 是一份"等待被某个实现翻译"的声明——生效与否完全取决于集群里装了哪个 CNI。
 
-还有一个更细的语义点先立起来：**"被策略选中"是按方向独立的**。一个 Pod 可以被一条策略的 `Ingress` 管着（入站白名单）、同时不被任何策略管 Egress（出站全开）——两个方向的"受保护状态"互不相干，"完全受保护"需要两条方向的策略都到位。这也是为什么规范里 `policyTypes` 是数组而非单值：方向是被逐一宣告、逐一保护的。
+还有一个更细的语义点先立起来："被策略选中"是按方向独立的。一个 Pod 可以被一条策略的 `Ingress` 管着（入站白名单）、同时不被任何策略管 Egress（出站全开）——两个方向的"受保护状态"互不相干，"完全受保护"需要两条方向的策略都到位。这也是为什么规范里 `policyTypes` 是数组而非单值：方向是被逐一宣告、逐一保护的。
 
 各家 CNI 的支持度差异巨大：
 
@@ -173,7 +173,7 @@ NetworkPolicy 是 Kubernetes 里少见的"声明了 API、但没绑定实现"的
 | **Flannel** | 不支持 | 无（纯连通性 CNI） |
 | **Calico** | 完整支持（含扩展 GlobalNetworkPolicy） | Felix → iptables 链 |
 | **Cilium** | 完整支持（含 L7 扩展 CiliumNetworkPolicy） | eBPF Map + Identity |
-| **Weave / Antrea 等** | 支持 | OVS 流表 / 各自数据面 |
+| Weave / Antrea 等 | 支持 | OVS 流表 / 各自数据面 |
 
 "Flannel 不实现 NetworkPolicy"是生产里最常被忽略的选型结论——用 Flannel 的集群等于裸奔在白名单之外，加再多 NetworkPolicy YAML 也不会有一字节的流量被拦。这也是第 3/4/5 篇把"是否支持策略"列为 CNI 选型第一维度的原因。
 
@@ -189,7 +189,7 @@ NetworkPolicy 是 Kubernetes 里少见的"声明了 API、但没绑定实现"的
 
 真正的成本集中在投影层而不是数据面：Pod 生灭、标签变化、策略增减都会触发 Felix 重算并下发规则——在 Pod 变动密集的节点上，这个"Watch → 重算 → iptables-restore"的循环是 Calico 节点 CPU 的主要来源之一，与本专栏反复强调的"控制面投影成本"一脉相承。
 
-两个实现细节值得记住。其一，**规则里的 IP 是动态维护的**：当 `podSelector` 匹配的 Pod 因重建而 IP 变化，Felix 靠 Watch 事件即时更新链上的 IP 列表——这就是为什么"选择器"能在"IP 会变"的世界里成立：IP 只是选择器的一个物化快照。其二，**ipset 是规模化的关键**：同一 Service/Selector 命中的一批后端 IP 被收进 ipset 集合，规则只引用集合名——Pod 增删改的是集合成员而非规则条目，把 O（规则数） 变更降级成 O(1) 集合操作，这与 kube-proxy 在 IPVS 模式用 ipset 压缩 masquerade 规则是同一手法。
+两个实现细节值得记住。其一，规则里的 IP 是动态维护的：当 `podSelector` 匹配的 Pod 因重建而 IP 变化，Felix 靠 Watch 事件即时更新链上的 IP 列表——这就是为什么"选择器"能在"IP 会变"的世界里成立：IP 只是选择器的一个物化快照。其二，ipset 是规模化的关键：同一 Service/Selector 命中的一批后端 IP 被收进 ipset 集合，规则只引用集合名——Pod 增删改的是集合成员而非规则条目，把 O（规则数） 变更降级成 O(1) 集合操作，这与 kube-proxy 在 IPVS 模式用 ipset 压缩 masquerade 规则是同一手法。
 
 在节点上看到的真实样貌（简化过的 `iptables-save` 输出）：
 
@@ -210,7 +210,7 @@ Cilium 用第 5 篇的 Security Identity 模型把同一件事做得更彻底：
 
 ### 3.4 下一代：AdminNetworkPolicy 与 ClusterNetworkPolicy
 
-NetworkPolicy 的命名空间作用域 + 白名单模型在"集群管理员想统一约束"的场景里力不从心——管理员要的是"先默认全拒绝、再让各团队白名单放行"的全局顺序，而标准 NetworkPolicy 无法表达"集群级默认策略 + 命名空间级例外"这种分层。SIG-Network 为此引入 **AdminNetworkPolicy（ANP）与 BaselineAdminNetworkPolicy（BANP）**（KEP-2091，1.28+ 起各 CNI 陆续实现）：它们是集群作用域资源，规则在命名空间策略之前先评估，支持显式 `Allow/Deny/Pass` 三种动作与优先级排序——把 NetworkPolicy 从"团队自管理的白名单"升级为"管理员能先圈边界、团队再在白名单内细化"的两级治理模型。当前并非所有 CNI 都完整支持，选型时需核对实现状态。
+NetworkPolicy 的命名空间作用域 + 白名单模型在"集群管理员想统一约束"的场景里力不从心——管理员要的是"先默认全拒绝、再让各团队白名单放行"的全局顺序，而标准 NetworkPolicy 无法表达"集群级默认策略 + 命名空间级例外"这种分层。SIG-Network 为此引入 AdminNetworkPolicy（ANP）与 BaselineAdminNetworkPolicy（BANP）（KEP-2091，1.28+ 起各 CNI 陆续实现）：它们是集群作用域资源，规则在命名空间策略之前先评估，支持显式 `Allow/Deny/Pass` 三种动作与优先级排序——把 NetworkPolicy 从"团队自管理的白名单"升级为"管理员能先圈边界、团队再在白名单内细化"的两级治理模型。当前并非所有 CNI 都完整支持，选型时需核对实现状态。
 
 ANP 的三个动作重新引入了 NetworkPolicy 缺失的动词：`Allow` 显式放行、`Deny` 显式拒绝、`Pass` 把判决权交还给更下层的命名空间策略——加上规则内的 `priority` 字段，管理员第一次能写"拒绝所有到 kube-system 的访问，除非命中后面这条 Allow"。这份"先评估、能拒绝、有顺序"的表达能力，是 NetworkPolicy 十年后才补上的管理面。
 
@@ -357,7 +357,7 @@ frontend 那一层没有展开，因为它的策略形态取决于入口从哪�
 
 ### 4.4 被反复踩中的两个坑
 
-第一个坑是 **DNS 例外**：一旦给 Pod 挂上 Egress 控制，UDP/TCP 53 就不再天然放行——应用瞬间失去名字解析，报"Could not resolve host"，表象像 CoreDNS 挂了而实际是策略拦了 53。凡是带 egress 的策略，`to kube-system :53` 这条例外是固定配料。第二个坑是 **Prometheus 抓取的覆盖面**：监控要抓所有 Pod 的 `/metrics`，ingress 规则得用 `namespaceSelector`（选 monitoring ns）+ `podSelector`（选 prometheus pod）的 AND 组合精确放行，而不是简单"放行 monitoring 命名空间"——后者的颗粒度把整命名空间都放进了白名单。
+第一个坑是 **DNS 例外**：一旦给 Pod 挂上 Egress 控制，UDP/TCP 53 就不再天然放行——应用瞬间失去名字解析，报"Could not resolve host"，表象像 CoreDNS 挂了而实际是策略拦了 53。凡是带 egress 的策略，`to kube-system :53` 这条例外是固定配料。第二个坑是 Prometheus 抓取的覆盖面：监控要抓所有 Pod 的 `/metrics`，ingress 规则得用 `namespaceSelector`（选 monitoring ns）+ `podSelector`（选 prometheus pod）的 AND 组合精确放行，而不是简单"放行 monitoring 命名空间"——后者的颗粒度把整命名空间都放进了白名单。
 
 ```yaml
 # 放行 monitoring 命名空间里的 prometheus 来抓所有 Pod 的 9090
@@ -391,7 +391,7 @@ spec:
 
 第一代实现 KubeDNS 是三进程缝合怪（kubedns + dnsmasq + sidecar）：dnsmasq 负责缓存、kubedns 负责查 API 生成记录、sidecar 负责健康检查——架构复杂、内存泄漏、缓存一致性问题频发。它在 1.12 前撑了三年，撑法是把 SkyDNS 的记录生成与 dnsmasq 的缓存用 sidecar 的健康检查缝在一起——三个进程之间的心跳、缓存失效、记录更新各自独立又互相依赖，任一环节慢了都会以"DNS 莫名慢"的形式出现。
 
-1.12 起 CoreDNS 接任默认：Go 编写、单进程、插件链架构，所有功能（Kubernetes 记录、缓存、转发、健康检查、metrics）都是 Corefile 里声明的插件，按需串成链。这个"核心只留框架、能力全靠插件"的设计与 CNI 在精神上同源——**把规范做小、把实现做可插拔**，是云原生组件共同的结构直觉。
+1.12 起 CoreDNS 接任默认：Go 编写、单进程、插件链架构，所有功能（Kubernetes 记录、缓存、转发、健康检查、metrics）都是 Corefile 里声明的插件，按需串成链。这个"核心只留框架、能力全靠插件"的设计与 CNI 在精神上同源——把规范做小、把实现做可插拔，是云原生组件共同的结构直觉。
 
 换代的原因值得单独写清：KubeDNS 的三进程结构里，dnsmasq 的缓存与 kubedns 的记录更新之间存在一段不可消弭的同步延迟——Pod 新建后其 DNS 记录要等 dnsmasq 缓存过期才能被正确解析，这在 Pod 生灭频繁的集群里是实打实的"刚建好的服务名解析不出来"故障。CoreDNS 的 kubernetes 插件把记录维护与应答收进同一进程的同一份内存状态，这类不一致从结构上被消灭了。
 
@@ -472,9 +472,9 @@ graph TD
 
 CoreDNS 在集群里的部署形态是一套标准的"关键基础设施"配置：以 Deployment 运行（默认 2 副本，跨节点反亲和）、以 Service（kube-dns，`10.96.0.10` 这个全集群默认 ClusterIP）暴露、配 PodDisruptionBudget 保证滚动维护时至少有一个副本存活。它是集群里为数不多的"挂了全集群受影响"的中心组件——DNS 挂了，所有靠名字通信的服务同时失联，这也是为什么它的资源配额、副本数、亲和性都按"平台关键组件"的等级对待。给一个直觉上的量级参考：一个中等规模集群里 CoreDNS 的 QPS 量级很容易上万，其中相当比例正是上一节 ndots 放大出的无效查询——CoreDNS 的容量规划从来不是"它自己需要多少"，而是"整个集群的名字查询习惯会给它压上多少"。
 
-扩容的正确姿势不是手动 `kubectl scale`，而是用 **cluster-proportional-autoscaler**：按集群节点数自动调 CoreDNS 副本数（常见配比 `nodesPerReplica: 16`、每核 256 个），让容量随集群规模线性伸缩。手动固定副本数在集群扩张后会悄悄变成单点压力——DNS 容量是"随节点数走"的，不是"随业务流量走"的。
+扩容的正确姿势不是手动 `kubectl scale`，而是用 cluster-proportional-autoscaler：按集群节点数自动调 CoreDNS 副本数（常见配比 `nodesPerReplica: 16`、每核 256 个），让容量随集群规模线性伸缩。手动固定副本数在集群扩张后会悄悄变成单点压力——DNS 容量是"随节点数走"的，不是"随业务流量走"的。
 
-它的 Service 形态有一个常被忽略的细节：`kube-dns` 这个 Service 拿到的是**集群默认的第一个 ClusterIP**（`10.96.0.10`，apiserver 的 `10.96.0.1` 之外的第二个固定地址）——这个 IP 在每个 Pod 的 resolv.conf 里被引用，一旦改变意味着全集群 Pod 的解析配置全部失效。`kube-dns` Service 因此是集群里"最不该被重建"的对象之一，它对应的 ClusterIP 事实上成了集群的一个常量。
+它的 Service 形态有一个常被忽略的细节：`kube-dns` 这个 Service 拿到的是集群默认的第一个 ClusterIP（`10.96.0.10`，apiserver 的 `10.96.0.1` 之外的第二个固定地址）——这个 IP 在每个 Pod 的 resolv.conf 里被引用，一旦改变意味着全集群 Pod 的解析配置全部失效。`kube-dns` Service 因此是集群里"最不该被重建"的对象之一，它对应的 ClusterIP 事实上成了集群的一个常量。
 
 ---
 
@@ -536,7 +536,7 @@ sequenceDiagram
 | **FQDN** | 应用里写 `s3.amazonaws.com.`（尾点） | 零侵入，但要改应用习惯 |
 | **降 ndots** | Pod `dnsConfig.options.ndots: 2` | 注意 `svc.ns` 型短名仍要触发 search |
 | **autopath** | Corefile 里给 kubernetes 插件加 `autopath` | 把 search 尝试挪到服务端做，省客户端往返但增 CoreDNS CPU |
-| **NodeLocal DNSCache** | 每节点 DaemonSet 本地缓存 | 最直接削 CoreDNS 压力，下一节展开 |
+| NodeLocal DNSCache | 每节点 DaemonSet 本地缓存 | 最直接削 CoreDNS 压力，下一节展开 |
 
 autopath 的工作方式值得展开一句：客户端照常发一次 `s3.amazonaws.com` 查询，CoreDNS 的 kubernetes 插件识别出"这个名字有 search 域候选"后，在内部按 search 顺序逐个查自己的记录库——对集群内名字直接命中返回，对非集群名直接让 forward 走上游——把客户端的"4 次往返"压缩成"1 次客户端→CoreDNS + 内部多次 lookup"。它把放大从网络层面移进了 CoreDNS 进程内，代价是 CoreDNS 每次外部查询要多跑几次内存查找——这笔账在大多数集群里是划算的，因为内存 lookup 的成本远低于网络往返。
 
@@ -559,9 +559,9 @@ spec:
 
 ### 7.1 NodeLocal DNSCache：把热点留在节点
 
-大集群里 CoreDNS 的标准减压件是 **NodeLocal DNSCache**：每个节点跑一个本地 DNS 缓存 DaemonSet，Pod 的 `nameserver` 改指向节点本地地址（`169.254.20.10`），命中即返、未命中才上行到集群 CoreDNS。它一石三鸟：削掉跨节点 DNS 跳数、摊平 CoreDNS 副本压力、规避 conntrack 在跨节点 UDP 上的伪流累积。它不是默认组件（需显式部署），但在节点数过百的集群里基本是标配。
+大集群里 CoreDNS 的标准减压件是 NodeLocal DNSCache：每个节点跑一个本地 DNS 缓存 DaemonSet，Pod 的 `nameserver` 改指向节点本地地址（`169.254.20.10`），命中即返、未命中才上行到集群 CoreDNS。它一石三鸟：削掉跨节点 DNS 跳数、摊平 CoreDNS 副本压力、规避 conntrack 在跨节点 UDP 上的伪流累积。它不是默认组件（需显式部署），但在节点数过百的集群里基本是标配。
 
-它还有一个不那么显眼但同样重要的收益：升级 CoreDNS 时**不会再有"集群范围 DNS 闪断"**——本地缓存把节点上的查询与中心 CoreDNS 解耦，CoreDNS 滚动重启期间存量节点仍能命中本地缓存应答。这个"把关键依赖从中心下沉到节点"的手法，与本专栏反复出现的"把热路径留在本机/内核"是同一哲学。
+它还有一个不那么显眼但同样重要的收益：升级 CoreDNS 时不会再有"集群范围 DNS 闪断"——本地缓存把节点上的查询与中心 CoreDNS 解耦，CoreDNS 滚动重启期间存量节点仍能命中本地缓存应答。这个"把关键依赖从中心下沉到节点"的手法，与本专栏反复出现的"把热路径留在本机/内核"是同一哲学。
 
 NodeLocal 的实现细节值得记一笔：它在节点上监听一个 link-local 地址（`169.254.20.10`），kubelet 把 Pod 的 nameserver 指到它，未命中时走节点本地的 iptables 规则或直接 socket 上行到 CoreDNS 的 ClusterIP——因为本地缓存就是节点上的普通进程，它上行查询 CoreDNS 时同样走 Service 的 DNAT 链路，这意味着 NodeLocal 与 kube-proxy 是同一条转发链路上的两个相邻环节，排查"DNS 偶发慢"时两者要一起看。
 
@@ -613,7 +613,7 @@ kubectl port-forward -n kube-system deployment/coredns 9153:9153 &
 curl localhost:9153/metrics | grep coredns_dns_requests_total
 ```
 
-一个特别容易与 NetworkPolicy 交叉的根因：**DNS 查询走的是 UDP/TCP 53 出站流量**——如果某 Pod 带了 Egress 策略而没放行 53，`nslookup` 会表现为超时而非拒绝，排查时先问"最近有没有上 Egress 策略"比查 CoreDNS 更快。
+一个特别容易与 NetworkPolicy 交叉的根因：DNS 查询走的是 UDP/TCP 53 出站流量——如果某 Pod 带了 Egress 策略而没放行 53，`nslookup` 会表现为超时而非拒绝，排查时先问"最近有没有上 Egress 策略"比查 CoreDNS 更快。
 
 ### 7.5 DNS 的故障域分层
 

@@ -1,7 +1,7 @@
 ---
 title: "17 - 在生产环境中运行Kubernetes"
 date: 2026-05-13
-tags: []
+tags: [Kubernetes, 云原生, 集群管理, 运维]
 keywords: [Kubernetes/Mastering-Kubernetes/生产环境]
 ---
 
@@ -38,12 +38,12 @@ keywords: [Kubernetes/Mastering-Kubernetes/生产环境]
 
 例如，AKS 利用了许多 Azure 服务：
 
-- **Azure Compute**：AKS 利用 Azure 计算资源（如虚拟机（VM）、可用集和规模集）来提供托管的 Kubernetes 体验。
-- **Azure Virtual Network**：AKS 与 Azure Virtual Network 集成，允许用户创建和管理自己的虚拟网络和子网。这为用户提供了对其网络布局的控制以及严格控制网络流量的能力。
-- **Azure Blob Storage**：AKS 与 Azure Blob Storage 集成，允许用户在云中存储和管理其应用程序数据。这为用户提供了可扩展、安全且高可用的应用程序存储。
-- **Azure Key Vault**：AKS 与 Azure Key Vault 集成，允许用户安全管理密码、密钥和证书等机密。这为用户提供了安全的应用程序机密存储。
-- **Azure Monitor**：AKS 与 Azure Monitor 集成，允许用户从其应用程序收集和分析指标、日志和追踪。这为用户提供了监控和故障排除其工作负载的能力。
-- **Azure Active Directory（AAD）**：AKS 与 AAD 集成，为运行 Kubernetes 集群提供安全、可靠和高可用的平台。AAD 提供了高效和安全的方式来认证和授权用户和应用程序访问集群。AAD 还可以与 Kubernetes RBAC（基于角色的访问控制）集成，以提供对集群资源的细粒度访问控制。
+- Azure Compute：AKS 利用 Azure 计算资源（如虚拟机（VM）、可用集和规模集）来提供托管的 Kubernetes 体验。
+- Azure Virtual Network：AKS 与 Azure Virtual Network 集成，允许用户创建和管理自己的虚拟网络和子网。这为用户提供了对其网络布局的控制以及严格控制网络流量的能力。
+- Azure Blob Storage：AKS 与 Azure Blob Storage 集成，允许用户在云中存储和管理其应用程序数据。这为用户提供了可扩展、安全且高可用的应用程序存储。
+- Azure Key Vault：AKS 与 Azure Key Vault 集成，允许用户安全管理密码、密钥和证书等机密。这为用户提供了安全的应用程序机密存储。
+- Azure Monitor：AKS 与 Azure Monitor 集成，允许用户从其应用程序收集和分析指标、日志和追踪。这为用户提供了监控和故障排除其工作负载的能力。
+- Azure Active Directory（AAD）：AKS 与 AAD 集成，为运行 Kubernetes 集群提供安全、可靠和高可用的平台。AAD 提供了高效和安全的方式来认证和授权用户和应用程序访问集群。AAD 还可以与 Kubernetes RBAC（基于角色的访问控制）集成，以提供对集群资源的细粒度访问控制。
 
 现在让我们来讨论在云中成功管理生产级基于 Kubernetes 的系统的关键要素之一。
 
@@ -65,7 +65,7 @@ keywords: [Kubernetes/Mastering-Kubernetes/生产环境]
 
 以下是一个显示 GCP Compute Engine 服务的一些配额的截图：
 
-![GCP Compute Engine 配额截图](images/ch17-fig01.png)
+![GCP Compute Engine 配额截图](images/ch17-fig01.jpg)
 
 现在我们了解了配额和限制是什么，让我们讨论容量规划。
 

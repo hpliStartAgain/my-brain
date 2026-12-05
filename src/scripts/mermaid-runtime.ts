@@ -1,9 +1,6 @@
 import mermaid from "mermaid"
+import { attachPanZoom, type PanZoomController } from "./pan-zoom"
 import { getMermaidThemeVariables, normalizeMermaidSource, type ThemeMode } from "../lib/mermaid-normalizer"
-
-interface PanZoomController {
-  destroy: () => void
-}
 
 const SVG_MEM_CACHE = new Map<string, string>()
 const SESSION_PREFIX = "ting-mm:"
@@ -181,127 +178,6 @@ async function renderBlock(figure: HTMLElement, mode: ThemeMode) {
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")}</code></pre>`
-  }
-}
-
-function attachPanZoom(viewport: HTMLElement, canvas: HTMLElement): PanZoomController {
-  let scale = 1
-  let tx = 0
-  let ty = 0
-  let dragging = false
-  let startX = 0
-  let startY = 0
-
-  const apply = () => {
-    canvas.style.transform = `translate(${tx}px, ${ty}px) scale(${scale})`
-  }
-
-  const fitToViewport = () => {
-    const svg = canvas.querySelector("svg")
-    if (!svg) return
-    scale = 1
-    tx = 0
-    ty = 0
-    apply()
-    const vpRect = viewport.getBoundingClientRect()
-    const svgRect = svg.getBoundingClientRect()
-    if (svgRect.width > 0 && svgRect.height > 0) {
-      const ratio = Math.min((vpRect.width * 0.88) / svgRect.width, (vpRect.height * 0.86) / svgRect.height, 2.0)
-      scale = Math.max(0.15, ratio)
-      tx = 0
-      ty = 0
-      apply()
-    }
-  }
-
-  const zoomAt = (factor: number, clientX?: number, clientY?: number) => {
-    const next = Math.min(Math.max(scale * factor, 0.12), 5)
-    if (clientX !== undefined && clientY !== undefined) {
-      const rect = viewport.getBoundingClientRect()
-      const ox = clientX - rect.left - rect.width / 2
-      const oy = clientY - rect.top - rect.height / 2
-      const ratio = next / scale
-      tx = ox - (ox - tx) * ratio
-      ty = oy - (oy - ty) * ratio
-    }
-    scale = next
-    apply()
-  }
-
-  const onWheel = (e: WheelEvent) => {
-    e.preventDefault()
-    const factor = e.deltaY < 0 ? 1.12 : 0.89
-    zoomAt(factor, e.clientX, e.clientY)
-  }
-
-  const onPointerDown = (e: PointerEvent) => {
-    if (e.button !== 0) return
-    dragging = true
-    startX = e.clientX - tx
-    startY = e.clientY - ty
-    viewport.setPointerCapture(e.pointerId)
-    viewport.style.cursor = "grabbing"
-  }
-
-  const onPointerMove = (e: PointerEvent) => {
-    if (!dragging) return
-    tx = e.clientX - startX
-    ty = e.clientY - startY
-    apply()
-  }
-
-  const onPointerUp = (e: PointerEvent) => {
-    if (!dragging) return
-    dragging = false
-    viewport.style.cursor = "grab"
-    try {
-      viewport.releasePointerCapture(e.pointerId)
-    } catch {
-      // ignore
-    }
-  }
-
-  viewport.addEventListener("wheel", onWheel, { passive: false })
-  viewport.addEventListener("pointerdown", onPointerDown)
-  viewport.addEventListener("pointermove", onPointerMove)
-  viewport.addEventListener("pointerup", onPointerUp)
-  viewport.addEventListener("pointercancel", onPointerUp)
-
-  const modal = viewport.closest("#diagram-modal")
-  const zoomInBtn = modal?.querySelector<HTMLButtonElement>("[data-modal-zoom-in]")
-  const zoomOutBtn = modal?.querySelector<HTMLButtonElement>("[data-modal-zoom-out]")
-  const fitBtn = modal?.querySelector<HTMLButtonElement>("[data-modal-fit]")
-  const resetBtn = modal?.querySelector<HTMLButtonElement>("[data-modal-reset]")
-
-  const handleIn = () => zoomAt(1.2)
-  const handleOut = () => zoomAt(0.82)
-  const handleFit = () => fitToViewport()
-  const handleReset = () => {
-    scale = 1
-    tx = 0
-    ty = 0
-    apply()
-  }
-
-  zoomInBtn?.addEventListener("click", handleIn)
-  zoomOutBtn?.addEventListener("click", handleOut)
-  fitBtn?.addEventListener("click", handleFit)
-  resetBtn?.addEventListener("click", handleReset)
-
-  requestAnimationFrame(fitToViewport)
-
-  return {
-    destroy() {
-      viewport.removeEventListener("wheel", onWheel)
-      viewport.removeEventListener("pointerdown", onPointerDown)
-      viewport.removeEventListener("pointermove", onPointerMove)
-      viewport.removeEventListener("pointerup", onPointerUp)
-      viewport.removeEventListener("pointercancel", onPointerUp)
-      zoomInBtn?.removeEventListener("click", handleIn)
-      zoomOutBtn?.removeEventListener("click", handleOut)
-      fitBtn?.removeEventListener("click", handleFit)
-      resetBtn?.removeEventListener("click", handleReset)
-    },
   }
 }
 

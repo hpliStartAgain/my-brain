@@ -58,6 +58,7 @@ aliases: ["Design a News Feed", "设计信息流"]
 我们先画出一个非常高层的信息流架构，如图 16.1。新闻来源把条目提交到后端的接入服务，然后写入数据库。用户查询我们的信息流服务，它从数据库中获取新闻并返回给用户。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Sources["Sources"] --> Ingestion["Ingestion"]
     Ingestion --> Items["News items"]
@@ -78,6 +79,7 @@ flowchart LR
 图 16.2 展示了高层架构。队列和 HDFS 数据库是 CDC（Change Data Capture，参见第 5.3 节）的例子，而从 HDFS 读取并写入 Redis 的 ETL 作业则是 CQRS（Command Query Responsibility Segregation，参见 1.4.6 节）的例子。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     subgraph NewsFeed["News Feed Service"]
         Ingestor["Ingestor"] --> Kafka1["Queue"]
@@ -133,6 +135,7 @@ ETL 作业承担以下功能：
   - 求多个中间 HDFS 表中条目 ID 的交集。这个交集就是通过所有验证的 ID。将该集合写入最终 HDFS 表，再从最终 HDFS 表读取 ID，把对应新闻条目复制并覆盖到 Redis 缓存中。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TB
     V1["Validation task 1"] --> I["Intersection task"]
     V2["Validation task 2"] --> I
@@ -147,6 +150,7 @@ flowchart TB
 可以看到，审核在信息流服务中扮演关键角色，如图 16.2 所示，也体现在 ETL 作业中。我们还可能需要针对特定用户进行审核，例如前面提到的被封禁用户不能发请求。参见图 16.4，我们可以把这些审核统一到一个审核服务中。我们会在 16.4 节进一步讨论。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     API["API Gateway"] --> Ing["Ingestor"]
     API --> BE["Backend"]
@@ -168,6 +172,7 @@ flowchart LR
 另一个方案是使用分片 SQL 实现 `{user ID, post ID}` 对，如 4.3 节所述。我们可以按哈希后的 user ID 对这张表分片，使用户 ID 随机分布在节点间，活跃用户也会随机分散，从而避免热点分片问题。当后端收到某个 user ID 的帖子请求时，它可以先对 user ID 取哈希，再请求对应的 SQL 节点。（稍后我们会讨论它如何找到合适的 SQL 节点。）包含 `{post ID, post}` 的表可以复制到每个节点，这样我们就能在这两张表之间做 JOIN。（这张表还可以包含时间戳、标签等维度列。）图 16.5 展示了分片与复制策略。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     subgraph P0["partition 0"]
         U0["User table"] --> J0["JOIN"]
@@ -188,6 +193,7 @@ flowchart LR
 参见图 16.6，我们可以把 64 位哈希 user ID 地址空间分给不同集群：cluster 0 管 `[0, (2^64-1)/4)`，cluster 1 管 `[(2^64-1)/4, (2^64-1)/2)`，cluster 2 管 `[(2^64-1)/2, 3*(2^64-1)/4)`，cluster 3 管 `[3*(2^64-1)/4, 2^64-1)`。我们可以先这样平均划分；由于各集群流量不均衡，再通过调整划分数量与大小来平衡流量。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     R["64 位哈希地址空间"] --> C0["Cluster 0"]
     R --> C1["Cluster 1"]
@@ -204,6 +210,7 @@ flowchart LR
 图 16.7 展示了采用这一设计后的信息流高层架构。用户发起请求时，后端先对 user ID 取哈希，再查 ZooKeeper 获取合适的集群名，并把 SQL 查询发送到该集群。查询发给随机 follower 节点执行，然后把结果帖子列表返回给用户。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Source["Source/Producer"] --> Q1["Queue"]
     Q1 --> Ing["Ingestor"]
@@ -232,6 +239,7 @@ flowchart LR
 我们也可以结合两种方案：当用户打开移动应用时，使用预先准备好的信息流只服务其第一次帖子请求，并只保存单节点能容纳的 post ID 数量；如果用户继续下滑，后续请求可以由 Redis 提供。图 16.8 展示了这一带 Redis 的高层架构。该方案的代价是更高的复杂度和维护开销，但能带来更低延迟和更低成本。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Source["Source/Producer"] --> Q["Queue"]
     Q --> Ing["Ingestor"]
@@ -261,6 +269,7 @@ flowchart LR
 第 15.6 节讨论了 Airbnb 的审批服务，它也是验证与内容审核的一种做法。这里我们简要讨论一下。图 16.9 展示了带审批服务的高层架构。某些 ETL 作业可能会把某些帖子标记为人工审核。我们可以把这些帖子送到审批服务做人工审核。若审核员批准帖子，它会经 Kafka 队列发送给后端并展示给用户；若审核员拒绝帖子，审批服务可以通过消息服务通知来源/客户端。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Source["Source/Producer"] --> Q["Queue"]
     Q --> Ing["Ingestor"]
@@ -376,6 +385,7 @@ WHERE p.post_id IS NULL
 图 16.10 展示了带媒体服务的高层架构。媒体上传必须是同步的，因为来源需要知道上传成功还是失败。这意味着在加入媒体后，接入器服务集群会比以前大得多。媒体服务可以把媒体存储到共享对象存储服务中，该服务跨多个数据中心复制，因此用户可以从离自己最近的数据中心访问媒体。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     subgraph NewsFeed["News Feed Service"]
         Media["Media Service"]
@@ -406,6 +416,7 @@ flowchart LR
 图 16.11 是来源上传文章的时序图。由于媒体上传的数据量远大于元数据或文本，因此媒体上传应先于把文章元数据和文本写入 Kafka 队列。如果媒体上传成功但写队列失败，我们可以向来源返回 500 错误。在上传过程中，接入器可以先对文件做哈希并把哈希值发给媒体服务，以检查该文件是否已上传；若已存在，媒体服务可返回 304 响应，从而避免昂贵的网络传输。我们注意到，在这个设计里，消费者集群可以比媒体服务集群小得多。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 sequenceDiagram
     participant S as Source
     participant I as Ingestor
@@ -429,6 +440,7 @@ sequenceDiagram
 - 从 CDN 下载媒体。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     CDN["CDN"] --- Media["Media Service"]
     Source["Source/Producer"] --> Ing["Ingestor"]

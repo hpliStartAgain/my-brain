@@ -395,7 +395,7 @@ public static UserGroupInformation getCurrentUser() throws IOException {
 }
 ```
 
-这个回落是理解所有"身份错乱"问题的钥匙：**doAs 没生效时不会报错**，而是静默地使用 `loginUser`。于是症状很少是"认证失败"，更多是"权限被拒"或者"写到了不该写的目录"，而且在日志里看到的用户名是服务账号而不是你以为的那个用户。
+这个回落是理解所有"身份错乱"问题的钥匙：doAs 没生效时不会报错，而是静默地使用 `loginUser`。于是症状很少是"认证失败"，更多是"权限被拒"或者"写到了不该写的目录"，而且在日志里看到的用户名是服务账号而不是你以为的那个用户。
 
 关于开销，可以做一次示例推算（量级判断，非基准测试）：一次 `doAs` 的成本是一次 Subject 绑定加一次 `try/finally` 恢复，在 JDK 18 之后走的是 `ScopedValue` 绑定，量级落在纳秒到微秒之间；一次 HDFS RPC 往返在毫秒量级，两者至少差三个数量级。所以"每个操作外面包一层 doAs"本身不是性能问题，真正贵的是在 doAs 里重新创建 UGI——每次 keytab 登录都要和 KDC 换票，那是一次网络往返加一次密码学运算，按百毫秒到秒计。需要频繁切换身份时，正确做法是启动阶段把 UGI 一次建好、循环复用，而不是在请求路径上反复登录。
 
@@ -523,7 +523,7 @@ flowchart LR
 | `TGT is expired. Aborting renew thread for <user>` | 重试时间已经越过票据结束时间 | 线程退出，票据彻底过期 |
 | `Exception encountered while running the renewal command for <user>` | 重登抛 IOException | 按指数退避重试，退避基数是 `hadoop.kerberos.min.seconds.before.relogin` |
 
-这四种退出的共同点是：**线程死了，进程不会死**。于是故障被推迟到票据真正过期那一刻才爆发，中间没有任何立即报错。观测上唯一可靠的信号是日志里有没有 `TGT Renewer` 线程的告警，以及 UGI 的 metrics 里 `RenewalFailures` 这类计数器是否在涨。
+这四种退出的共同点是：线程死了，进程不会死。于是故障被推迟到票据真正过期那一刻才爆发，中间没有任何立即报错。观测上唯一可靠的信号是日志里有没有 `TGT Renewer` 线程的告警，以及 UGI 的 metrics 里 `RenewalFailures` 这类计数器是否在涨。
 
 ### 6.3 惰性重登与 60 秒防抖
 
@@ -584,7 +584,7 @@ Not attempting to re-login since the last re-login was attempted less than 60 se
 
 两个失败消息指向完全不同的配置项，这是现场最省时间的判据：看到 `is not allowed to impersonate` 就去查 `.users` 与 `.groups`；看到 `Unauthorized connection for super-user` 就去查 `.hosts`。
 
-有几个配置上的坑值得单独说。白名单是**按 realUser 的短名**索引的，所以 AD 域里 principal 写成 `oozie@EXAMPLE.COM`，配置键仍是 `hadoop.proxyuser.oozie.*`。`.users` 与 `.groups` 至少要配一个：只配了 `.hosts` 而没有 `.users`/`.groups` 时，`DefaultImpersonationProvider` 在初始化阶段压根不会为这个 realUser 建立 ACL，校验时 `acl == null` 直接判失败——现象是"我明明配了 hosts，为什么还是被拒"。`.groups` 匹配的是**目标用户**的组，不是代理者的组。`.hosts` 支持通配，`*` 表示不限制来源，这在共享网关场景里等于把代理授权开到最大。
+有几个配置上的坑值得单独说。白名单是按 realUser 的短名索引的，所以 AD 域里 principal 写成 `oozie@EXAMPLE.COM`，配置键仍是 `hadoop.proxyuser.oozie.*`。`.users` 与 `.groups` 至少要配一个：只配了 `.hosts` 而没有 `.users`/`.groups` 时，`DefaultImpersonationProvider` 在初始化阶段压根不会为这个 realUser 建立 ACL，校验时 `acl == null` 直接判失败——现象是"我明明配了 hosts，为什么还是被拒"。`.groups` 匹配的是**目标用户**的组，不是代理者的组。`.hosts` 支持通配，`*` 表示不限制来源，这在共享网关场景里等于把代理授权开到最大。
 
 还有一条容易忽略的路径：`authorize()` 在 realUser 为空时**直接返回**，不做任何检查。这就是 `createRemoteUser` 造出来的 UGI 能通过代理校验的原因——它根本没有代理链。反过来说，安全上真正的门在 SASL 认证，代理校验只是第二道；把"客户端能不能伪造名字"当成安全边界，方向就反了。
 

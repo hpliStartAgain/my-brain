@@ -37,11 +37,11 @@ aliases: ["Tez 作业 AbstractMethodError", "UDF 与 hive-exec 版本不兼容"]
 
 已确认事实：
 - 失败 Vertex（Map 4）处理 `msns.mvp_dwd_event_click`，调用 `msns.parse_phone_no(content1)`
-- `parse_phone_no` 对应实现类 `ParsePhoneNo`，继承自 **`org.apache.hadoop.hive.ql.exec.UDF`（旧接口）**，不是 `GenericUDF`
+- `parse_phone_no` 对应实现类 `ParsePhoneNo`，继承自 `org.apache.hadoop.hive.ql.exec.UDF`（旧接口），不是 `GenericUDF`
 - 该 jar（`hive-udf-1.0-jar-with-dependencies.jar`）内所有自定义 UDF 均使用旧式 `extends UDF` 写法
 - 旧式 `UDF` 子类在运行时被 `GenericUDFBridge`（`GenericUDF` 的子类）包装
 - 集群 bigtop 路径的 hive-exec 中 `GenericUDF.initializeAndFoldConstants` 是 concrete 方法
-- `set hive.optimize.constant.propagation=false` 临时方案**无效**，作业仍以相同错误失败
+- `set hive.optimize.constant.propagation=false` 临时方案无效，作业仍以相同错误失败
 - **只有这个用户的作业失败**，其他作业正常，说明是该 jar 特有问题
 
 当前最优假设：Tez 容器实际加载的 hive-exec 与 bigtop 本地版本不同，容器版本中 `GenericUDF.initializeAndFoldConstants` 为 abstract，导致 `GenericUDFBridge` 无实现可调。但仍需确认 Hive Metastore 中注册的 jar 路径与分析的本地 jar 是否为同一文件。
@@ -53,7 +53,7 @@ aliases: ["Tez 作业 AbstractMethodError", "UDF 与 hive-exec 版本不兼容"]
 ### 2.1 作业基本信息
 
 - **作业类型**: Hive on Tez
-- **Application ID**: `application_1761215995979_16064496`
+- Application ID: `application_1761215995979_16064496`
 - **DAG ID**: `dag_1761215995979_16064496_2`
 - **失败 Vertex**: `Map 4`（处理表 `msns.mvp_dwd_event_click`）
 
@@ -103,7 +103,7 @@ Caused by: java.lang.AbstractMethodError:
 java.lang.AbstractMethodError: ...GenericUDF.initializeAndFoldConstants(...)
 ```
 
-`AbstractMethodError` 在 Java 中的含义：**运行时 JVM 试图调用一个被声明为 abstract 的方法，但该方法在具体实现类中没有实现**。
+`AbstractMethodError` 在 Java 中的含义：运行时 JVM 试图调用一个被声明为 abstract 的方法，但该方法在具体实现类中没有实现。
 
 ### 3.2 通过 Vertex 反查 UDF
 
@@ -114,7 +114,7 @@ java.lang.AbstractMethodError: ...GenericUDF.initializeAndFoldConstants(...)
 | Map 1 | `msns.mvp_dwd_event_base_all` | `msns.custom_decrypt(phone_no)` |
 | Map 4 | `msns.mvp_dwd_event_click` | `msns.parse_phone_no(content1)` |
 
-**Map 1 有任务成功完成**，说明 `custom_decrypt` 正常；**Map 4 全部失败**，锁定 `msns.parse_phone_no`。
+Map 1 有任务成功完成，说明 `custom_decrypt` 正常；**Map 4 全部失败**，锁定 `msns.parse_phone_no`。
 
 ### 3.3 查询 UDF 实现类与 jar 路径
 
@@ -180,7 +180,7 @@ javap -classpath /usr/bigtop/3.2.0/usr/lib/hive/lib/hive-exec-*.jar \
 # 输出：public ObjectInspector initializeAndFoldConstants(...) → concrete
 ```
 
-bigtop 版本的 `GenericUDF.initializeAndFoldConstants` 是 concrete，意味着 **bigtop 版本不是问题触发版本**。Hive-on-Tez 模式下 HS2 会将自己本地的 hive-exec 上传到 HDFS 分发给 Tez 容器，该版本与 bigtop 可能不同，尚未确认。
+bigtop 版本的 `GenericUDF.initializeAndFoldConstants` 是 concrete，意味着 bigtop 版本不是问题触发版本。Hive-on-Tez 模式下 HS2 会将自己本地的 hive-exec 上传到 HDFS 分发给 Tez 容器，该版本与 bigtop 可能不同，尚未确认。
 
 ### 3.7 排除"常量折叠触发路径"假设
 
@@ -191,13 +191,13 @@ set hive.optimize.constant.propagation=false;
 -- 加该参数后重跑失败版本 SQL
 ```
 
-结果：**仍以相同 `AbstractMethodError` 失败**。
+结果：仍以相同 `AbstractMethodError` 失败。
 
 这说明 `initializeAndFoldConstants` 的调用**不是**常量折叠优化触发的——在当前集群 Hive 版本中，`ExprNodeGenericFuncEvaluator.initialize()` 对每个 UDF 算子都会无条件调用该方法，与是否开启常量传播无关。
 
 ### 3.8 关键约束：仅此用户作业失败
 
-其他业务方作业运行正常。若根因是 Tez 容器 hive-exec 版本导致所有旧式 `UDF` 不兼容，则集群上所有使用 `extends UDF` 的函数都应失败。**"只有此用户失败"说明问题与该 jar 本身强相关**，而非集群全局问题。
+其他业务方作业运行正常。若根因是 Tez 容器 hive-exec 版本导致所有旧式 `UDF` 不兼容，则集群上所有使用 `extends UDF` 的函数都应失败。"只有此用户失败"说明问题与该 jar 本身强相关，而非集群全局问题。
 
 ---
 

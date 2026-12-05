@@ -541,7 +541,7 @@ public class AuditBeanPostProcessor implements BeanPostProcessor {
 
 第二个情形是"注册出来的 Bean 被立刻使用"。在 `BDRPP` 或 `BFPP` 里注册完定义，紧接着 `getBean` 一下"验证是否注册成功"，这个动作会把 Bean 的创建提前到步骤 6，于是它落进第六章表里的第一段，缺注入、缺回调、缺代理，且没有警告。这才是"跳过后处理器"的真实路径，与注册的早晚无关，与有没有在错误的时刻取用有关。
 
-判据只有一条：在 `BFPP` 与 `BDRPP` 里，**只碰定义，不碰实例**。要验证注册结果，用 `containsBeanDefinition`、`getBeanDefinitionNames` 这类只看注册表的方法，不要用 `getBean`。
+判据只有一条：在 `BFPP` 与 `BDRPP` 里，只碰定义，不碰实例。要验证注册结果，用 `containsBeanDefinition`、`getBeanDefinitionNames` 这类只看注册表的方法，不要用 `getBean`。
 
 ---
 

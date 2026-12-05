@@ -250,7 +250,7 @@ secrets:
 $ kubectl get secret custom-service-account-token-vbrbm -o yaml
 ```
 
-**Kubernetes 如何管理服务账户？**
+Kubernetes 如何管理服务账户？
 
 API 服务器有一个专用组件，称为**服务账户准入控制器**。它负责在 Pod 创建时检查 API 服务器是否有自定义服务账户，如果有，则检查该自定义服务账户是否存在。如果没有指定服务账户，则分配默认服务账户。
 
@@ -454,19 +454,19 @@ Policies:
 
 让我们看一些可用的插件（新的插件不断添加）：
 
-- **DefaultStorageClass**：为未指定存储类的 PersistentVolumeClaim 创建请求添加默认存储类。
-- **DefaultTolerationSeconds**：为 Pod 设置对污点的默认容忍（如果尚未设置）：`notready:NoExecute` 和 `notreachable:NoExecute`。
-- **EventRateLimit**：限制事件对 API 服务器的洪泛。
-- **ExtendedResourceToleration**：将具有特殊资源（如 GPU 和现场可编程门阵列（FPGA））的节点上的污点与请求这些资源的 Pod 上的容忍相结合。最终结果是，具有额外资源的节点将专供具有适当容忍的 Pod 使用。
-- **ImagePolicyWebhook**：这个复杂的插件连接到一个外部后端，以根据镜像决定是否应拒绝请求。
-- **LimitPodHardAntiAffinity**：在 `requiredDuringSchedulingRequiredDuringExecution` 字段中，任何指定了除 `kubernetes.io/hostname` 之外的 AntiAffinity 拓扑键的 Pod 将被拒绝。
+- DefaultStorageClass：为未指定存储类的 PersistentVolumeClaim 创建请求添加默认存储类。
+- DefaultTolerationSeconds：为 Pod 设置对污点的默认容忍（如果尚未设置）：`notready:NoExecute` 和 `notreachable:NoExecute`。
+- EventRateLimit：限制事件对 API 服务器的洪泛。
+- ExtendedResourceToleration：将具有特殊资源（如 GPU 和现场可编程门阵列（FPGA））的节点上的污点与请求这些资源的 Pod 上的容忍相结合。最终结果是，具有额外资源的节点将专供具有适当容忍的 Pod 使用。
+- ImagePolicyWebhook：这个复杂的插件连接到一个外部后端，以根据镜像决定是否应拒绝请求。
+- LimitPodHardAntiAffinity：在 `requiredDuringSchedulingRequiredDuringExecution` 字段中，任何指定了除 `kubernetes.io/hostname` 之外的 AntiAffinity 拓扑键的 Pod 将被拒绝。
 - **LimitRanger**：拒绝违反资源限制的请求。
-- **MutatingAdmissionWebhook**：调用已注册的变更 Webhook，它们能够修改其目标对象。注意，由于其他变更 Webhook 可能做出的更改，因此无法保证该更改会生效。
-- **NamespaceAutoProvision**：如果请求中的命名空间不存在，则创建它。
-- **NamespaceLifecycle**：拒绝在正在终止或不存在的命名空间中创建对象的请求。
-- **ResourceQuota**：拒绝违反命名空间资源配额的请求。
-- **ServiceAccount**：服务账户的自动化管理。
-- **ValidatingAdmissionWebhook**：准入控制器调用与请求匹配的验证 Webhook。匹配的 Webhook 被并发调用，如果其中任何一个拒绝了请求，整个请求失败。
+- MutatingAdmissionWebhook：调用已注册的变更 Webhook，它们能够修改其目标对象。注意，由于其他变更 Webhook 可能做出的更改，因此无法保证该更改会生效。
+- NamespaceAutoProvision：如果请求中的命名空间不存在，则创建它。
+- NamespaceLifecycle：拒绝在正在终止或不存在的命名空间中创建对象的请求。
+- ResourceQuota：拒绝违反命名空间资源配额的请求。
+- ServiceAccount：服务账户的自动化管理。
+- ValidatingAdmissionWebhook：准入控制器调用与请求匹配的验证 Webhook。匹配的 Webhook 被并发调用，如果其中任何一个拒绝了请求，整个请求失败。
 
 如你所见，准入控制插件的功能非常多样化。它们支持命名空间范围的策略，并主要从资源管理和安全的角度强制请求的有效性。这使得授权插件可以专注于有效操作。`ImagePolicyWebHook` 是验证镜像的网关，这是一个重大的挑战。`MutatingAdmissionWebhook` 和 `ValidatingAdmissionWebhook` 是动态准入控制的网关，你可以通过它们部署自己的准入控制器，而无需将其编译到 Kubernetes 中。动态准入控制适用于诸如资源的语义验证（所有 Pod 是否都有一组标准标签？）等任务。我们将在后面的第 16 章《管理 Kubernetes》中深入讨论动态准入控制，因为这是 Kubernetes 策略管理治理的基础。
 
@@ -596,7 +596,7 @@ Kubernetes 没有提供将配置文件加载到节点的内置机制。你通常
 
 有关将 AppArmor 配置文件加载到节点的更多详细信息，请查看以下链接：https://kubernetes.io/docs/tutorials/security/apparmor/#setting-up-nodes-with-profiles。
 
-**使用 AppArmor 保护 Pod**
+使用 AppArmor 保护 Pod
 
 由于 AppArmor 仍处于 Beta 阶段，你需以注解形式而不是正式字段来指定元数据。当它退出 Beta 阶段后，这将发生变化。
 
@@ -633,7 +633,7 @@ kubectl exec <pod-name> cat /proc/1/attr/current
 
 默认情况下，Pod 可以调度到集群中的任何节点上。这意味着配置文件应加载到每个节点上。这是 DaemonSet 的经典用例。
 
-**编写 AppArmor 配置文件**
+编写 AppArmor 配置文件
 
 手动为 AppArmor 编写配置文件并不简单。有一些工具可以提供帮助：`aa-genprof` 和 `aa-logprof` 可以为你生成配置文件，并通过在抱怨模式下运行应用程序来帮助你微调它。这些工具会跟踪你的应用程序活动以及 AppArmor 警告，并创建相应的配置文件。这种方法可行，但感觉有些笨拙。
 
@@ -872,7 +872,7 @@ daemonset.apps/calico-node
 
 Secret 在安全系统中至关重要。它们可以是诸如用户名和密码、访问 token、API 密钥、证书或加密密钥等凭据。Secret 通常很小。如果你有大量数据需要保护，你应该将其加密，并将加密/解密密钥作为 Secret 保存。
 
-**在 Kubernetes 中存储 Secret**
+在 Kubernetes 中存储 Secret
 
 Kubernetes 过去默认以明文形式将 Secret 存储在 etcd 中。这意味着对 etcd 的直接访问应受到限制并仔细保护。从 Kubernetes 1.7 开始，你现在可以在静态时（当它们由 etcd 存储时）加密你的 Secret。
 
@@ -976,7 +976,7 @@ $ k get secrets/hush-hush -o jsonpath='{.data.password}' | base64 --decode
 cutoffs
 ```
 
-**在容器中使用 Secret**
+在容器中使用 Secret
 
 容器可以通过从 Pod 挂载卷来以文件形式访问 Secret。另一种方法是将 Secret 作为环境变量访问。最后，容器（前提是其服务账户具有权限）可以直接访问 Kubernetes API 或使用 `kubectl get secret`。
 
@@ -1013,7 +1013,7 @@ $ k exec pod-with-secret -- cat /mnt/hush-hush/password
 cutoffs
 ```
 
-**使用 Vault 管理 Secret**
+使用 Vault 管理 Secret
 
 Kubernetes Secret 是在 Kubernetes 上存储和管理敏感数据的一个良好基础。然而，在 etcd 中存储加密数据只是工业级机密管理解决方案的冰山一角。这就是 Vault 的用武之地。
 
@@ -1123,7 +1123,7 @@ trouble  1/1     Running   1 (15s ago)   57s
 
 以下是 vcluster 的架构：
 
-![图 4.3: vcluster 架构](images/ch04-fig03.png)
+![图 4.3: vcluster 架构](images/ch04-fig03.jpg)
 
 让我们创建几个虚拟集群。首先安装 vcluster CLI：https://www.vcluster.com/docs/getting-started/setup。
 

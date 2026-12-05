@@ -174,7 +174,7 @@ public void multicastEvent(ApplicationEvent event, @Nullable ResolvableType even
 
 ### 2.4 调用一个监听器：两处异常处理
 
-`invokeListener` 只做一件事：看 `errorHandler` 是否配置。配了就 `try/catch Throwable` 交给它，没配就让异常沿调用栈往上走。官方注释把两种语境的后果写清楚了：没有 `errorHandler` 时，"一个监听器的异常会中断当前这次广播，并传播给事件的发布者"；配了线程池之后，"每个监听器的异常会传给执行器，但不一定会中断其他监听器"。这两句话合起来说明一件事——异常是否中断后续监听器，既不看同步还是异步，也**只看有没有 `errorHandler`**。
+`invokeListener` 只做一件事：看 `errorHandler` 是否配置。配了就 `try/catch Throwable` 交给它，没配就让异常沿调用栈往上走。官方注释把两种语境的后果写清楚了：没有 `errorHandler` 时，"一个监听器的异常会中断当前这次广播，并传播给事件的发布者"；配了线程池之后，"每个监听器的异常会传给执行器，但不一定会中断其他监听器"。这两句话合起来说明一件事——异常是否中断后续监听器，既不看同步还是异步，也只看有没有 `errorHandler`。
 
 `doInvokeListener` 里还有一层 `ClassCastException` 的抑制。原因是 lambda 写法的监听器在运行时拿不到泛型参数，容器无法判断它到底想收哪种事件，于是会把所有事件都投给它，类型不匹配时抛出的 `ClassCastException` 在这里被识别并降级成一条 trace 日志。这段代码解释了一个常见困惑：用 lambda 注册的监听器偶尔"什么都没收到"，日志级别开到 trace 才能看见原因。
 
@@ -495,7 +495,7 @@ sequenceDiagram
 
 在这种状态下，如果监听器调用了一个带 `@Transactional` 的方法（默认传播行为 `REQUIRED`），事务拦截器看到"已有事务"，就会以参与方式加入——它不会开启新事务，也不会在方法返回时提交。而原来那个事务已经提交过了，没有第二次提交。结果就是写操作执行了、没有报错、数据没落库。
 
-这不是实现缺陷，而是官方明确警告过的边界。`TransactionSynchronization#afterCommit` 的 javadoc 原文意思大致是：事务已经提交，但事务资源可能仍然活跃可访问；因此此时触发的任何数据访问代码仍会"参与"原事务，可以做清理（但不会再有提交跟随），除非显式声明它需要在独立事务中运行；结论是——从这里调用的事务操作**必须使用 `PROPAGATION_REQUIRES_NEW`**。`@TransactionalEventListener` 的类注释里也重复了这条警告，并把范围扩大到 `AFTER_ROLLBACK` 与 `AFTER_COMPLETION`。
+这不是实现缺陷，而是官方明确警告过的边界。`TransactionSynchronization#afterCommit` 的 javadoc 原文意思大致是：事务已经提交，但事务资源可能仍然活跃可访问；因此此时触发的任何数据访问代码仍会"参与"原事务，可以做清理（但不会再有提交跟随），除非显式声明它需要在独立事务中运行；结论是——从这里调用的事务操作必须使用 `PROPAGATION_REQUIRES_NEW`。`@TransactionalEventListener` 的类注释里也重复了这条警告，并把范围扩大到 `AFTER_ROLLBACK` 与 `AFTER_COMPLETION`。
 
 ```java
 // 反例：AFTER_COMMIT 里直接写库，REQUIRED 会加入已提交的事务，写入静默丢失

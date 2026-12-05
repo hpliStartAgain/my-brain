@@ -55,7 +55,28 @@ function saveScrollRecord(slug: string, pct: number, y: number) {
   }
 }
 
+export function syncListingReadState() {
+  const readSet = getReadSlugs()
+  document.querySelectorAll<HTMLElement>("[data-listing-slug]").forEach((el) => {
+    const slug = el.dataset.listingSlug
+    const done = Boolean(slug && readSet.has(slug))
+    el.classList.toggle("is-read", done)
+    const badge = el.querySelector<HTMLElement>("[data-read-badge]")
+    if (badge) badge.hidden = !done
+  })
+  document.querySelectorAll<HTMLElement>("[data-folder-slugs]").forEach((el) => {
+    try {
+      const slugs = JSON.parse(el.dataset.folderSlugs || "[]") as string[]
+      const done = slugs.filter((slug) => readSet.has(slug)).length
+      const target = el.querySelector<HTMLElement>("[data-folder-read-progress]")
+      if (target && slugs.length > 0) target.textContent = done > 0 ? `已读 ${done}/${slugs.length} 篇` : ""
+      el.classList.toggle("is-completed", slugs.length > 0 && done === slugs.length)
+    } catch {}
+  })
+}
+
 export function initReadingTracker(signal: AbortSignal) {
+  syncListingReadState()
   const mainEl = document.querySelector<HTMLElement>("main[data-note-slug]")
   const articleEl = document.getElementById("article-prose")
   if (!mainEl || !articleEl) return
@@ -113,10 +134,10 @@ export function initReadingTracker(signal: AbortSignal) {
 
   syncUi()
 
-  // Check if there is a resumable reading position (15% - 85%)
+  // Check if there is a resumable reading position (5% - 92%)
   const existing = getScrollMap()[slug]
   let resumeToast: HTMLElement | null = null
-  if (existing && existing.pct >= 15 && existing.pct <= 85 && existing.y > 260 && window.scrollY < 120) {
+  if (existing && existing.pct >= 5 && existing.pct <= 92 && existing.y > 260 && window.scrollY < 120) {
     resumeToast = document.createElement("div")
     resumeToast.className = "resume-toast"
     resumeToast.innerHTML = `

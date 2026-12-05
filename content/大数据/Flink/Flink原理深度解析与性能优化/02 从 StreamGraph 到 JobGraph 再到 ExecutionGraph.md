@@ -45,19 +45,19 @@ Flink 的执行模型可以当成一个三级的中间表示（Intermediate Repr
 graph LR
     classDef client fill:#8be9fd,stroke:#8be9fd,color:#282a36
     classDef jmcard fill:#6272a4,stroke:#bd93f9,color:#f8f8f2
-    classDef graph fill:#50fa7b,stroke:#69ff47,color:#282a36
+    classDef graphCls fill:#50fa7b,stroke:#69ff47,color:#282a36
     classDef tm fill:#ffb86c,stroke:#ffb86c,color:#282a36
 
     subgraph CL["客户端 JVM（应用模式下为 JobManager 进程内的提交线程）"]
         A["用户 DataStream 代码"]:::client
-        SG["StreamGraph<br/>StreamNode + StreamEdge<br/>逻辑拓扑，算子级粒度"]:::graph
-        JG["JobGraph<br/>JobVertex + JobEdge<br/>链接后的 Task 级粒度"]:::graph
+        SG["StreamGraph<br/>StreamNode + StreamEdge<br/>逻辑拓扑，算子级粒度"]:::graphCls
+        JG["JobGraph<br/>JobVertex + JobEdge<br/>链接后的 Task 级粒度"]:::graphCls
         A -->|"StreamGraphGenerator<br/>反向遍历 Transformation"| SG
         SG -->|"StreamingJobGraphGenerator<br/>链接 / 槽位组 / 边类型"| JG
     end
 
     subgraph JM["JobMaster（JobManager 进程）"]
-        EG["ExecutionGraph<br/>ExecutionVertex + Execution<br/>并行展开 + 结果分区"]:::graph
+        EG["ExecutionGraph<br/>ExecutionVertex + Execution<br/>并行展开 + 结果分区"]:::graphCls
         SCH["调度器 / 槽位池 / 检查点协调器"]:::jmcard
         EG --> SCH
     end
@@ -90,7 +90,7 @@ graph LR
 
 DataStream API 的每一次调用，都在后台追加一个 `Transformation` 对象：`map` 生成 `OneInputTransformation`，`keyBy` 生成 `PartitionTransformation`，`window` 生成带窗口算子的转换，`sink` 生成 `SinkTransformation`，两条流合并时生成 `TwoInputTransformation`。这些对象串成一棵以 sink 为根的树，用户在 `execute()` 之前看到的只是 `DataStream` 这个门面，真正的结构藏在 `env.getTransformations()` 里。
 
-`execute()` 触发的是 `StreamGraphGenerator.generate(env, transformations)`。它**从 sink 开始反向递归**，逐个把 `Transformation` 翻译成 `StreamNode` 与 `StreamEdge`：每个转换子类对应一个 `TransformationTranslator`（譬如 `OneInputTransformationTranslator`、`PartitionTransformationTranslator`），翻译动作就是向 `StreamGraph` 里 `addOperator`／`addSource`／`addSink` 一个节点，再通过 `addEdge` 接上上游。反向遍历的顺序决定了节点 ID 的分配顺序，这也是为什么 Web UI 里靠后的算子有时反而拿到更小的 ID。
+`execute()` 触发的是 `StreamGraphGenerator.generate(env, transformations)`。它从 sink 开始反向递归，逐个把 `Transformation` 翻译成 `StreamNode` 与 `StreamEdge`：每个转换子类对应一个 `TransformationTranslator`（譬如 `OneInputTransformationTranslator`、`PartitionTransformationTranslator`），翻译动作就是向 `StreamGraph` 里 `addOperator`／`addSource`／`addSink` 一个节点，再通过 `addEdge` 接上上游。反向遍历的顺序决定了节点 ID 的分配顺序，这也是为什么 Web UI 里靠后的算子有时反而拿到更小的 ID。
 
 这里有一个容易被忽略的性质：`StreamGraph` 的构建是纯内存的、无副作用的，因此它可以在提交之前被反复取出观察。`env.getStreamGraph()` 拿到的是同一张图，`StreamGraph#getJobGraph()` 拿到的是重写后的产物，两者都可以在本地打印成 JSON（`JSONGenerator`）或导出成 DOT，用来核对"我以为的拓扑"与"Flink 理解的拓扑"是否一致。排查拓扑类问题时，这比读日志有效得多。
 
@@ -123,7 +123,7 @@ DataStream API 的每一次调用，都在后台追加一个 `Transformation` �
 
 `StreamGraph#addVirtualPartitionNode` 会插一个不持有算子工厂、不产生任何计算的节点，它唯一的载荷是分区器与交换形式；下游真正的算子通过这个虚拟节点接上游。虚拟节点在 `StreamGraph` 里占一个 ID，看起来像算子，但生成 `JobGraph` 时会被折叠进边里——分区信息落到 `JobEdge` 上，节点本身不产出 `JobVertex`。侧输出走的是同一套机制（`addVirtualSideOutputNode`），所以侧输出也不会多出一个 Task。
 
-这套设计的价值在于把"分发"从"计算"里拆了出来。如果 `keyBy` 真的生成一个算子，它就得占用一条线程、参与链接判断、出现在 Plan 图上，还要为它分配输入输出缓冲；而它什么都不算，只是给下游的数据贴一个路由规则。**把不产生计算的东西挡在图外**，是这张图能被后续优化器干净处理的前提。
+这套设计的价值在于把"分发"从"计算"里拆了出来。如果 `keyBy` 真的生成一个算子，它就得占用一条线程、参与链接判断、出现在 Plan 图上，还要为它分配输入输出缓冲；而它什么都不算，只是给下游的数据贴一个路由规则。把不产生计算的东西挡在图外，是这张图能被后续优化器干净处理的前提。
 
 笔者的实践经验是：只要看到 `StreamGraph` 里出现 `Partition` 或 `SideOutput` 字样的节点，就该意识到它不会变成 Task，Plan 图上少一个框与它无关。真正需要在 Plan 图里核对的，是那些被链在一起的计算算子。
 
@@ -133,7 +133,7 @@ DataStream API 的每一次调用，都在后台追加一个 `Transformation` �
 
 这个标记有实际用途：自适应调度器与部分优化逻辑需要区分"用户明确要 8"与"默认落成 8"——前者在扩容时是硬约束，后者可以随可用槽位调整。同理，`maxParallelism` 也有来源之分——用户显式设过就尊重设置，没设就按并行度推一个默认值，规则是把并行度的 1.5 倍向上取到最近的 2 的幂，下限 128，上限 32768（`JobVertex` 的 `setMaxParallelism` 也明确要求不超过 `Short.MAX_VALUE + 1`）。
 
-`maxParallelism` 的真正含义是"这个算子的键空间被切成多少份"，也就是键组（Key Group）的数量。键落到哪个键组由哈希决定，键组再按比例分给各个并行子任务；并行度可以小于等于 `maxParallelism`，状态迁移时按键组整体搬动。这条关系的完整推演属于 [[大数据/Flink/Flink原理深度解析与性能优化/05 Flink 状态后端深度解析|状态后端]] 的题目，这里只需记住一句：**改并行度改的是"谁负责哪几份键组"，改不了"键空间有多大"**，后者在作业第一次跑起来时就被 `maxParallelism` 钉死。
+`maxParallelism` 的真正含义是"这个算子的键空间被切成多少份"，也就是键组（Key Group）的数量。键落到哪个键组由哈希决定，键组再按比例分给各个并行子任务；并行度可以小于等于 `maxParallelism`，状态迁移时按键组整体搬动。这条关系的完整推演属于 [[大数据/Flink/Flink原理深度解析与性能优化/05 Flink 状态后端深度解析|状态后端]] 的题目，这里只需记住一句：改并行度改的是"谁负责哪几份键组"，改不了"键空间有多大"，后者在作业第一次跑起来时就被 `maxParallelism` 钉死。
 
 ### 2.5 一张图能看见什么，不能看见什么
 
@@ -149,7 +149,7 @@ DataStream API 的每一次调用，都在后台追加一个 `Transformation` �
 
 `StreamGraph` 到 `JobGraph` 的转换由 `StreamingJobGraphGenerator` 完成，入口是 `StreamGraph#getJobGraph()`。它做的事情按顺序分五步：确定链接边界并把算子分组、为每个组创建一个 `JobVertex` 并把链上各算子的配置序列化进去、为非链接的输出创建 `JobEdge` 与 `IntermediateDataSet`、汇总槽位共享组与资源需求、把作业级的提交信息（用户 JAR、检查点设置、Savepoint 恢复设置、算子协调器等）挂到图上。整个过程没有任何网络与集群交互，纯粹是**一次内存里的图重写**。
 
-生成位置这件事在部署模式上有差别，值得先说清。会话模式与旧式每作业模式下，重写发生在提交端 JVM 里，客户端的 `main()` 跑完 `execute()` 就得到 `JobGraph`，再通过 REST 交给集群；应用模式（Application Mode）下，`main()` 本身就在 JobManager 进程里执行，重写也就在集群内完成。这解释了一个常见困惑：应用模式下客户端进程退出后，作业依然能启动，因为编译这一步根本不在它身上。三种模式的差异归 [[大数据/Flink/Flink从入门到实战/09 Flink on YARN 与 Kubernetes 生产部署|部署形态]] 那一篇，这里只需记住：`JobGraph` 一定生成在**执行 `main()` 的那个进程**里。
+生成位置这件事在部署模式上有差别，值得先说清。会话模式与旧式每作业模式下，重写发生在提交端 JVM 里，客户端的 `main()` 跑完 `execute()` 就得到 `JobGraph`，再通过 REST 交给集群；应用模式（Application Mode）下，`main()` 本身就在 JobManager 进程里执行，重写也就在集群内完成。这解释了一个常见困惑：应用模式下客户端进程退出后，作业依然能启动，因为编译这一步根本不在它身上。三种模式的差异归 [[大数据/Flink/Flink从入门到实战/09 Flink on YARN 与 Kubernetes 生产部署|部署形态]] 那一篇，这里只需记住：`JobGraph` 一定生成在执行 `main()` 的那个进程里。
 
 ### 3.2 链接的四条判据与两条附带条件
 
@@ -245,7 +245,7 @@ graph LR
 
 第三个问题是对齐与断点变少：链内的屏障处理只在链头做一次对齐，链内不再有新的对齐点，这对检查点是好事；但它同时意味着链内没有可以"停下来等一下"的分界，一旦链内某个算子依赖外部系统的同步调用（一次没设超时的 JDBC 查询、一次同步 HTTP 请求），整条线程会被这次调用按在地上，链上所有算子的水位线推进、定时器触发、检查点响应一起延后。
 
-所以链接的取舍是：在"记录形状一致、计算轻、无外部阻塞"的相邻算子之间，**链接几乎总是赚的**；一旦某个算子的耗时形态与邻居完全不同（重计算、状态扫描、外部 IO），**断开链接换回的是可观测性与故障隔离**。这与"没有银弹、架构即权衡"是同一件事的两面。
+所以链接的取舍是：在"记录形状一致、计算轻、无外部阻塞"的相邻算子之间，**链接几乎总是赚的**；一旦某个算子的耗时形态与邻居完全不同（重计算、状态扫描、外部 IO），断开链接换回的是可观测性与故障隔离。这与"没有银弹、架构即权衡"是同一件事的两面。
 
 ### 3.6 三个开关与它们的组合效果
 
@@ -277,13 +277,13 @@ graph LR
 
 把这两层分开之后，"FORWARD / RESCALE / REBALANCE / HASH / BROADCAST 是交换模式"这句话就该修正了：它们是分区方式，决定"送给谁"；交换形式决定"怎么送"；工程口语把两者混称并不影响使用，但排查问题时会指错方向——看到边上写着 ALL_TO_ALL 就以为是分区器配错了，其实那只是分发模式的描述；看到结果分区被标成阻塞，又以为是并行度问题，其实那是交换形式被批模式覆盖了。
 
-顺带说一个容易忽略的默认值：上下游都不指定分区器时，并行度相等走 forward，不等走 rebalance。这个默认不是最优解，而是保守解：rebalance 保证每个下游子任务都能均匀收到数据，代价是全连接。社区里长期有诉求把它改成 rescale（FLINK-32872），理由是高并行度下全连接会带来大量额外通道与缓冲占用；这件事**截至 1.19 仍是开放状态**，想用只能在代码里显式指定，或者按版本支持情况调整全局交换形式。
+顺带说一个容易忽略的默认值：上下游都不指定分区器时，并行度相等走 forward，不等走 rebalance。这个默认不是最优解，而是保守解：rebalance 保证每个下游子任务都能均匀收到数据，代价是全连接。社区里长期有诉求把它改成 rescale（FLINK-32872），理由是高并行度下全连接会带来大量额外通道与缓冲占用；这件事截至 1.19 仍是开放状态，想用只能在代码里显式指定，或者按版本支持情况调整全局交换形式。
 
 ### 3.9 被顺手做掉的其它事
 
 除了链接与边，这次重写还完成了几件不显眼但必需的事。用户 JAR 的路径与 BLOB 键被挂到 `JobGraph` 上，提交时随图一起上传，TaskManager 再按作业维度建类加载器；检查点设置被序列化成 `JobCheckpointingSettings`，JobMaster 拿到之后才知道该按什么间隔、什么超时去触发；Savepoint 的恢复设置同样是图的一部分，这也是"从 Savepoint 恢复"在提交链路里表现为"带参数的提交"的原因。
 
-此外，链上每个算子的 `StreamConfig`（算子工厂、输入输出类型、边配置、缓冲超时等）被逐份序列化进 `JobVertex` 的配置里，这就是 `JobGraph` 看起来"除了拓扑还塞了一堆字节"的原因；源与 sink 的算子协调器（Operator Coordinator）以序列化描述符的形式挂在 `JobVertex` 上，由 JobMaster 在作业启动时实例化。这些内容合起来说明一件事：**`JobGraph` 不是拓扑图，而是"重启这个作业所需要的一切"**，这也解释了为什么它必须可序列化、可持久化，而 `ExecutionGraph` 不需要。
+此外，链上每个算子的 `StreamConfig`（算子工厂、输入输出类型、边配置、缓冲超时等）被逐份序列化进 `JobVertex` 的配置里，这就是 `JobGraph` 看起来"除了拓扑还塞了一堆字节"的原因；源与 sink 的算子协调器（Operator Coordinator）以序列化描述符的形式挂在 `JobVertex` 上，由 JobMaster 在作业启动时实例化。这些内容合起来说明一件事：`JobGraph` 不是拓扑图，而是"重启这个作业所需要的一切"，这也解释了为什么它必须可序列化、可持久化，而 `ExecutionGraph` 不需要。
 
 ---
 
@@ -381,7 +381,7 @@ graph LR
 
 ### 4.6 分区方式在哪里被冻结
 
-分区器在 `StreamGraph` 的边上确定，在 `JobGraph` 里折算成分发模式与结果分区类型，在 `ExecutionGraph` 里由边管理器（Edge Manager）展开成一条条具体的执行边。这条链路的关键性质是：**它在编译期冻结，运行期改不了**。作业跑起来之后想把某个哈希边改成 rescale，唯一的办法是改代码、重新编译、从 Savepoint 恢复。
+分区器在 `StreamGraph` 的边上确定，在 `JobGraph` 里折算成分发模式与结果分区类型，在 `ExecutionGraph` 里由边管理器（Edge Manager）展开成一条条具体的执行边。这条链路的关键性质是：它在编译期冻结，运行期改不了。作业跑起来之后想把某个哈希边改成 rescale，唯一的办法是改代码、重新编译、从 Savepoint 恢复。
 
 SQL 路径上还有两个特殊分区器值得一提，它们说明"优化"不只发生在用户可见的算子层。一个是"未指定并行度时的 forward 分区器"：当上下游并行度都还是默认哨兵值、边也没指定分区器时，边按 forward 处理——因为运行时两者都会落成同一个环境默认值，相等是必然的，提前按 forward 处理可以让链成立。另一个是"连续同哈希的 forward 化"：当查询计划里出现连续多次相同的哈希重分区时，规划器会把除第一次之外的几次改写成 forward，让它们能链在一起，省掉中间几次完全重复的重分布。这两处优化都不是用户的职责，但理解它们能解释一个现象——同样的 SQL 逻辑，手写 DataStream 时看到的 shuffle 次数往往比 SQL 版本多。
 
@@ -493,7 +493,7 @@ graph LR
 
 从 `SCHEDULED` 到 `DEPLOYING` 的关键动作是拿到槽位：JobMaster 从自己的槽位池里取一个已分配的槽位，把描述符发出去。`DEPLOYING` 到 `RUNNING` 靠 TaskManager 的回报，这也是"任务进程起了但作业还没 RUNNING"那段灰色时间的来源——描述符到了，类还没加载完，算子还没初始化。失败后回到的不是 `CREATED` 而是重新调度，因为执行图本身不需要重建，重建的只是那一次尝试。
 
-失败的范围决定重试的规模：一个子任务失败，通常只重置它自己与依赖它的下游（区域恢复），这也是 01 篇里"区域故障恢复以什么前提成立"的另一半答案——前提正是执行图能按连接关系算出"哪些顶点受影响"。区域恢复的判据与退化成全局重启的条件归 01 篇，这里只指出：**能算清影响面，是因为完整的连接关系还在图里**。
+失败的范围决定重试的规模：一个子任务失败，通常只重置它自己与依赖它的下游（区域恢复），这也是 01 篇里"区域故障恢复以什么前提成立"的另一半答案——前提正是执行图能按连接关系算出"哪些顶点受影响"。区域恢复的判据与退化成全局重启的条件归 01 篇，这里只指出：能算清影响面，是因为完整的连接关系还在图里。
 
 ### 5.6 一份描述符里的东西
 
@@ -531,7 +531,7 @@ TaskManager 收到之后按顺序做：用作业维度的类加载器加载算�
 
 有人会问：执行图里不就是一个数字吗，改一下再重新展开不行吗。不行，原因不在那个数字，而在它牵连的结构。
 
-并行度一改，链的判据就变了：原本同并行度的 forward 边可能变成不等，链接必须断开；原本因为 `rescale` 存在的点对点连接可能变成不整除的倾斜布局；`JobVertex` 的数量、每个顶点的槽位共享组所需槽位数全部随之变化。这些都不是"改个数字"能表达的变化，而是一次重新编译。换句话说，**并行度不是执行期参数，它是编译期输入**，把它当运行期参数调，必然要付出重新编译与状态重分配的代价。
+并行度一改，链的判据就变了：原本同并行度的 forward 边可能变成不等，链接必须断开；原本因为 `rescale` 存在的点对点连接可能变成不整除的倾斜布局；`JobVertex` 的数量、每个顶点的槽位共享组所需槽位数全部随之变化。这些都不是"改个数字"能表达的变化，而是一次重新编译。换句话说，并行度不是执行期参数，它是编译期输入，把它当运行期参数调，必然要付出重新编译与状态重分配的代价。
 
 ### 6.4 运行期改动的那条例外
 

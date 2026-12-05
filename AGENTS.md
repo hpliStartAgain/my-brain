@@ -1,17 +1,18 @@
 # my-brain 仓库工作规范
 
-数字花园（Quartz v4 + Obsidian 双源）。`content/` 为知识库正文，根目录 `quartz.config.yaml` 为构建配置。本文件是 always-on 规范，所有 agent 在本仓库工作前必读。
+数字花园（Astro 5 + Pagefind + Shiki + Mermaid + Obsidian 双源）。`content/` 为知识库正文，根目录 `astro.config.mjs` 为构建配置；常用验证命令为 `npm run sync-assets`、`npm run build`、`python3 scripts/verify_batch.py`。本文件是 always-on 规范，所有 agent 在本仓库工作前必读。
 
 ## 1. 专栏交付标准（硬指标）
 
 完整版见 `.devin/skills/writing-technical-article/references/delivery-standard.md`，核心约束：
 
-- **篇幅**：技术深度专栏单篇 12000-16000 中文字 / 500+ 行；数据结构与算法专栏单独标准（不追求万字，补"为什么"说理）。范文标杆：`content/分布式架构/数据密集型系统架构实战/11 数据拆分之困.md`
+- **篇幅**：仓库实际执行四档口径：标准深度 12000-16000 中文字 / 500+ 行；`--survey` 综述与运维判据 8000-10000 字；算法与译书配套按体裁豁免；SRE 故障复盘与 SOP 按体裁豁免。达标范文标杆：`content/中间件/ETCD/04 Watch 与 Lease——事件流与带时限的键.md`、`content/中间件/深入浅出存储引擎/04 B+ 树存储引擎（上）——方案选型与宏观结构.md`
 - **论述逻辑**：是什么 → 为什么出现 → 不这样会怎样 → 如何落地 → 边界与反例
 - **格式**：禁止 ASCII 表格（用 Markdown 表格）；Mermaid 统一 `%%{init: {'theme': 'dracula'}}%%` 配色；Callout 用 Obsidian 语法（`> [!note]` / `> [!info]`）；双向链接 `[[wiki]]` 必须先核实目标文件真实存在
 - **frontmatter**：`title / date / tags / aliases`（可选 `keywords`），tags 用 inline 数组且遵循全局映射（`Go→Golang`、`K8s→Kubernetes`、大小写统一），不得破坏结构
 - **标签受控词表**：tags 只用于"可浏览的分类"，每篇 3-5 个，优先使用已有标签（词表与同义合并规则见 `scripts/tag_vocabulary.py`）；只属于本文的细分概念（如 `PreVote`、`成员变更`）写进 `keywords`，不生成标签页。新增/批量改文章后运行 `python3 scripts/converge_tags.py` 预览，`--apply` 自动收敛
 - **骨架**：`**摘要：**` 段 + `## 第 N 章` 编号 + 文末参考资料 + 思考题 callout（沿用各系列既有惯例）
+- **密度与链接**：加粗字符占比 ≤ 4.5%（目标 1-2 处/千字）；站内 `[[00 专栏导览]]` 必须使用完整路径，禁止歧义裸短链；媒体资产引用必须零断链
 
 ### 反模式：禁止灌水凑字数（明令禁止）
 
@@ -38,4 +39,4 @@
 
 ## 4. 验证要求
 
-批量修改后必须验证：frontmatter 完整、Mermaid 语法可渲染、`[[链接]]` 有效（Quartz 构建不因死链或 frontmatter 破损而失败）。批量整改采用"每批前列清单 → 老板确认 → 并行 subagent 执行 → 统一验证 → 记录"流程。
+批量修改后必须验证：frontmatter 完整、Mermaid 语法可渲染、`[[链接]]` 有效（Astro 构建不因死链或 frontmatter 破损而失败）。批量整改采用"每批前列清单 → 老板确认 → 并行 subagent 执行 → 统一验证 → 记录"流程。

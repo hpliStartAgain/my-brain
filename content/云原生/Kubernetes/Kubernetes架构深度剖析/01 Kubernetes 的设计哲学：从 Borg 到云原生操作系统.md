@@ -35,11 +35,11 @@ Borg 是 Google 内部的集群管理系统，运行了超过十五年，管理�
 
 Borg 的几个关键设计思想直接影响了 Kubernetes，值得逐一剖析。
 
-**将整个数据中心视为一台计算机**
+将整个数据中心视为一台计算机
 
 用户不需要关心应用运行在哪台物理机上，只需要告诉 Borg "我需要 2 核 CPU、4GB 内存来运行这个二进制文件"，Borg 负责找到合适的机器并启动它。这个思想直接演变为 K8s 的 Pod 调度模型——用户提交 Pod 声明，Scheduler 决定节点。但这个抽象的代价并非零：它要求 Borg 隐藏掉机器的异构性（不同的 CPU 架构、内存大小、磁盘类型），而隐藏异构性意味着调度器必须维护一份精确的机器资源画像，一旦画像失真，调度决策就会出错。这个矛盾在 K8s 中以 Node Condition 和资源上报的形式延续下来。
 
-**区分 prod 和 non-prod 工作负载**
+区分 prod 和 non-prod 工作负载
 
 Borg 将工作负载分为两类：prod 是长期运行的服务（如 Web 服务器、数据库），拥有更高的调度优先级，可以抢占 non-prod 的资源；non-prod 是批处理任务，优先级低，可以被抢占。这个分类在 K8s 中演变为 Deployment/StatefulSet（长期运行）和 Job/CronJob（批处理）两种工作负载对象，以及 PriorityClass 和抢占机制。这种区分并非单纯的优先级排序，而是一种资源利用策略：prod 任务保证可用性，non-prod 任务填充 prod 任务的资源碎片，从而把集群利用率从 30-50% 推高到 60-80%。Borg 论文披露的数据显示，这种混合调度使 Google 集群的平均利用率比同类公司高出 20-30 个百分点，这是一个相当可观的工程收益。
 
@@ -79,7 +79,7 @@ Borg 的优先级抢占机制也值得细说。Borg 定义了从最低到最高�
 
 Omega 是 Google 对 Borg 调度架构的一次重大实验，也是一次并不算成功的实验。Borg 使用集中式调度器——所有调度决策由一个中心节点完成。当集群规模达到数万台机器、每秒需要做出数千个调度决策时，集中式调度器成为瓶颈，这个瓶颈不是单纯的性能问题，而是架构层面的单点：调度器的故障会直接导致整个集群无法调度新任务，而调度器的扩展又受限于单机的 CPU 和内存。
 
-Omega 的核心创新是**共享状态调度（Shared-state Scheduling）**：
+Omega 的核心创新是共享状态调度（Shared-state Scheduling）：
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -100,12 +100,12 @@ graph TD
     class S3 sched
 ```
 
-多个调度器并行工作，共享一份集群状态的副本，各自独立做出调度决策，然后通过**乐观并发控制（Optimistic Concurrency Control）** 解决冲突。如果两个调度器同时尝试将 Pod 调度到同一个节点，其中一个会在提交时发现冲突，重试。Omega 的另一个重要理念是：所有集群状态存储在一个中心化的、支持事务的存储系统中。在 K8s 中，这个角色由 etcd 承担。
+多个调度器并行工作，共享一份集群状态的副本，各自独立做出调度决策，然后通过乐观并发控制（Optimistic Concurrency Control） 解决冲突。如果两个调度器同时尝试将 Pod 调度到同一个节点，其中一个会在提交时发现冲突，重试。Omega 的另一个重要理念是：所有集群状态存储在一个中心化的、支持事务的存储系统中。在 K8s 中，这个角色由 etcd 承担。
 
 但 Omega 在 Google 内部并未取代 Borg，这一点值得深思。共享状态调度虽然解决了调度器的扩展性问题，却引入了新的复杂性：当多个调度器并发提交时，冲突重试的开销在高负载下会急剧上升，极端情况下系统会陷入"所有人都在重试"的活锁边缘。Omega 的经验教训是，分布式系统中的乐观并发控制并非银弹——它在低冲突场景下表现优异，但在高冲突场景下反而比悲观锁更差。这个教训直接影响了 K8s 的设计：K8s 没有采用多调度器共享状态的方案，而是保留了单调度器（可配置多实例主备），把扩展性交给了调度框架（Scheduler Framework）的插件机制。
 
 > [!note] 设计哲学：Omega 影响了 K8s 的两个关键设计
-> (1) **Scheduler 是独立组件**——K8s 的 Scheduler 是一个独立进程（kube-scheduler），可以被替换或扩展（多调度器、自定义调度器），而不是 API Server 或 Controller Manager 的一部分。(2) **乐观并发控制**——K8s 的 ResourceVersion 机制本质上是 Omega 的共享状态调度的工程化实现，我们将在第 08 篇深入讨论。但 K8s 对 Omega 的借鉴是有取舍的：它继承了乐观并发的思想用于 API 层面的并发控制，却没有继承多调度器共享状态用于调度层面的扩展，这是一个值得注意的工程权衡。
+> (1) Scheduler 是独立组件——K8s 的 Scheduler 是一个独立进程（kube-scheduler），可以被替换或扩展（多调度器、自定义调度器），而不是 API Server 或 Controller Manager 的一部分。(2) **乐观并发控制**——K8s 的 ResourceVersion 机制本质上是 Omega 的共享状态调度的工程化实现，我们将在第 08 篇深入讨论。但 K8s 对 Omega 的借鉴是有取舍的：它继承了乐观并发的思想用于 API 层面的并发控制，却没有继承多调度器共享状态用于调度层面的扩展，这是一个值得注意的工程权衡。
 
 ### 1.4 第三代：Kubernetes（2014 至今）
 
@@ -164,25 +164,25 @@ graph LR
 | 系统 | 来源 | 定位 | 结局 |
 |------|------|------|------|
 | **Docker Swarm** | Docker 公司 | 原生编排，简单易用 | 2017 年败北 |
-| **Apache Mesos + Marathon** | Twitter/Airbnb | 通用调度框架 | 2018 年后衰退 |
+| Apache Mesos + Marathon | Twitter/Airbnb | 通用调度框架 | 2018 年后衰退 |
 | **Kubernetes** | Google/CNCF | 容器编排 | 2017 年胜出 |
 
 ### 2.2 胜出的三重逻辑
 
-**架构优势——声明式加控制器模式**
+架构优势——声明式加控制器模式
 
 K8s 的声明式 API 和控制器模式提供了比 Swarm 的命令式操作更强大的自愈能力和扩展性。Swarm 的命令式操作（`docker service create`）虽然简单，但缺乏"期望状态"的概念——容器挂了需要手动重启或编写外部脚本。K8s 的控制器自动处理这些。但这个优势并非 K8s 独有，Mesos 配合 Marathon 也能实现类似的自愈能力，K8s 的真正优势在于它把声明式和控制器模式做成了整个系统的统一范式，而不是某个框架的可选功能。
 
 Mesos 虽然调度能力强大（两级调度器支持多种框架共存），但"通用调度框架"的定位使得它在容器编排这个具体场景上不如 K8s 专注和易用——你需要先在 Mesos 上跑一个 Marathon 框架来管理容器，增加了复杂度。Mesos 的两级调度器设计在学术上很优雅：第一级调度器（Mesos Master）把资源分配给各个 Framework，第二级调度器（Framework Scheduler）在分配到的资源内调度具体任务。这种设计允许 Mesos 同时运行 Hadoop、Spark、Marathon 等不同框架，但代价是每个框架都要自己实现一套调度逻辑，而框架之间的资源隔离和优先级协调又引入了额外的复杂性。在"只编排容器"这个场景下，Mesos 的通用性反而成了负担——用户要的是"把容器跑起来并保证它活着"，而不是"在通用调度框架上选一个编排框架再跑容器"。
 
-**生态优势——CNCF 中立治理**
+生态优势——CNCF 中立治理
 
 Google 将 K8s 捐赠给了 CNCF（Cloud Native Computing Foundation），而不是由 Google 单独控制。这种中立的治理模式让 AWS、Azure、阿里云等各大云厂商放心参与——K8s 成为了所有公有云的标准容器编排层。CNCF 成立于 2015 年，是 Linux Foundation 旗下的子基金会，其治理模式的核心是"厂商中立"——任何公司都可以参与贡献，但没有任何一家公司可以单方面决定项目方向。这个治理模式的选择并非偶然，而是 Google 从 Borg 的内部经验中得出的教训：一个由单一厂商控制的编排系统，无法成为行业基础设施，因为其他厂商不愿意把战略控制权交给竞争对手。
 
 > [!info] 核心概念：中立治理是 K8s 生态繁荣的关键
 > 如果 K8s 由 Google 独家控制，AWS 和 Azure 不会积极参与——他们不愿意把战略控制权交给竞争对手。CNCF 的中立治理解决了这个信任问题。这也是为什么 K8s 生态（Prometheus、Istio、ArgoCD、Tekton）远比 Swarm 生态繁荣——所有公司都可以放心地围绕 K8s 构建产品，不用担心 Google 改变方向。治理模式的选择对开源项目的长期成功至关重要，这一点在 OpenStack 的衰落（由单一厂商主导）与 CloudFoundry 的转型中已有前车之鉴。
 
-**扩展性优势——CRD 加 Controller**
+扩展性优势——CRD 加 Controller
 
 K8s 的 CRD（Custom Resource Definition）加控制器模式允许任何人扩展 K8s 的能力——定义新的 API 对象、编写新的控制逻辑——而无需修改 K8s 本身的代码。这使得围绕 K8s 涌现了庞大的生态：Istio（服务网格）、Prometheus（监控）、ArgoCD（GitOps）、Tekton（CI/CD）等。2017 年 Docker 公司宣布在 Docker Enterprise 中集成 Kubernetes 支持，标志着"编排之战"的终结。但回过头看，K8s 的胜出并非因为它在某个技术点上碾压了对手，而是因为它在架构、生态、扩展性三个维度上都没有明显短板，而 Swarm 和 Mesos 各自在一个维度上有致命缺陷——Swarm 缺乏声明式的自愈能力，Mesos 缺乏中立治理的生态信任。
 
@@ -240,7 +240,7 @@ spec:
 
 #### 控制器的本质
 
-**控制器**是一个持续运行的循环，它不断地：观察（Observe，通过 API Server 获取资源的当前状态）、比较（Diff，计算当前状态与期望状态的差异）、行动（Act，执行操作消除差异，使当前状态趋近于期望状态）。这个循环被称为 **Reconcile Loop（协调循环）**。
+**控制器**是一个持续运行的循环，它不断地：观察（Observe，通过 API Server 获取资源的当前状态）、比较（Diff，计算当前状态与期望状态的差异）、行动（Act，执行操作消除差异，使当前状态趋近于期望状态）。这个循环被称为 Reconcile Loop（协调循环）。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -280,7 +280,7 @@ func reconcile(replicaSet *appsv1.ReplicaSet) error {
 }
 ```
 
-K8s 中有数十个内置控制器（Deployment Controller、StatefulSet Controller、Endpoint Controller、Node Controller……），它们各自负责不同类型资源的协调。所有控制器运行在 **kube-controller-manager** 进程中。
+K8s 中有数十个内置控制器（Deployment Controller、StatefulSet Controller、Endpoint Controller、Node Controller……），它们各自负责不同类型资源的协调。所有控制器运行在 kube-controller-manager 进程中。
 
 如果 K8s 没有控制器模式，会怎样？用户提交一个 Deployment 后，系统不会自动创建 Pod，不会自动调度，不会自动重启故障副本——所有这些操作都需要用户手动触发或编写外部脚本。在几十个控制器、数千个资源对象的规模下，手动协调的复杂度会指数级增长，系统将退化为传统的"命令式运维平台"，失去自愈能力。控制器模式的价值在于把这些协调逻辑从用户的脑中转移到代码中，使得系统在任何状态下都能自动收敛到期望状态。
 
@@ -334,8 +334,8 @@ status:                        # 控制器更新的：当前状态
 
 | 触发方式 | 定义 | 例子 |
 |---------|------|------|
-| **Edge-triggered** | 只在信号**变化的瞬间**做出响应 | 温度从 24°C 变到 26°C 的那一刻发警报 |
-| **Level-triggered** | 只要信号**处于某个状态**就持续响应 | 只要温度高于 25°C 就持续发警报 |
+| Edge-triggered | 只在信号**变化的瞬间**做出响应 | 温度从 24°C 变到 26°C 的那一刻发警报 |
+| Level-triggered | 只要信号**处于某个状态**就持续响应 | 只要温度高于 25°C 就持续发警报 |
 
 这两个术语来自电子工程中的中断触发机制，K8s 借用它们来描述控制器的触发策略，并非故弄玄虚，而是因为分布式系统中的"事件丢失"问题与硬件中断的"边沿检测遗漏"在数学结构上同构。
 
@@ -350,9 +350,9 @@ status:                        # 控制器更新的：当前状态
 时刻 4：Controller 重启后……
 ```
 
-**Edge-triggered**：Controller 只响应"创建事件"。重启后，事件已消费过，不会再看到。系统停留在只有 2 个 Pod 的状态——自愈失败。
+Edge-triggered：Controller 只响应"创建事件"。重启后，事件已消费过，不会再看到。系统停留在只有 2 个 Pod 的状态——自愈失败。
 
-**Level-triggered**：Controller 重启后，不关心之前发生了什么事件。它只观察当前状态——"spec 说要 3 个 Pod，现在只有 2 个"——于是创建 1 个新 Pod。自愈成功。
+Level-triggered：Controller 重启后，不关心之前发生了什么事件。它只观察当前状态——"spec 说要 3 个 Pod，现在只有 2 个"——于是创建 1 个新 Pod。自愈成功。
 
 K8s 的控制器本质上是 Level-triggered 的：Watch 事件只是**加速触发**协调循环的手段，不是协调逻辑的唯一依赖。即使没有收到任何事件，控制器也会通过定期的 **Resync**（重新同步所有资源）确保状态一致。这个设计选择的代价是：控制器需要周期性地全量扫描资源，在大集群中这会带来不可忽视的 CPU 和内存开销，但相比于"错过事件导致状态永久不一致"的风险，这个代价是值得的。
 
@@ -365,7 +365,7 @@ Level-triggered 与 Edge-triggered 的取舍，本质上是在"效率"与"健壮
 
 #### 所有通信经过 API Server
 
-K8s 的组件之间不直接通信——所有通信都通过 API Server 作为中心枢纽。这被称为 **Hub-and-Spoke（辐射轮毂）** 架构。
+K8s 的组件之间不直接通信——所有通信都通过 API Server 作为中心枢纽。这被称为 Hub-and-Spoke（辐射轮毂） 架构。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -406,9 +406,9 @@ graph TD
 
 #### 三个关键设计决策
 
-**Scheduler 不直接与 kubelet 通信**。Scheduler 将调度结果写入 API Server（更新 Pod 的 `spec.nodeName`），kubelet Watch 到 Pod 被调度到自己的节点，然后拉取镜像、启动容器。Scheduler 和 kubelet 之间没有任何直接的网络连接。
+Scheduler 不直接与 kubelet 通信。Scheduler 将调度结果写入 API Server（更新 Pod 的 `spec.nodeName`），kubelet Watch 到 Pod 被调度到自己的节点，然后拉取镜像、启动容器。Scheduler 和 kubelet 之间没有任何直接的网络连接。
 
-**Controller Manager 不直接创建容器**。Deployment Controller 创建 ReplicaSet 对象、ReplicaSet Controller 创建 Pod 对象——都是写入 API Server。实际创建容器的是 kubelet——它 Watch 到分配给自己节点的 Pod，通过 CRI 调用 containerd 创建容器。
+Controller Manager 不直接创建容器。Deployment Controller 创建 ReplicaSet 对象、ReplicaSet Controller 创建 Pod 对象——都是写入 API Server。实际创建容器的是 kubelet——它 Watch 到分配给自己节点的 Pod，通过 CRI 调用 containerd 创建容器。
 
 #### Hub-and-Spoke 的三大优势
 
@@ -512,7 +512,7 @@ sequenceDiagram
 | Deployment Controller 发现新 Deployment | Controller Manager | **控制器模式**：观察-比较-行动 |
 | ReplicaSet Controller 创建 3 个 Pod | Controller Manager | **面向终态**：当前 0 个 → 期望 3 个 |
 | Scheduler 分配 Pod 到节点 | Scheduler | **松耦合**：通过 API Server 间接通信 |
-| kubelet 创建容器 | kubelet | **Level-triggered**：基于当前状态行动 |
+| kubelet 创建容器 | kubelet | Level-triggered：基于当前状态行动 |
 | 全程异步、事件驱动 | 所有组件 | **可扩展性**：每步可通过 CRD/Webhook 扩展 |
 
 这个过程是异步的、事件驱动的、最终一致的。没有一个"编排者"在指挥每一步——每个组件独立 Watch 自己关心的资源变化，独立做出决策。这种去中心化的协作模式使得 K8s 在面对组件故障时依然健壮——任何组件的临时不可用只会导致该组件负责的功能暂时停滞，不会级联影响其他组件。
@@ -576,7 +576,7 @@ graph TD
 最后值得指出的是，K8s 的设计哲学并非放之四海皆准的通用法则，而是针对"容器编排"这个特定场景的因地制宜。声明式 API 在需要精确操作顺序的场景下不够灵活，Level-triggered 在低延迟场景下开销偏高，Hub-and-Spoke 在超大规模集群下面临 API Server 瓶颈，可扩展性优先在入门体验上付出了认知成本。这些局限不是 K8s 的缺陷，而是任何设计选择都必然伴随的代价——理解代价，才能在合适的场景下做出合适的选择，也只有理解了这些代价，才能真正用好这个平台。后续章节将逐一展开这些设计原则在具体组件中的落地实现，读者不妨带着"这个组件为何这样设计"的疑问继续阅读。
 
 > [!info] 专栏导航
-> 本文是 [[00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 01 篇，建立了 K8s 的设计哲学认知。下一篇 [[02 声明式 API 与面向终态协调：K8s 的核心范式]] 将深入声明式 API 的技术实现——API 对象的统一结构、RESTful 设计、Spec/Status 分离的工程细节。
+> 本文是 [[云原生/Kubernetes/Kubernetes架构深度剖析/00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 01 篇，建立了 K8s 的设计哲学认知。下一篇 [[02 声明式 API 与面向终态协调：K8s 的核心范式]] 将深入声明式 API 的技术实现——API 对象的统一结构、RESTful 设计、Spec/Status 分离的工程细节。
 
 ---
 

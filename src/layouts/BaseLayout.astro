@@ -1,10 +1,10 @@
 ---
 import { ClientRouter } from "astro:transitions"
 import "../styles/global.css"
-import "katex/dist/katex.min.css"
 import { getVaultGraph } from "../lib/vault"
 import { getOgImageForDomain } from "../lib/og"
 import Analytics from "../components/Analytics.astro"
+import KatexStyles from "../components/KatexStyles.astro"
 
 interface Props {
   title: string
@@ -18,6 +18,7 @@ interface Props {
   modifiedIso?: string
   tags?: string[]
   keywords?: string[]
+  hasMath?: boolean
 }
 
 const {
@@ -32,6 +33,7 @@ const {
   modifiedIso,
   tags = [],
   keywords = [],
+  hasMath = false,
 } = Astro.props
 
 const graph = getVaultGraph()
@@ -89,6 +91,7 @@ const jsonLd = isArticle
     <meta name="twitter:image" content={ogImageUrl} />
 
     <ClientRouter />
+    {hasMath && <KatexStyles />}
     <Analytics />
 
     {jsonLd && <script type="application/ld+json" set:html={JSON.stringify(jsonLd).replace(/</g, "\\u003c")} />}
@@ -129,6 +132,10 @@ const jsonLd = isArticle
             if (wd === "normal" || wd === "wide") root.setAttribute("data-width", wd)
             var fc = localStorage.getItem("ting-focus")
             if (fc === "true") root.setAttribute("data-focus", "true")
+            var ff = localStorage.getItem("ting-font-family")
+            if (ff === "sans" || ff === "serif") root.setAttribute("data-font-family", ff)
+            var lh = localStorage.getItem("ting-line-height")
+            if (lh === "standard" || lh === "relaxed") root.setAttribute("data-line-height", lh)
           } catch (e) {}
         }
 
@@ -241,6 +248,20 @@ const jsonLd = isArticle
                   <button type="button" data-pref-group="width" data-pref-value="wide">宽幅阅读</button>
                 </div>
               </div>
+              <div class="prefs-group">
+                <span class="prefs-label">正文字体</span>
+                <div class="prefs-segmented">
+                  <button type="button" data-pref-group="fontFamily" data-pref-value="sans">默认无衬线</button>
+                  <button type="button" data-pref-group="fontFamily" data-pref-value="serif">优雅衬线</button>
+                </div>
+              </div>
+              <div class="prefs-group">
+                <span class="prefs-label">行距</span>
+                <div class="prefs-segmented">
+                  <button type="button" data-pref-group="lineHeight" data-pref-value="standard">标准</button>
+                  <button type="button" data-pref-group="lineHeight" data-pref-value="relaxed">宽松</button>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -289,6 +310,19 @@ const jsonLd = isArticle
       </div>
     </header>
 
+    <nav class="mobile-domain-strip" aria-label="知识领域快捷导航">
+      <div class="mobile-domain-strip-inner">
+        {
+          TOP_DOMAINS.map((d) => (
+            <a href={d.href} class:list={["domain-pill", { "is-active": activeDomain === d.name }]}>
+              {d.name}
+            </a>
+          ))
+        }
+      </div>
+    </nav>
+    <div id="mobile-drawer-backdrop" class="mobile-drawer-backdrop" hidden></div>
+
     <slot />
 
     <footer class="site-footer">
@@ -320,6 +354,14 @@ const jsonLd = isArticle
             autocomplete="off"
           />
           <span style="font-size:0.75rem;color:var(--text-faint)">ESC 关闭</span>
+        </div>
+        <div class="search-domain-filters" aria-label="领域快速过滤">
+          <button type="button" class="search-domain-chip is-active" data-search-domain="">全部</button>
+          {TOP_DOMAINS.map((d) => (
+            <button type="button" class="search-domain-chip" data-search-domain={d.name}>
+              {d.name}
+            </button>
+          ))}
         </div>
         <div id="search-results" class="search-results">
           <div class="search-empty">输入关键词检索 1,200+ 篇专栏正文、标题或标签</div>

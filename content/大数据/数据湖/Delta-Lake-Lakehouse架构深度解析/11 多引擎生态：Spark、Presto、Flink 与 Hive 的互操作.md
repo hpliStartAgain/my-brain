@@ -103,7 +103,7 @@ flowchart TD
 还有一条归属必须先讲清楚：Delta Lake OSS 指的是协议规范、Spark 连接器、Kernel、UniForm、Delta Sharing 这些开源部分；Databricks 平台能力指 Delta Live Tables、Predictive I/O、Photon、以及 Unity Catalog 提供的托管表语义。`catalogManaged` 这个表特性写进了 OSS 协议，因为“由 catalog 仲裁提交”是一个协议层概念；但真正托管这些表的 Unity Catalog 是商业产品。两者不要混用，否则讨论“某个引擎能否读某张表”时会得出互相矛盾的结论。
 
 > [!info] 版本与归属口径
-> 本文的协议事实以 `delta-io/delta` 仓库的 `PROTOCOL.md` 为准，引擎事实以各引擎当前文档与源码为准，核实点写在参考资料里。UniForm、Delta Kernel、Delta Standalone 都在开源仓库内；Delta Live Tables、Predictive I/O、Photon、Unity Catalog 托管表属于 **Databricks 平台能力**，**不是 OSS 协议的一部分**。
+> 本文的协议事实以 `delta-io/delta` 仓库的 `PROTOCOL.md` 为准，引擎事实以各引擎当前文档与源码为准，核实点写在参考资料里。UniForm、Delta Kernel、Delta Standalone 都在开源仓库内；Delta Live Tables、Predictive I/O、Photon、Unity Catalog 托管表属于 Databricks 平台能力，不是 OSS 协议的一部分。
 
 ---
 
@@ -134,7 +134,7 @@ flowchart TD
 
 ### 2.2 checkpoint：把重放换成加载
 
-checkpoint 是把“重放”换成“加载”的一次性投入。规范的要求写得克制：读者不得假设 checkpoint 存在，也不得假设它的频率；唯一的例外是元数据清理必须为保留期最老的那一版留下 checkpoint，否则被删的 JSON 提交会让快照无法重建。合格的实现必须随时能“从版本 0 一路重放到最新”，**checkpoint 只是快路径**。
+checkpoint 是把“重放”换成“加载”的一次性投入。规范的要求写得克制：读者不得假设 checkpoint 存在，也不得假设它的频率；唯一的例外是元数据清理必须为保留期最老的那一版留下 checkpoint，否则被删的 JSON 提交会让快照无法重建。合格的实现必须随时能“从版本 0 一路重放到最新”，checkpoint 只是快路径。
 
 写者侧的节奏由 `delta.checkpointInterval` 控制，默认 10，即每十次提交写一次 checkpoint；checkpoint 自身有保留期 `delta.checkpointRetentionDuration`，默认两天。两个默认值合起来的效果是：频繁提交的表会频繁写 checkpoint，老 checkpoint 又很快被清理，读取方通常能在“重放十个提交”与“加载一个 checkpoint”之间取得平衡。
 
@@ -142,7 +142,7 @@ V2 checkpoint 是另一条路径：checkpoint 本体可以只装元数据，把�
 
 ### 2.3 读取方的最低义务
 
-把规范里散落的读者义务收拢，构造快照至少有四条硬约束。第一条是从 `_last_checkpoint` 出发，而不是从目录列表出发；没有 checkpoint 时从版本 0 开始重放。第二条是遇到多段 checkpoint 缺段时忽略它，继续往前找。第三条是把同一条逻辑文件按 **`(path, dvId)`** 归并：`add` 与 `remove` 的比较不能只看路径，因为同一个数据文件可以在不同版本上携带不同的删除向量。第四条是分区值只信日志里的 `partitionValues`，目录名只是约定，不是协议。
+把规范里散落的读者义务收拢，构造快照至少有四条硬约束。第一条是从 `_last_checkpoint` 出发，而不是从目录列表出发；没有 checkpoint 时从版本 0 开始重放。第二条是遇到多段 checkpoint 缺段时忽略它，继续往前找。第三条是把同一条逻辑文件按 `(path, dvId)` 归并：`add` 与 `remove` 的比较不能只看路径，因为同一个数据文件可以在不同版本上携带不同的删除向量。第四条是分区值只信日志里的 `partitionValues`，目录名只是约定，不是协议。
 
 这四条里最容易漏的是第三条。一个只看 `path` 的实现，在开启删除向量的表上会把“同一路径、不同 DV”的两次 `add` 当成重复文件合并，或者把“路径相同但 DV 已被清理”当成未删除。规范为此写了合法性约束：同一个提交里同一路径的同类型 action 至多一条；跨版本中若某路径以不同 `dvId` 出现在快照里，则必须同时出现对应 `remove`。
 
@@ -220,7 +220,7 @@ Delta 的原子性落在**提交文件**这个粒度上：一个版本的 action
 
 第一条与删除向量绑定：带 DV 的逻辑文件必须在 `stats` 里给出准确的 `numRecords`，且它等于数据文件里的物理行数，不是有效行数。第二条是 `tightBounds`：删除向量会让统计信息变旧，`tightBounds = true` 表示 min/max 精确对应有效行，`false` 表示 min/max 只是包住有效行的宽界；字段缺省时按 `true` 处理。第三条与嵌套列有关：统计默认只收前 32 列（`delta.dataSkippingNumIndexedCols`），超出的列没有统计，不是“统计为 0”。
 
-**`tightBounds`** 这一条是跨引擎读错的隐蔽来源。一个读方如果不知道删除向量，就不会去检查这个字段，于是把宽界当紧界用，裁剪掉明明包含目标值的文件；结果不是报错，而是“某些查询少了几行”。同样的道理，写方如果更新了 DV 却没有把 `tightBounds` 置为 `false`，所有依赖统计的读者都会开始在错误的前提下做跳过。
+`tightBounds` 这一条是跨引擎读错的隐蔽来源。一个读方如果不知道删除向量，就不会去检查这个字段，于是把宽界当紧界用，裁剪掉明明包含目标值的文件；结果不是报错，而是“某些查询少了几行”。同样的道理，写方如果更新了 DV 却没有把 `tightBounds` 置为 `false`，所有依赖统计的读者都会开始在错误的前提下做跳过。
 
 ### 3.5 时间戳与时间旅行
 
@@ -234,7 +234,7 @@ Delta 的原子性落在**提交文件**这个粒度上：一个版本的 action
 
 ### 4.1 粗粒度版本与细粒度特性
 
-Delta 的协议版本控制有两代机制。第一代是粗粒度的：`minReaderVersion` 与 `minWriterVersion` 各一个整数，版本号捆绑一组能力，读到版本号就知道客户端得会什么。第二代从 reader 3 / writer 7 开始，引入了 **表特性（table features）**，把能力拆成一份份具名标记：客户端只要支持表上列出的全部特性，就能读写，不必支持该协议版本捆绑的所有能力。
+Delta 的协议版本控制有两代机制。第一代是粗粒度的：`minReaderVersion` 与 `minWriterVersion` 各一个整数，版本号捆绑一组能力，读到版本号就知道客户端得会什么。第二代从 reader 3 / writer 7 开始，引入了 表特性（table features），把能力拆成一份份具名标记：客户端只要支持表上列出的全部特性，就能读写，不必支持该协议版本捆绑的所有能力。
 
 两代机制并存，规则有明确的接缝。`readerFeatures` 只在 `minReaderVersion = 3` 时存在，`writerFeatures` 只在 `minWriterVersion = 7` 时存在；不允许只声明 reader 特性而不声明对应的 writer 特性（读该表的能力必然包含写该表所需的读能力）；也不允许创建 reader 3 而 writer 小于 7 的表。这条“reader 3 必须配 writer 7”的绑定，是很多实现报错时让人费解的原因：表并没有用任何读新特性，却因为写者要声明特性而把 reader 抬到了 3。
 

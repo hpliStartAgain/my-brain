@@ -152,7 +152,7 @@ flowchart LR
 
 一个作业被切成多少个 stage，只由一件事决定：哪里有 shuffle。窄依赖的算子链可以全部挤在一个 stage 里流水执行，遇到 `ShuffleExchangeExec` 就断开，因为下游必须等上游把数据写完才能开始拉。`BroadcastExchangeExec` 是个例外，它的构建侧需要单独物化，但探测侧可以继续流水。
 
-这个事实的实用价值在于：**Stage 数就是 shuffle 次数加一**。一条查询在 UI 里出现了五个 stage，意味着中间做了四轮重分布；如果按查询的语义只该有两轮，那另外两轮就是白做的，常见于重复的 `repartition`、多次 `distinct`、以及自连接两侧被各拆一次。
+这个事实的实用价值在于：Stage 数就是 shuffle 次数加一。一条查询在 UI 里出现了五个 stage，意味着中间做了四轮重分布；如果按查询的语义只该有两轮，那另外两轮就是白做的，常见于重复的 `repartition`、多次 `distinct`、以及自连接两侧被各拆一次。
 
 开启自适应查询执行（Adaptive Query Execution，AQE）之后，stage 的形态会变：QueryStage 的数量与物化轮次对应，UI 里的 job 条目数也跟着变多，一个原本"一个大 job"的查询会表现为若干个小 job 串行。此时不要按 job 数判断复杂度，要按 `Exchange` 节点数判断。
 

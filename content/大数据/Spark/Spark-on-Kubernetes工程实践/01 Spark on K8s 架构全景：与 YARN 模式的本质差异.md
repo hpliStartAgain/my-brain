@@ -52,7 +52,7 @@ Hadoop 2 在 2013 年正式把资源管理从 MapReduce 里拆出来，那时候
 
 它没有 IP，没有 DNS 名，没有独立的状态机，在 API 里也查不到"这个容器现在什么状态"这种对象；它的身份是 RM 内存里的一条分配记录加一个容器编号，进程退出即消失。资源隔离靠 NodeManager 的 cgroups 限制完成，而网络、PID、挂载这些命名空间默认并不隔离——容器里的 JVM 就是宿主机上的一批普通进程，与同节点其他容器共享同一个网络栈，靠端口区分彼此。
 
-这带来一个很少被明说、却决定了很多配置的事实：**在 YARN 上，一个 executor 的"地址"就是它所在机器的主机名加一个由 Spark 分配的端口**。Spark 之所以有 `spark.port.maxRetries` 这种参数，正是因为同一台机器上并发起多个 executor 时要靠重试抢端口。
+这带来一个很少被明说、却决定了很多配置的事实：在 YARN 上，一个 executor 的"地址"就是它所在机器的主机名加一个由 Spark 分配的端口。Spark 之所以有 `spark.port.maxRetries` 这种参数，正是因为同一台机器上并发起多个 executor 时要靠重试抢端口。
 
 ### 1.3 Pod 同时是四种单位
 
@@ -100,7 +100,7 @@ Kubernetes 的最小部署单位是 Pod，而 Pod 不是"更大的 Container"：
 
 YARN 上跑一个应用，ResourceManager 会为它建一个应用条目，分配一个 ApplicationMaster，并对这个 AM 做三件 Spark 无能为力的事：给它算 attempt 序号、限制它占用的资源比例、在它死后按策略重起一个新的 attempt。AM 因此是"应用在集群里的代表"——它既不是普通容器，也不是 Spark 内部的概念，而是 YARN 调度模型里定义好的一类角色。
 
-cluster 模式下，AM 容器里直接跑 Driver，`YarnAllocator` 与 Driver 同处一个 JVM，一边申请 executor 容器，一边调度 task，角色合并。client 模式下 AM 容器里跑的是 `ExecutorLauncher`，它只替远端的 Driver 向 RM 申请容器，自己不调度任何 task。这两种形态合起来说明一件事：**在 YARN 上，"谁去要资源"这个问题永远有一个集群内的答案**，哪怕答案是"一个跑腿的替身"。
+cluster 模式下，AM 容器里直接跑 Driver，`YarnAllocator` 与 Driver 同处一个 JVM，一边申请 executor 容器，一边调度 task，角色合并。client 模式下 AM 容器里跑的是 `ExecutorLauncher`，它只替远端的 Driver 向 RM 申请容器，自己不调度任何 task。这两种形态合起来说明一件事：在 YARN 上，"谁去要资源"这个问题永远有一个集群内的答案，哪怕答案是"一个跑腿的替身"。
 
 ### 2.2 K8s 上没有一个叫 AM 的角色
 
@@ -147,7 +147,7 @@ YARN 上有一个很容易被误解的机制：`yarn.resourcemanager.am.max-atte
 
 到了 K8s，连这个"重来一次"也没有了：Spark 在 podTemplate 的接管清单里把 `restartPolicy` 固定写成 `Never`，文档给出的理由是"Spark 假定 Driver 与 Executor 都不会重启"。于是 Driver Pod 的容器退出即 Pod 进入 `Failed`，K8s 不会去拉起第二个；想重试，只能由集群之外的东西再提交一次——这正是各类 Operator 存在的理由，但它属于另一条线上的话题。
 
-需要留一个判断给读者：**在 K8s 上，"应用级重试"是被移出平台的，它变成了编排层的责任**。YARN 至少在平台内保留了 attempt 计数与重起逻辑，K8s 把它还给了调用方。这个设计并非疏漏，而是 K8s 的通用性代价：它并不知道"一组 Pod 构成一个作业"，自然也就无从判断该重起谁。
+需要留一个判断给读者：在 K8s 上，"应用级重试"是被移出平台的，它变成了编排层的责任。YARN 至少在平台内保留了 attempt 计数与重起逻辑，K8s 把它还给了调用方。这个设计并非疏漏，而是 K8s 的通用性代价：它并不知道"一组 Pod 构成一个作业"，自然也就无从判断该重起谁。
 
 ### 2.5 client 模式下的替身问题
 
@@ -159,7 +159,7 @@ YARN 上有一个很容易被误解的机制：`yarn.resourcemanager.am.max-atte
 
 YARN 的应用有一个由 ResourceManager 分配的编号，全局唯一、有生命周期、在账本里可以查到历史。它是"应用"这个词在 YARN 上的具体所指，能用来杀作业、查日志、对账。
 
-K8s 侧没有对应物，有的是几个标签：`spark-app-selector` 标记这个 Pod 属于哪个应用，`spark-role` 区分 driver 与 executor，`spark-exec-id` 记录 executor 序号，`spark-app-name` 与 `spark-version` 供人眼识别。Spark 自己就靠这些标签做集合操作——盘点存活的 executor、决定删哪个、把哪批 Pod 归给哪个作业。换句话说，**"应用"在 K8s 上是一个约定，而不是一个对象**。
+K8s 侧没有对应物，有的是几个标签：`spark-app-selector` 标记这个 Pod 属于哪个应用，`spark-role` 区分 driver 与 executor，`spark-exec-id` 记录 executor 序号，`spark-app-name` 与 `spark-version` 供人眼识别。Spark 自己就靠这些标签做集合操作——盘点存活的 executor、决定删哪个、把哪批 Pod 归给哪个作业。换句话说，"应用"在 K8s 上是一个约定，而不是一个对象。
 
 这层约定能被打破。文档里有一句提醒：如果设置了 `spark.kubernetes.executor.podNamePrefix`，强烈建议让它在同一 namespace 内唯一，否则不同作业的 Pod 名字会撞，按名字做的清理会互相踩。标签层面也一样，人工改标签、复制 Pod 定义时不改选择器，都会让某个作业把别人的 Pod 认成自己的。反过来，这个约定也是排查的抓手：`kubectl get pods -l spark-app-selector=<应用标识>` 一条命令就能把一个作业的全部 Pod 捞出来，比在 YARN 上翻应用列表更直接。
 
@@ -231,7 +231,7 @@ QoS 的意义在节点内存吃紧时才显现：kubelet 按 BestEffort、Bursta
 | 空闲资源能否被借用 | 可以，按权重与使用量仲裁 | 不能，未被使用的配额只是数字 |
 | 是否感知作业 | 感知应用，可按应用限制 | 只感知对象，不知道 Pod 属于哪个作业 |
 
-把这张表读完，可以得到一个不含糊的判断：**Namespace 加 Quota 解决的是"不许超"，YARN 队列解决的是"保证够"**。前者是隔离与止损，后者是共享与仲裁。要做后者，K8s 侧需要优先级类配合抢占，或者引入支持队列语义的调度器。
+把这张表读完，可以得到一个不含糊的判断：Namespace 加 Quota 解决的是"不许超"，YARN 队列解决的是"保证够"。前者是隔离与止损，后者是共享与仲裁。要做后者，K8s 侧需要优先级类配合抢占，或者引入支持队列语义的调度器。
 
 ### 3.7 配额怎么计量，LimitRange 又能改什么
 
@@ -292,7 +292,7 @@ flowchart LR
 
 YARN 上的数据本地性是"等"出来的：调度器知道每个请求偏好的主机与机架，TaskScheduler 又可以通过 `spark.locality.wait` 在 task 一级再等一轮。两处等待叠加，才有 `NODE_LOCAL`、`RACK_LOCAL`、`ANY` 这样的分级统计。
 
-K8s 上这套机制只剩一半。Spark 依然会计算输入分片的偏好位置，TaskScheduler 依然会按 `PROCESS_LOCAL`、`NODE_LOCAL` 这些级别去匹配 executor 所在主机，但**调度器不会为了数据把 Pod 挪过去**——节点选择在 Pod 创建时就定死了，之后 task 只能在既有的 executor 之间挑。于是本地性从"运行时等一等"退化成"部署时选一选"：要么给节点打上能对应 HDFS 拓扑的标签，用 `spark.kubernetes.node.selector.*` 把 Executor 约束到那批机器上；要么承认本地性不重要，把数据放到对象存储上，让远程读取成为常态。
+K8s 上这套机制只剩一半。Spark 依然会计算输入分片的偏好位置，TaskScheduler 依然会按 `PROCESS_LOCAL`、`NODE_LOCAL` 这些级别去匹配 executor 所在主机，但调度器不会为了数据把 Pod 挪过去——节点选择在 Pod 创建时就定死了，之后 task 只能在既有的 executor 之间挑。于是本地性从"运行时等一等"退化成"部署时选一选"：要么给节点打上能对应 HDFS 拓扑的标签，用 `spark.kubernetes.node.selector.*` 把 Executor 约束到那批机器上；要么承认本地性不重要，把数据放到对象存储上，让远程读取成为常态。
 
 这也是为什么在 K8s 上"数据放哪儿"会反过来影响部署方式。YARN 集群里，数据在 HDFS 上、计算在哪台机器上，是调度器每时每刻在协调的两件事；K8s 集群里，这两件事在 Pod 创建那一刻就锁定了，之后的协调空间很小。
 
@@ -302,7 +302,7 @@ K8s 上这套机制只剩一半。Spark 依然会计算输入分片的偏好位�
 
 这条路的门槛在优先级类。Pod 需要有 `priorityClassName` 才会参与抢占，而没有优先级类的 Pod 之间互不抢占，优先级数值相同的也不抢。Spark 没有为优先级提供专门的配置项，做法是在 podTemplate 里写 `priorityClassName`，于是这项能力能不能用，取决于模板有没有管起来。
 
-更关键的是它能解决什么。抢占调整的是**排队的先后**，不是**批量的完整性**：它让重要作业更快拿到位置，却仍然可能在该作业凑到 34 个 executor 时停下，因为节点上剩下的位置被另一批同样高优先级的 Pod 占着。对 `settle_nightly` 这种需要 40 个 executor 一起到位的作业，抢占能缩短等待，不能消除等待。**抢占是排队规则，Gang 是批量承诺**，两者的作用点不在同一层。
+更关键的是它能解决什么。抢占调整的是**排队的先后**，不是**批量的完整性**：它让重要作业更快拿到位置，却仍然可能在该作业凑到 34 个 executor 时停下，因为节点上剩下的位置被另一批同样高优先级的 Pod 占着。对 `settle_nightly` 这种需要 40 个 executor 一起到位的作业，抢占能缩短等待，不能消除等待。抢占是排队规则，Gang 是批量承诺，两者的作用点不在同一层。
 
 ### 4.6 Gang 的接口留在哪里
 
@@ -310,7 +310,7 @@ K8s 上这套机制只剩一半。Spark 依然会计算输入分片的偏好位�
 
 前一条路已经成熟多年。Volcano 用 PodGroup 表达"至少 minMember 个 Pod 一起调度"，Spark 侧通过 `spark.kubernetes.scheduler.name=volcano` 加上 `VolcanoFeatureStep` 与 PodGroup 模板接入，模板里的 `minResources` 还能顺带表达"这批 Pod 合计至少要多少资源"，免得出现"Driver 排上了，Executor 一个也排不上"的局面；YuniKorn 走的是另一条思路，用队列与应用的概念把批处理语义搬进 K8s。后一条路正在成形：K8s 1.37 里 Workload API 进入 Beta，用 Workload 与 PodGroup 描述多 Pod 应用的调度结构，配套的 gang 调度插件借助 `PreEnqueue` 与 `Permit` 两个屏障实现"要么一起进、要么一起等"，但该特性默认关闭，需要打开特性门才生效，实际推广程度要以对应版本文档为准。
 
-具体的调度器选型、队列配置与容量规划不展开，这里只交代接口的位置：**Gang 语义要么由外部调度器提供，要么由 API 对象提供，Spark 自身在 K8s 上没有这个能力**。认清这一点，就不会再把并行度不足当成参数没调好。
+具体的调度器选型、队列配置与容量规划不展开，这里只交代接口的位置：Gang 语义要么由外部调度器提供，要么由 API 对象提供，Spark 自身在 K8s 上没有这个能力。认清这一点，就不会再把并行度不足当成参数没调好。
 
 ---
 
@@ -432,7 +432,7 @@ flowchart TD
 
 ### 6.5 选择判据
 
-判据可以压成一句：**需要人在回路里看着结果、且提交机与集群网络可控时用 client，其余情形一律 cluster**。开发调试、Spark Shell、需要读提交机本地文件的探索性分析，Driver 在本地最顺手；生产批处理、流式写入、被调度系统无人值守触发的作业，Driver 必须在集群里，否则一次网络抖动就是一次半夜重算。
+判据可以压成一句：需要人在回路里看着结果、且提交机与集群网络可控时用 client，其余情形一律 cluster。开发调试、Spark Shell、需要读提交机本地文件的探索性分析，Driver 在本地最顺手；生产批处理、流式写入、被调度系统无人值守触发的作业，Driver 必须在集群里，否则一次网络抖动就是一次半夜重算。
 
 中间情形也值得说清。譬如作业只有几分钟就跑完时，cluster 模式的 Pod 调度与镜像拉取可能比计算本身还慢，client 反而划算；Driver 侧要做大量计算（大广播表、`collect` 大结果集）时，cluster 模式要记得把 Driver 的内存算进配额，而 client 模式吃的是提交机的内存，这笔账在容量规划里经常被漏掉。
 
@@ -493,7 +493,7 @@ podTemplate 是 K8s 侧最重要的一个扩展点，不过它的边界经常被
 | 容器 `resources` | 由 `spark.{driver,executor}.cores`、`memory`、`memoryOverhead`、`limit.cores` 计算得出 |
 | 容器 `env`、`volumeMounts` | 追加 `spark.driverEnv.*`、`spark.executorEnv.*` 与卷挂载配置 |
 
-读这张表能得出一个实用判断：**能写进 podTemplate 的东西不要试图用 `--conf` 拼；能由 Spark 计算的资源字段不要在模板里写**——前者指亲和性、容忍、优先级、安全上下文、额外卷与 Sidecar，后者指 `resources` 本身，写了也会被覆盖，反而让人误以为生效了。优先级类是个典型例子：K8s 支持 Pod 优先级，Spark 没有为它提供专门的配置项，做法就是在 podTemplate 里写 `priorityClassName`。
+读这张表能得出一个实用判断：能写进 podTemplate 的东西不要试图用 `--conf` 拼；能由 Spark 计算的资源字段不要在模板里写——前者指亲和性、容忍、优先级、安全上下文、额外卷与 Sidecar，后者指 `resources` 本身，写了也会被覆盖，反而让人误以为生效了。优先级类是个典型例子：K8s 支持 Pod 优先级，Spark 没有为它提供专门的配置项，做法就是在 podTemplate 里写 `priorityClassName`。
 
 ### 7.4 一节关于"哪层负责什么"的边角
 
@@ -556,11 +556,17 @@ podTemplate 是 K8s 侧最重要的一个扩展点，不过它的边界经常被
 
 这三次替换没有哪一次是纯粹的升级。资源模型的丰富换来了部署复杂度，调度器的通用换来了批处理语义的缺口，对象化的生命周期换来了应用概念的消解。迁移时真正要提前想清楚的，是这三笔代价分别由谁承担：网络与地址的复杂度由平台的网络方案承担，组语义的缺口由调度器选型承担，应用级重试的缺口由编排层承担。想不清楚，就会在第一个夜里发现作业跑了一半、剩下的一半既没有 Pod 也没有报错。
 
-至于选 YARN 还是选 K8s，答案取决于集群里还跑着什么。全是 Spark 与 MapReduce、数据在 HDFS 上、团队熟悉队列配置，YARN 依然是省心的选择；要跟在线服务共用一批机器、要按 namespace 做多租户、要把作业纳入 GitOps 与声明式管理，K8s 的收益才压得住它的复杂度。**架构里没有免费的选项，只有被明确记在账上的代价**。
+至于选 YARN 还是选 K8s，答案取决于集群里还跑着什么。全是 Spark 与 MapReduce、数据在 HDFS 上、团队熟悉队列配置，YARN 依然是省心的选择；要跟在线服务共用一批机器、要按 namespace 做多租户、要把作业纳入 GitOps 与声明式管理，K8s 的收益才压得住它的复杂度。架构里没有免费的选项，只有被明确记在账上的代价。
 
 K8s 侧的原生组语义还在演进，Workload 一类 API 正在把"多 Pod 应用"变成一个调度器看得懂的概念，但默认关闭、生态适配未完成，短期内指望它替代扩展调度器并不现实。这个方向的进展，以及它会给 Spark 的部署形态带来什么变化，目前仍然言之尚早。
 
 ---
+
+> [!info] 关联阅读
+> - [[大数据/Spark/Spark-on-Kubernetes工程实践/00 专栏导览|同专栏导览]]
+> - [[Linux/文件系统/00 专栏导览|Linux 文件系统]]
+> - [[Linux/网络协议栈与IO/00 专栏导览|Linux 网络协议栈]]
+> - [[Java/JVM/00 专栏导览|JVM 专栏]]
 
 ## 参考资料
 

@@ -155,7 +155,7 @@ Web 应用类型的推断逻辑在 `WebApplicationType.deduceFromClasspath()` �
 
 ### 2.2 spring.factories 与 AutoConfiguration.imports 的分工
 
-构造器里的 `getSpringFactoriesInstances()` 在 3.5 中走 `SpringFactoriesLoader.forDefaultResourceLocation(classLoader).load(...)`，读取的仍然是 `META-INF/spring.factories`。这一点常被误解：`AutoConfiguration.imports`**只取代了自动配置类的注册入口**，而不是整个 SPI 机制。3.5 的 `spring-boot` 模块 `spring.factories` 里仍然挂着运行监听器、异常报告器、`ApplicationContextInitializer`、`ApplicationListener`、`EnvironmentPostProcessor`、`PropertySourceLoader` 与一整批 `FailureAnalyzer`；自动配置类则从 2.7 起迁移到 `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports`，3.0 起彻底不再从 `spring.factories` 读取自动配置。两个入口的分工在后面的故障排查章节还会用到：自定义 `FailureAnalyzer` 要注册在 `spring.factories`，写在 `.imports` 里不会生效。
+构造器里的 `getSpringFactoriesInstances()` 在 3.5 中走 `SpringFactoriesLoader.forDefaultResourceLocation(classLoader).load(...)`，读取的仍然是 `META-INF/spring.factories`。这一点常被误解：`AutoConfiguration.imports`只取代了自动配置类的注册入口，而不是整个 SPI 机制。3.5 的 `spring-boot` 模块 `spring.factories` 里仍然挂着运行监听器、异常报告器、`ApplicationContextInitializer`、`ApplicationListener`、`EnvironmentPostProcessor`、`PropertySourceLoader` 与一整批 `FailureAnalyzer`；自动配置类则从 2.7 起迁移到 `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports`，3.0 起彻底不再从 `spring.factories` 读取自动配置。两个入口的分工在后面的故障排查章节还会用到：自定义 `FailureAnalyzer` 要注册在 `spring.factories`，写在 `.imports` 里不会生效。
 
 3.x 相对 2.x 的另一处差别是 Java 17 基线与 Jakarta 命名空间。`javax.servlet` 换成 `jakarta.servlet` 之后，Web 类型推断用的指示类名也随之改变，`ServletWebServerApplicationContext` 的 `doClose`、`createWebServer` 等方法签名里的类型全部来自 Jakarta 包。把 2.x 的示例代码直接搬进 3.x 工程时，编译错误大多出在命名空间上，而启动流程本身没有变化。
 
@@ -377,7 +377,7 @@ private void createWebServer() {
 }
 ```
 
-`TomcatWebServer` 的构造器会执行 `tomcat.start()`，但它在启动前做了两件事：给 Connector 设置 `bindOnInit=false`，并在 Context 启动事件里把 Connector 从 Service 上摘下。因此 `tomcat.start()` 只是把容器结构启动起来、触发 Servlet 注册，真正的端口绑定**被推迟到 `finishRefresh`**：第 12 步的 `lifecycleProcessor.onRefresh()` 触发 `WebServerStartStopLifecycle.start()`，由它再调用 `TomcatWebServer.start()`，因为前者是一个 `SmartLifecycle`。这个设计把“容器就绪”与“端口开放”分成了两个时刻，Boot 可以在两者之间完成剩余的单例初始化，也让失败时的清理更有章法。
+`TomcatWebServer` 的构造器会执行 `tomcat.start()`，但它在启动前做了两件事：给 Connector 设置 `bindOnInit=false`，并在 Context 启动事件里把 Connector 从 Service 上摘下。因此 `tomcat.start()` 只是把容器结构启动起来、触发 Servlet 注册，真正的端口绑定被推迟到 `finishRefresh`：第 12 步的 `lifecycleProcessor.onRefresh()` 触发 `WebServerStartStopLifecycle.start()`，由它再调用 `TomcatWebServer.start()`，因为前者是一个 `SmartLifecycle`。这个设计把“容器就绪”与“端口开放”分成了两个时刻，Boot 可以在两者之间完成剩余的单例初始化，也让失败时的清理更有章法。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -516,7 +516,7 @@ graph TD
 | `DataSourceBeanCreationFailureAnalyzer` | 数据源创建失败 | 缺少驱动、URL 不被识别等具体原因，以及配置项建议 |
 | `ConnectorStartFailureAnalyzer` | Connector 启动失败 | 端口与协议，常与端口占用或 SSL 配置错误相关 |
 
-自定义分析器的成本很低，但注册位置**只有 `spring.factories` 一处**：实现 `FailureAnalyzer`（通常继承 `AbstractFailureAnalyzer<T>` 指定异常类型），返回 `new FailureAnalysis(描述, 动作, cause)`，然后在 `META-INF/spring.factories` 的 `org.springframework.boot.diagnostics.FailureAnalyzer` 键下登记实现类。3.x 的 `spring.factories` 仍然承担这个 SPI，登记到 `AutoConfiguration.imports` 里不会生效；分析器本身也不能被条件装配控制，因为它在容器之外被加载和使用。
+自定义分析器的成本很低，但注册位置只有 `spring.factories` 一处：实现 `FailureAnalyzer`（通常继承 `AbstractFailureAnalyzer<T>` 指定异常类型），返回 `new FailureAnalysis(描述, 动作, cause)`，然后在 `META-INF/spring.factories` 的 `org.springframework.boot.diagnostics.FailureAnalyzer` 键下登记实现类。3.x 的 `spring.factories` 仍然承担这个 SPI，登记到 `AutoConfiguration.imports` 里不会生效；分析器本身也不能被条件装配控制，因为它在容器之外被加载和使用。
 
 ### 9.3 报告的格式与阅读顺序
 

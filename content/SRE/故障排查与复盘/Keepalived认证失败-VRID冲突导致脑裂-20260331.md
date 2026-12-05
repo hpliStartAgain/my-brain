@@ -35,9 +35,9 @@ Mar 31 14:07:59 ats-01 Keepalived_vrrp[1860191]: (VI_ATS) Entering BACKUP STATE
 
 ### 直接原因
 
-同网段内存在 **VRID 冲突**：`192.0.2.93` 与本集群使用了相同的 `virtual_router_id 51`，但认证密码不同。
+同网段内存在 VRID 冲突：`192.0.2.93` 与本集群使用了相同的 `virtual_router_id 51`，但认证密码不同。
 
-**tcpdump 抓包证据**：
+tcpdump 抓包证据：
 
 ```bash
 [@ats-01 ~]# tcpdump -i eth0 vrrp -nn
@@ -47,13 +47,13 @@ Mar 31 14:07:59 ats-01 Keepalived_vrrp[1860191]: (VI_ATS) Entering BACKUP STATE
 
 ### 技术原理
 
-**VRRP 工作机制**：
-- Keepalived 默认使用 **组播** (224.0.0.18) 通信
+VRRP 工作机制：
+- Keepalived 默认使用 组播 (224.0.0.18) 通信
 - 同一 L2 网段内所有 VRRP 实例共享组播频道
 - 通过 `virtual_router_id` (1-255) 区分不同集群
 - 通过 `auth_pass` 验证报文合法性
 
-**故障触发链路**：
+故障触发链路：
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -80,13 +80,13 @@ virtual_router_id 185  # 改为网段内唯一值
 systemctl restart keepalived
 ```
 
-**缺点**：无法根治，未来仍可能冲突。
+缺点：无法根治，未来仍可能冲突。
 
 ### 方案二：切换单播模式（推荐）
 
 彻底避免组播干扰，改为点对点通信。
 
-**ats-01 配置**：
+ats-01 配置：
 
 ```conf
 vrrp_instance VI_ATS {
@@ -109,7 +109,7 @@ vrrp_instance VI_ATS {
 }
 ```
 
-**ats-02 配置**：
+ats-02 配置：
 
 ```conf
 vrrp_instance VI_ATS {
@@ -132,7 +132,7 @@ vrrp_instance VI_ATS {
 }
 ```
 
-**应用配置**：
+应用配置：
 
 ```bash
 # 两台机器分别执行
@@ -171,10 +171,10 @@ journalctl -u keepalived -f | grep -E 'MASTER|BACKUP|invalid'
 
 ## 预防措施
 
-1. **VRID 分配规范**：建立 VRID 分配表，避免随意使用默认值（50/51）
-2. **强制单播**：企业内网环境禁用组播，统一使用 unicast 模式
-3. **监控告警**：对 Keepalived 状态切换（BACKUP→MASTER）配置告警
-4. **网络隔离**：不同业务线使用独立 VLAN
+1. VRID 分配规范：建立 VRID 分配表，避免随意使用默认值（50/51）
+2. 强制单播：企业内网环境禁用组播，统一使用 unicast 模式
+3. 监控告警：对 Keepalived 状态切换（BACKUP→MASTER）配置告警
+4. 网络隔离：不同业务线使用独立 VLAN
 
 ## 相关知识
 
@@ -199,6 +199,6 @@ journalctl -u keepalived -f | grep -E 'MASTER|BACKUP|invalid'
 
 ---
 
-**解决时间**：2026-03-31
-**影响范围**：测试环境 ATS HA 集群
-**最终方案**：切换为单播模式
+解决时间：2026-03-31
+影响范围：测试环境 ATS HA 集群
+最终方案：切换为单播模式

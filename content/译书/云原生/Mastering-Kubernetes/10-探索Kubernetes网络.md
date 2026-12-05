@@ -320,14 +320,14 @@ CNI是一个规范以及一组用于编写网络插件以配置Linux容器中网
 
 CNI团队维护一些核心插件，但也有许多第三方插件为CNI的成功做出了贡献。以下是一个非详尽的列表：
 
-- **Project Calico**：Kubernetes的L3虚拟网络
+- Project Calico：Kubernetes的L3虚拟网络
 - **Weave**：连接跨多个主机的多个Docker容器的虚拟网络
-- **Contiv Networking**：基于策略的网络
+- Contiv Networking：基于策略的网络
 - **Cilium**：用于容器的eBPF
 - **Flannel**：Kubernetes的L3网络结构
 - **Infoblox**：企业级IP地址管理
 - **Silk**：Cloud Foundry的CNI插件
-- **OVN-Kubernetes**：基于OVS和OVN的CNI插件
+- OVN-Kubernetes：基于OVS和OVN的CNI插件
 - **DANM**：Nokia针对Kubernetes上电信工作负载的解决方案
 
 CNI插件为任意网络解决方案提供了标准的网络接口。
@@ -444,7 +444,7 @@ eBPF登场。它是一种允许在Linux内核中安全运行沙盒程序的技�
 
 以下是eBPF的概述：
 
-![eBPF概述](images/ch10-fig05.png)
+![eBPF概述](images/ch10-fig05.jpg)
 
 更多详情请参见 https://ebpf.io。
 
@@ -755,7 +755,7 @@ Ingress控制器通常需要向Ingress资源添加注解，以定制其行为。
 
 下图展示了Ingress的工作原理：
 
-![Ingress演示](images/ch10-fig09.png)
+![Ingress演示](images/ch10-fig09.jpg)
 
 目前Kubernetes主仓库中有两个官方Ingress控制器。其中一个是仅用于GCE的L7 Ingress控制器，另一个是更通用的Nginx Ingress控制器，它允许你通过ConfigMap配置Nginx Web服务器。Nginx Ingress控制器非常复杂，带来了许多尚不能通过Ingress资源直接使用的功能。它使用Endpoint API直接将流量转发到Pod。它支持Minikube、GCE、AWS、Azure和裸机集群。更多详情请参见 https://github.com/kubernetes/ingress-nginx。
 

@@ -11,7 +11,7 @@ aliases: ["Beeline EXPLAIN 判断常量折叠", "常量折叠与 UDF 兼容性"]
 
 ## 第一步：准备 SQL 文件
 
-**不要在 beeline 交互模式下直接粘贴多行 SQL**——beeline 的 readline Tab 补全会在 `and`/`or` 等关键字处触发 "Display all N possibilities?" 提示，用户的回车/字符会混入 SQL 导致 ParseException。
+不要在 beeline 交互模式下直接粘贴多行 SQL——beeline 的 readline Tab 补全会在 `and`/`or` 等关键字处触发 "Display all N possibilities?" 提示，用户的回车/字符会混入 SQL 导致 ParseException。
 
 在服务器上创建两个文件：
 
@@ -141,14 +141,14 @@ grep -n -A 5 -B 5 "parse_phone_no" /tmp/plan_ok.txt
 
 在 EXPLAIN EXTENDED 输出里，重点关注 `parse_phone_no` 所在的 Select Operator 的 `expressions` 字段。
 
-**看参数是列引用还是常量字面量：**
+看参数是列引用还是常量字面量：
 
 | 输出内容 | 含义 |
 |---------|------|
 | `parse_phone_no(content1:string)` | 参数是列引用，**无常量折叠** |
 | `parse_phone_no('某固定字符串':string)` | 参数被替换为常量，**触发了常量传播** |
 
-**看两个计划的 Map 数量是否一致：**
+看两个计划的 Map 数量是否一致：
 
 ```bash
 grep -c "Map Operator Tree" /tmp/plan_fail.txt

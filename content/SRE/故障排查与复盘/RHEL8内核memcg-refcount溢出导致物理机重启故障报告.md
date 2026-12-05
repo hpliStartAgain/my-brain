@@ -34,7 +34,7 @@ severity: P1
 
 ### 直接原因
 
-内核在 `mem_cgroup_id_get_online()` 函数中发生 **refcount_t 引用计数溢出**，导致 memory cgroup 的 `id.ref` 数据结构损坏。当 systemd（PID 1）创建 cgroup 时，RCU 软中断尝试调用已损坏的回调函数指针（变为 NULL），触发空指针解引用 → kernel panic。
+内核在 `mem_cgroup_id_get_online()` 函数中发生 refcount_t 引用计数溢出，导致 memory cgroup 的 `id.ref` 数据结构损坏。当 systemd（PID 1）创建 cgroup 时，RCU 软中断尝试调用已损坏的回调函数指针（变为 NULL），触发空指针解引用 → kernel panic。
 
 ### 完整崩溃链路
 
@@ -120,7 +120,7 @@ cgroup_mkdir+0x1c2/0x490           ← systemd 创建 cgroup
 
 ### 技术原理
 
-**mem_cgroup_id_get_online() 的作用**：
+mem_cgroup_id_get_online() 的作用：
 
 该函数在内存回收路径中被调用，用于获取 online 状态 memcg 的 ID 引用。它通过 `refcount_inc_not_zero()` 递增 `memcg->id.ref` 引用计数。
 
@@ -166,7 +166,7 @@ sysctl vm.swappiness=1
 ## 预防措施
 
 1. **内核版本基线管理**：建立集群内核版本基线，定期扫描低于安全基线的主机，纳入例行升级计划
-2. **crash dump 监控**：对 `/var/crash/` 目录建立监控，发现新的 crash dump 及时告警
+2. crash dump 监控：对 `/var/crash/` 目录建立监控，发现新的 crash dump 及时告警
 3. **定期内核升级**：将 RHEL 内核更新纳入季度维护窗口，避免长期运行旧版本
 4. **cgroup 使用规范**：对频繁创建/销毁 cgroup 的服务进行评估，减少不必要的 cgroup 操作
 
@@ -192,8 +192,8 @@ flowchart LR
 - `vmcore-dmesg.txt` 中 160+ 条 `refcount_t overflow` 和 `BUG:` 行全部由 kdump 捕获
 
 **结论**：
-- **预警类**（`refcount_t overflow`、`WARNING:`）→ 正常运行时 rsyslog 写入 `/var/log/messages`，**可通过 Loki 实时告警**
-- **致命类**（`BUG:`、`Kernel panic`、`NULL pointer`）→ 仅 crash dump 有，**只能通过 Prometheus 指标间接发现**（`node_boot_time_seconds` 跳变、crash dump 文件存在）
+- **预警类**（`refcount_t overflow`、`WARNING:`）→ 正常运行时 rsyslog 写入 `/var/log/messages`，可通过 Loki 实时告警
+- **致命类**（`BUG:`、`Kernel panic`、`NULL pointer`）→ 仅 crash dump 有，只能通过 Prometheus 指标间接发现（`node_boot_time_seconds` 跳变、crash dump 文件存在）
 
 ### 日志层告警：Loki + Foxeye
 
@@ -271,13 +271,13 @@ node_kdump_crash_dump_exists == 1
 | 级别 | 触发条件 | 数据源 | 动作 |
 |------|----------|--------|------|
 | **P0** | `node_boot_time_seconds` 跳变 | Prometheus | 确认主机状态，检查 `/var/crash/`，启动排查 SOP |
-| **P0** | `node_kdump_crash_dump_exists == 1` | Prometheus | 分析 crash dump，确认根因 |
+| P0 | `node_kdump_crash_dump_exists == 1` | Prometheus | 分析 crash dump，确认根因 |
 | **P1** | `refcount_t overflow` 5 分钟内出现 | Loki | 当日安排内核升级 |
-| **P1** | `MCE` / `Hardware Error` 出现 | Loki | 检查硬件状态，必要时更换 |
-| **P1** | `blk_update_request: I/O error` 出现 | Loki | 检查磁盘 SMART，必要时更换 |
-| **P1** | `Out of memory` 出现 | Loki | 排查被 kill 进程影响范围 |
+| P1 | `MCE` / `Hardware Error` 出现 | Loki | 检查硬件状态，必要时更换 |
+| P1 | `blk_update_request: I/O error` 出现 | Loki | 检查磁盘 SMART，必要时更换 |
+| P1 | `Out of memory` 出现 | Loki | 排查被 kill 进程影响范围 |
 | **P2** | `WARNING:` 1h 内累积 ≥10 次 | Loki | 纳入下次维护窗口 |
-| **P2** | 内核版本低于安全基线 | 版本扫描 | 纳入季度升级计划 |
+| P2 | 内核版本低于安全基线 | 版本扫描 | 纳入季度升级计划 |
 
 ### 一键巡检命令
 

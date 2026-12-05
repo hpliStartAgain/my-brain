@@ -26,7 +26,7 @@ Hive 早期只有 HiveServer1（HS1），它把 Thrift 生成的接口实现直�
 
 拆开看，HS2 进程同时扮演三个角色，每个角色对应一组线程和一类资源。
 
-第一个角色是 **Thrift RPC 服务端**：监听 10000 端口（HTTP 模式是 10001），完成 SASL/Kerberos 认证，把字节流反序列化成 `TOpenSessionReq`、`TExecuteStatementReq`、`TFetchResultsReq` 这样的请求对象。它决定了 HS2 能接住多少条连接，也决定了连接打满时客户端看到什么。
+第一个角色是 Thrift RPC 服务端：监听 10000 端口（HTTP 模式是 10001），完成 SASL/Kerberos 认证，把字节流反序列化成 `TOpenSessionReq`、`TExecuteStatementReq`、`TFetchResultsReq` 这样的请求对象。它决定了 HS2 能接住多少条连接，也决定了连接打满时客户端看到什么。
 
 第二个角色是 **会话容器**：每条连接打开一个 `HiveSessionImpl`，会话里挂着 `SessionState`，后者是配置覆盖、当前库、临时表、临时函数、`ADD FILE` 资源的实际存放处。它决定了不同用户的上下文如何互不干扰，也决定了"客户端断开后资源什么时候释放"。
 
@@ -87,7 +87,7 @@ HTTP 传输模式（`hive.server2.transport.mode=http`）换了一套壳：`Thri
 
 ### 2.3 一个连接一个线程意味着什么
 
-`TThreadPoolServer` 的内部类 `WorkerProcess` 是一个 `while(true)` 循环：取一条连接，在这条连接上反复 `readMessage` → 调 `TProcessor.process` → 写响应，直到客户端关闭连接或发生异常才退出循环，线程归还池子。把这段行为翻译成工程语言，就是**一个连接一个 session 线程**：在这条连接存续的整个期间，它独占一个 handler 线程；同一条连接上的多个 RPC 是严格串行的，后一个请求必须等前一个返回。
+`TThreadPoolServer` 的内部类 `WorkerProcess` 是一个 `while(true)` 循环：取一条连接，在这条连接上反复 `readMessage` → 调 `TProcessor.process` → 写响应，直到客户端关闭连接或发生异常才退出循环，线程归还池子。把这段行为翻译成工程语言，就是一个连接一个 session 线程：在这条连接存续的整个期间，它独占一个 handler 线程；同一条连接上的多个 RPC 是严格串行的，后一个请求必须等前一个返回。
 
 这条语义有两个直接推论。第一，客户端的并发度上限被连接数卡住：BI 工具连接池配 20 条连接，这个客户端对 HS2 的并发 RPC 就永远不超过 20，哪怕 HS2 还有 480 个空闲线程。第二，长查询会长时间占着线程：一条同步执行的 `INSERT OVERWRITE` 在 handler 线程里从编译一路跑到执行完成，这期间该线程不能服务同一连接上的任何其他请求，也不能被别的连接借用。
 
@@ -121,7 +121,7 @@ incoming requests. Closing latest connection.
 
 客户端侧看到的是连接层面的失败，不是"服务繁忙"：`TTransportException`、`java.net.SocketException: Connection reset`、`Could not open client transport with JDBC Uri ...` 一类错误；如果是 Beeline，表现为 `Error: Could not open client transport`；如果是调度平台的 shell，表现为 beeline 退出码非零。因为 TCP 握手已经完成、应用层立刻关闭，客户端拿到的通常是 reset 或 EOF，而不是 `Connection refused`——后者意味着端口根本没在监听，说明进程已经挂了，那是另一类故障。
 
-这里有个容易误判的对照，你大概见过这种现场：**连接被拒但 CPU 不高、YARN 队列也不忙**。如果 HS2 只是算力吃紧，表现出来应该是查询变慢、GC 时间上升、`Compile` 阶段耗时变长，连接本身还能建立；一旦连 `OpenSession` 都失败，排查方向就应该从"算力"切换到"连接槽位"，去看 `hive.server2.thrift.max.worker.threads` 和当前连接数的比值，去看是不是有一批连接拿着不放（连接池没设空闲回收、客户端进程僵死、长事务挂住）。
+这里有个容易误判的对照，你大概见过这种现场：连接被拒但 CPU 不高、YARN 队列也不忙。如果 HS2 只是算力吃紧，表现出来应该是查询变慢、GC 时间上升、`Compile` 阶段耗时变长，连接本身还能建立；一旦连 `OpenSession` 都失败，排查方向就应该从"算力"切换到"连接槽位"，去看 `hive.server2.thrift.max.worker.threads` 和当前连接数的比值，去看是不是有一批连接拿着不放（连接池没设空闲回收、客户端进程僵死、长事务挂住）。
 
 顺便说明 Thrift 服务端本身没有提供"连接排队"的配置。accept 之后如果交接失败就关闭，操作系统层面的 accept 队列只是 TCP 握手的缓冲，不构成应用层排队。所以调大 `max.worker.threads` 之前，得先算清楚这些线程会吃掉多少内存。
 
@@ -215,7 +215,7 @@ HS2 的配置实际上分三层，作用范围逐层收窄：服务端启动时�
 
 `SET` 落到会话层这件事，在代码里是一条很直接的路径：`SetProcessor.setConf` 取 `SessionState.get().getConf()`，改这个 `HiveConf` 实例，同时把键值记进 `overriddenConfigurations` 供 `SET` 列表展示。所以两个客户端即便同时执行 `SET hive.exec.parallel=true`，彼此也看不见对方的值；同一个客户端连接池里的一条连接执行过 `SET`，之后复用这条连接的查询都会带着这个设置——这是**连接池复用带来的配置污染**，也是 session 级配置最容易被忽视的一面。
 
-由此可以得到一条判据：**用 `SET` 配服务端参数不会生效**。`hive.server2.thrift.max.worker.threads`、`hive.server2.async.exec.threads`、`hive.server2.session.check.interval` 这类参数在 HS2 启动构造线程池和定时器时就已经读走，会话里改它只是往自己的 `HiveConf` 副本里写了个没人读的键。反过来，`hive.exec.*`、`hive.tez.*` 这类参数在会话里改是有效的，譬如 `hive.exec.parallel` 控制同一作业内的无关任务能否并行提交，它影响的是编译与执行阶段的决策，而编译恰好发生在会话上下文里。分清这两类，能省掉大量"改了没反应"的排查。
+由此可以得到一条判据：用 `SET` 配服务端参数不会生效。`hive.server2.thrift.max.worker.threads`、`hive.server2.async.exec.threads`、`hive.server2.session.check.interval` 这类参数在 HS2 启动构造线程池和定时器时就已经读走，会话里改它只是往自己的 `HiveConf` 副本里写了个没人读的键。反过来，`hive.exec.*`、`hive.tez.*` 这类参数在会话里改是有效的，譬如 `hive.exec.parallel` 控制同一作业内的无关任务能否并行提交，它影响的是编译与执行阶段的决策，而编译恰好发生在会话上下文里。分清这两类，能省掉大量"改了没反应"的排查。
 
 ### 3.4 会话的回收
 

@@ -20,7 +20,7 @@ DataStream API 的难点不在"有哪些算子可用"，而在同一件事往往
 
 DataStream API 的三段式骨架——Source、Transformation、Sink——从 2016 年 Flink 1.0 起就没变过，变的是每一段的"责任边界"。第一轮变化在 Source 上：FLIP-27 把原先揉在一个 `run()` 循环里的分片发现、分片分配与记录读取拆成三份，新的 `Source` 接口配合 `env.fromSource` 进入主线，`SourceFunction` 在 1.18 被打上 `@Deprecated`，Flink 2.0 的 release notes 直接写明 `SourceFunction`、`SinkFunction` 与 Sink V1 已移除，依赖它们的旧 connector 在 2.x 上不再可用。第二轮是入口的改朝换代：`fromElements` 与 `fromCollection` 在 1.19 交给 `fromData` 接替，`addSource` 从 1.18 起被标记废弃并把使用者指向 `fromSource`，`RichFunction` 的 `open(Configuration)` 在 1.19 之后让位给 `open(OpenContext)`。第三轮才刚开始：Flink 2.0 引入了实验性的 DataStream V2（FLINK-34547），把状态、时间服务、分区从 `DataStream` 的方法上拆成显式的上下文对象。
 
-这三轮变化的方向一致：把"谁来保证正确性"从用户的手写循环里，挪到框架的算子契约里，也就是把**一致性责任从用户挪进算子契约**。理解这一点，才能理解为什么本文讨论的陷阱大都不是"用错方法"，而是"把责任放在了不该放的那一层"。
+这三轮变化的方向一致：把"谁来保证正确性"从用户的手写循环里，挪到框架的算子契约里，也就是把一致性责任从用户挪进算子契约。理解这一点，才能理解为什么本文讨论的陷阱大都不是"用错方法"，而是"把责任放在了不该放的那一层"。
 
 ### 1.2 本文讲什么，不讲什么
 
@@ -125,7 +125,7 @@ flowchart LR
 
 第二件是**水位线归属**。`fromSource` 接收一个 `WatermarkStrategy`，这个策略不是被塞到下游的独立算子，而是被交给 source 算子本体：`SourceOperator` 持有策略、按 `autoWatermarkInterval` 周期性推进，内部还维护一张"每个分片当前水位线"的表，配合水位线对齐（watermark alignment）在某个分片跑得太快时暂停它。旧写法里 `assignTimestampsAndWatermarks` 是下游的独立算子，它看到的是合并后的流，分片边界已经消失，想让慢分片不拖住全局水位线，只能靠 `withIdleness` 这类近似手段。
 
-第三件是 **`isAvailable()` 契约**。读取器不阻塞线程，而是返回一个 `CompletableFuture`：数据可读时该 future 完成，运行时据此决定何时调用 `pollNext`。契约原文允许"偶发的假阳性"，即没有数据时也完成 future；但如果永远返回已完成的 future，就会退化成忙等，`pollNext` 被反复空转调用。这条契约的价值在于把"等数据"从线程阻塞变成状态机推进，任务线程始终能处理 checkpoint、timer 与邮件。
+第三件是 `isAvailable()` 契约。读取器不阻塞线程，而是返回一个 `CompletableFuture`：数据可读时该 future 完成，运行时据此决定何时调用 `pollNext`。契约原文允许"偶发的假阳性"，即没有数据时也完成 future；但如果永远返回已完成的 future，就会退化成忙等，`pollNext` 被反复空转调用。这条契约的价值在于把"等数据"从线程阻塞变成状态机推进，任务线程始终能处理 checkpoint、timer 与邮件。
 
 第四件是有界与无界的统一。`Source#getBoundedness()` 声明这条流是 `BOUNDED` 还是 `CONTINUOUS_UNBOUNDED`，运行时据此选择批式或流式执行路径；同一个 `FileSource` 不调 `monitorContinuously` 就是有界，调了就是无界，不需要用户在环境上切换运行模式。
 
@@ -172,7 +172,7 @@ flowchart LR
 
 ### 3.2 必须用 ProcessFunction 的四条判据
 
-第一条，需要 timer。事件时间上的"超时未支付就关单"、"同一用户 30 分钟无行为就切会话"、"去重窗口内重复就丢弃"，本质都是"在未来某个时刻回调一次"，只有 timer 能做。而且 **timer 只在 keyed 上下文里存在**，这条判据同时决定了流的类型：`keyBy` 之后才能用。事件时间 timer 的触发条件值得先讲清楚：它只在水位线推进到注册的时间戳时才回调，水位线停住，超时逻辑就整体失灵，这条耦合在多输入链路里会被放大（见 6.2）。
+第一条，需要 timer。事件时间上的"超时未支付就关单"、"同一用户 30 分钟无行为就切会话"、"去重窗口内重复就丢弃"，本质都是"在未来某个时刻回调一次"，只有 timer 能做。而且 timer 只在 keyed 上下文里存在，这条判据同时决定了流的类型：`keyBy` 之后才能用。事件时间 timer 的触发条件值得先讲清楚：它只在水位线推进到注册的时间戳时才回调，水位线停住，超时逻辑就整体失灵，这条耦合在多输入链路里会被放大（见 6.2）。
 
 第二条，需要在回调里动状态。`onTimer` 触发时，框架会把当前 key 重新置为注册 timer 时绑定的那个 key，因此可以在回调里读写该 key 的状态；这个语义是非 keyed 算子给不了的。
 
@@ -298,13 +298,13 @@ flowchart TB
 
 第一种，直接链式调用。`keyBy(...).rebalance()` 的返回值是 `DataStream`，写法上合法，但之后想再 `sum()` 或 `process(KeyedProcessFunction)` 就编不过。这是最幸运的情况：类型系统把错误挡在了构建阶段。
 
-第二种，重新 `keyBy` 补齐。`keyBy(k).rebalance().keyBy(k)` 能编过，运行期也"看起来正常"，但它做了两次分区：第一次按 key 哈希，第二次把已经打散的记录重新按 key 哈希。第一跳完全没有必要，纯属多一次网络往返与序列化；如果第一跳之后还夹着有状态算子，那个算子的状态是按第一跳的 key group 建的，第二跳之后同一个 key 落到另一组子任务，**下游永远读不到上游那个 key 的状态**——这不是缺陷，状态本来就不跨算子共享，但很多"想用状态做 join"的设计正是栽在这里。
+第二种，重新 `keyBy` 补齐。`keyBy(k).rebalance().keyBy(k)` 能编过，运行期也"看起来正常"，但它做了两次分区：第一次按 key 哈希，第二次把已经打散的记录重新按 key 哈希。第一跳完全没有必要，纯属多一次网络往返与序列化；如果第一跳之后还夹着有状态算子，那个算子的状态是按第一跳的 key group 建的，第二跳之后同一个 key 落到另一组子任务，下游永远读不到上游那个 key 的状态——这不是缺陷，状态本来就不跨算子共享，但很多"想用状态做 join"的设计正是栽在这里。
 
 第三种，自定义分区器。有人为了修热点，把 `keyBy` 换成 `partitionCustom`，让分区器按 key 前缀分桶，再在下游用 keyed 状态。问题在于 `partitionCustom` 之后就不是 keyed 流了，keyed 状态根本不可用；如果硬用 `RichMapFunction` 加 `getRuntimeContext().getState(...)`，运行期会抛"只能在 keyed stream 上使用"的异常。
 
 第四种，`connect` 之后。`keyedStream.connect(other)` 返回 `ConnectedStreams`，原先的 keyed 上下文在这里被丢掉；要恢复，得在 `ConnectedStreams` 上再 `keyBy(keySelector1, keySelector2)`，然后才可以用 `KeyedCoProcessFunction`。
 
-四种形式背后的机制是同一句：**key 亲和不是记录的属性**，而是"分区器 + key group 范围"共同决定的运行期事实。key group 如何映射到子任务、并行度变化时如何重切，见 [[大数据/Flink/Flink原理深度解析与性能优化/05 Flink 状态后端深度解析]]；本文只强调结论——任何绕过 `keyBy` 的路由，都不会替你维护这个事实。
+四种形式背后的机制是同一句：key 亲和不是记录的属性，而是"分区器 + key group 范围"共同决定的运行期事实。key group 如何映射到子任务、并行度变化时如何重切，见 [[大数据/Flink/Flink原理深度解析与性能优化/05 Flink 状态后端深度解析]]；本文只强调结论——任何绕过 `keyBy` 的路由，都不会替你维护这个事实。
 
 ### 5.5 反例：打散之后仍指望 key 亲和
 
@@ -367,7 +367,7 @@ flowchart TB
 
 ### 7.1 一条记录两个出口
 
-侧输出让一个算子在处理同一条记录时，把结果分到不同的下游流：正常数据进主流，解析失败的原始串进侧输出流，超时的记录进另一条。它替代了已移除的 `split()`，也是处理脏数据的标准做法——**不是丢弃，而是分流**并留下可追溯的原始数据。
+侧输出让一个算子在处理同一条记录时，把结果分到不同的下游流：正常数据进主流，解析失败的原始串进侧输出流，超时的记录进另一条。它替代了已移除的 `split()`，也是处理脏数据的标准做法——不是丢弃，而是分流并留下可追溯的原始数据。
 
 写法上只有两个动作：算子内部 `ctx.output(tag, value)` 写，下游用 `mainStream.getSideOutput(tag)` 取。两个动作里的 `tag` 是同一个 `OutputTag` 实例，匹配就靠它。
 

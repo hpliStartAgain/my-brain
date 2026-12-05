@@ -281,7 +281,7 @@ graph LR
 
 微服务架构中，服务通过网络 API 通信。服务设计的核心目标是使服务能够独立部署和演化——一个团队可以频繁发布新版本，无需与其他团队协调。
 
-**REST（Representational State Transfer）** 是最流行的服务设计理念，建立在 HTTP 原则之上：
+REST（Representational State Transfer） 是最流行的服务设计理念，建立在 HTTP 原则之上：
 
 - 使用 URL 标识资源
 - 利用 HTTP 特性进行缓存控制、认证、内容协商
@@ -458,7 +458,16 @@ Schema Registry 通常支持多种兼容性策略：
 以这个视角看，Schema 注册表、兼容性检查、可重放的日志不是锦上添花，而是把"数据比代码活得久"落到流程里的手段。演化能力最终衡量的不是工具是否齐全，而是破坏性变更能不能在部署前被拦下。
 
 > [!info] 专栏导航
-> 本文是 [[00 专栏导览|数据密集型系统架构实战专栏]] 的第 04 篇，完成了单机层最后一块拼图——数据如何编码和演化。前四篇沿系统目标（[[01 数据密集型系统的本质：可靠性、可扩展性与可维护性的三角|可靠性/可扩展性/可维护性]]）、存储引擎（[[02 存储引擎深潜：从 LSM-Tree 到 B-Tree 的写读权衡|LSM-Tree/B-Tree]]）、数据模型（[[03 数据模型与查询语言：关系、文档与图的范式之争|关系/文档/图]]）走到编码演化。下一篇 [[05 复制：主从、多主与无主架构的工程权衡]] 进入分布式领域，讨论复制延迟、故障切换与一致性模型。
+> 本文是 [[分布式架构/数据密集型系统架构实战/00 专栏导览|数据密集型系统架构实战专栏]] 的第 04 篇，完成了单机层最后一块拼图——数据如何编码和演化。前四篇沿系统目标（[[01 数据密集型系统的本质：可靠性、可扩展性与可维护性的三角|可靠性/可扩展性/可维护性]]）、存储引擎（[[02 存储引擎深潜：从 LSM-Tree 到 B-Tree 的写读权衡|LSM-Tree/B-Tree]]）、数据模型（[[03 数据模型与查询语言：关系、文档与图的范式之争|关系/文档/图]]）走到编码演化。下一篇 [[05 复制：主从、多主与无主架构的工程权衡]] 进入分布式领域，讨论复制延迟、故障切换与一致性模型。
+
+---
+
+## 参考资料
+
+1. Martin Kleppmann、Chris Riccomini, *Designing Data-Intensive Applications*, 2nd Edition, O'Reilly, 2026，第 4 章
+2. Apache Avro Specification, https://avro.apache.org/docs/current/specification/
+3. Protocol Buffers Language Guide, https://protobuf.dev/programming-guides/proto3/
+4. Confluent Schema Registry Documentation, https://docs.confluent.io/platform/current/schema-registry/index.html
 
 ---
 

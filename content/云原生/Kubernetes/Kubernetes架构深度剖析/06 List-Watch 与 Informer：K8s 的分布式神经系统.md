@@ -44,7 +44,7 @@ Watch 是 K8s 解决轮询问题的核心机制。它建立一个 HTTP 长连接
 |------|------|-------|
 | **网络开销** | O(N × 资源总量)/每次 | O(变更数量)/持续 |
 | **延迟** | 最大 = 轮询间隔 | 接近实时（毫秒级） |
-| **API Server 压力** | 高（每次全量 List） | 低（只推增量） |
+| API Server 压力 | 高（每次全量 List） | 低（只推增量） |
 | **etcd 压力** | 高（每次 List 读 etcd） | 低（从 watch cache 获取） |
 
 > [!info] 核心概念：Watch 是增量推送，不是全量拉取
@@ -54,7 +54,7 @@ Watch 的增量推送模式解决了轮询的两个核心问题——流量和�
 
 ### 1.3 List-Watch 协议
 
-单独 Watch 有问题——客户端启动时不知道当前有哪些资源，只能收到启动后的变更。因此 K8s 定义了 **List-Watch 协议**：先 List 获取当前快照和 resourceVersion，再 Watch 从该版本持续监听增量变更。List-Watch 协议是 K8s 客户端获取资源状态的标准方式——所有控制器、Informer、kubectl 都使用这个协议。
+单独 Watch 有问题——客户端启动时不知道当前有哪些资源，只能收到启动后的变更。因此 K8s 定义了 List-Watch 协议：先 List 获取当前快照和 resourceVersion，再 Watch 从该版本持续监听增量变更。List-Watch 协议是 K8s 客户端获取资源状态的标准方式——所有控制器、Informer、kubectl 都使用这个协议。
 
 List-Watch 协议的设计体现了"基线加增量"的经典模式——先建立基线（List 获取快照），再跟踪增量（Watch 持续监听）。这种模式在分布式系统中很常见——譬如数据库的快照加 WAL（Write-Ahead Log）、Git 的 clone 加 fetch。List-Watch 协议的特殊之处在于它用 resourceVersion 作为"基线标记"——List 返回的 resourceVersion 标记了快照的版本，Watch 从这个版本开始跟踪增量。如果 Watch 断连，客户端从最后的 resourceVersion 恢复，或全量 List 重新初始化。
 
@@ -378,7 +378,7 @@ client-go 的 WorkQueue 提供三种限速器（RateLimiter）实现。`BucketRa
 
 Reflector 的健壮性来自一个朴素的前提——**把所有错误当成常态**。List 或 Watch 失败后它按指数退避重试，退避带 jitter，基准从数百毫秒一路爬到 30 秒的上限，再配合一个 2 分钟的重置窗口：只要连续成功过一段时间，下一次失败就重新从短退避开始。没有这个重置窗口，一个长期健康的控制器偶发一次断连就要干等半分钟才重试，恢复延迟被无谓放大；没有 jitter，数千个同时被 API Server 滚动重启踢掉的 Reflector 会以整齐的节奏反复冲击，形成同步的重试风暴。
 
-错误必须分类处理，否则要么白等要么雪崩。`IsResourceExpired` 表示 resourceVersion 已过期，唯一正确的动作是**丢弃 RV 重新 List**；`IsTooManyRequests` 要尊重服务端在响应里给出的 `Retry-After`，用自己的退避硬顶只会把限流窗口越拖越长；其余网络错误才走常规指数退避。
+错误必须分类处理，否则要么白等要么雪崩。`IsResourceExpired` 表示 resourceVersion 已过期，唯一正确的动作是丢弃 RV 重新 List；`IsTooManyRequests` 要尊重服务端在响应里给出的 `Retry-After`，用自己的退避硬顶只会把限流窗口越拖越长；其余网络错误才走常规指数退避。
 
 `watchErrorHandler` 是留给使用者的钩子，默认实现只打一行日志——生产里应该在这里接指标与告警，否则 watch 反复失败在监控上完全不可见，只留下没人看的一行日志。初始 List 走分页，`chunk-size` 默认 500，配合客户端 `QPS`/`Burst` 限流，避免一个控制器的首次 List 把 API Server 打满；这也解释了一个常被误判为故障的现象——大集群里控制器启动要几分钟，通常只是分页 List 叠加客户端限流下的正常耗时，而不是卡死。
 
@@ -404,7 +404,7 @@ SharedInformer 是 K8s 控制器高效运行的关键机制。它通过共享 Li
 
 ### 4.2 SharedInformer 的解决方案
 
-**SharedInformer** 让多个控制器共享同一份 Informer——一份 List-Watch、一份本地缓存，多个 EventHandler。SharedInformer 的核心思想是"共享资源、独立处理"——List-Watch 连接和本地缓存是共享的，但每个控制器的 EventHandler 和 WorkQueue 是独立的。既节省了资源又保证了隔离性。
+SharedInformer 让多个控制器共享同一份 Informer——一份 List-Watch、一份本地缓存，多个 EventHandler。SharedInformer 的核心思想是"共享资源、独立处理"——List-Watch 连接和本地缓存是共享的，但每个控制器的 EventHandler 和 WorkQueue 是独立的。既节省了资源又保证了隔离性。
 
 SharedInformer 的共享机制通过 SharedInformerFactory 实现——工厂模式确保同一资源类型的 Informer 只创建一次，后续请求返回同一个 Informer 实例。多个控制器可以透明地共享 Informer，而不需要显式协调。生产环境中使用 SharedInformer 的标准方式是 `informerFactory.Core().V1().Pods().Informer()`——工厂方法返回共享的 Pod Informer，多个控制器调用同一方法得到同一个实例。
 
@@ -438,10 +438,10 @@ graph TD
 
 | 维度 | 独立 Informer | SharedInformer |
 |------|--------------|----------------|
-| **List-Watch 连接数** | N（每个控制器一个） | 1（共享） |
+| List-Watch 连接数 | N（每个控制器一个） | 1（共享） |
 | **本地缓存** | N 份 | 1 份（共享） |
 | **内存占用** | N × 资源大小 | 1 × 资源大小 |
-| **API Server 压力** | N 倍 | 1 倍 |
+| API Server 压力 | N 倍 | 1 倍 |
 
 > [!info] 核心概念：SharedInformer 是 kube-controller-manager 的标准模式
 > kube-controller-manager 中所有控制器都使用 SharedInformer——共享 Pod、Service、Node 等资源的 Informer。这使得数十个控制器共享同一份本地缓存，而非各自维护。controller-runtime（Operator SDK 底层）也使用 SharedInformer。编写自定义控制器时，务必使用 SharedInformer——用 `informerFactory.Core().V1().Pods().Informer()` 获取共享 Informer，而非自己创建。
@@ -550,9 +550,9 @@ Informer 的性能优化是大规模集群运维的重要课题。优化的核�
 
 | 优化 | 说明 |
 |------|------|
-| **只用 SharedInformer** | 多个控制器共享缓存，避免重复 |
+| 只用 SharedInformer | 多个控制器共享缓存，避免重复 |
 | **设置 Resync 间隔** | 非关键控制器用较长间隔（如 1 小时） |
-| **限制 Watch 资源范围** | 用 FieldSelector 限制 Watch 范围 |
+| 限制 Watch 资源范围 | 用 FieldSelector 限制 Watch 范围 |
 | **监控内存** | 监控 Informer 缓存的内存占用 |
 | **分进程部署** | 大集群中不同控制器分进程，避免单进程内存过大 |
 
@@ -584,8 +584,8 @@ Watch 连接断开的原因可以分为四类——网络问题（网络抖动�
 | 原因 | 说明 |
 |------|------|
 | **网络问题** | 网络抖动、LB 超时 |
-| **API Server 重启** | 升级或故障 |
-| **Watch Cache 过期** | resourceVersion 落后太多 |
+| API Server 重启 | 升级或故障 |
+| Watch Cache 过期 | resourceVersion 落后太多 |
 | **HTTP 超时** | 长连接被中间代理关闭 |
 
 ### 7.2 恢复机制
@@ -668,11 +668,11 @@ controller-runtime 的 Informer 管理有几个关键设计。首先是自动使
 
 | 功能 | controller-runtime 行为 |
 |------|------------------------|
-| **SharedInformer** | 自动使用 SharedInformer |
+| SharedInformer | 自动使用 SharedInformer |
 | **缓存范围** | 默认缓存所有 Namespace，可配置按 Namespace 缓存 |
 | **Resync** | 通过 SyncPeriod 配置 |
 | **Get/List** | 从本地缓存读取，不查 API Server |
-| **Create/Update/Delete** | 通过 Client 写入 API Server |
+| Create/Update/Delete | 通过 Client 写入 API Server |
 
 > [!info] 核心概念：controller-runtime 封装了 Informer 的复杂性
 > controller-runtime 封装了 Reflector/DeltaFIFO/Indexer/WorkQueue 的复杂性——你只需实现 Reconcile 函数，框架处理 List-Watch、缓存、事件分发、工作队列。`r.Get()` 从本地缓存读取（快），`r.Update()` 写入 API Server（触发 Watch 事件）。这种"读缓存、写 API"的模式是 K8s 控制器编程的标准范式。我们将在第 12 篇深入 CRD 和 Operator 的开发。
@@ -686,7 +686,7 @@ controller-runtime 的"读缓存、写 API"模式是 K8s 控制器编程的标�
 回看 List-Watch 与 Informer 的设计，K8s 控制平面的"神经系统"设计哲学是：用事件驱动替代轮询，用本地缓存替代远程查询，用去重合并处理高频更新，用 Resync 兜底事件丢失，用 SharedInformer 共享资源。这些设计协同工作，使得 K8s 控制平面可以在大规模集群中高效、可靠地运行。K8s 通过 List-Watch 协议和 Informer 框架选择了"高性能加最终一致性"——用内存换网络，用 Resync 换可靠性。理解这些权衡，是设计大规模分布式系统的基础，也是编写高质量 Operator 的前提。
 
 > [!info] 专栏导航
-> 本文是 [[00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 06 篇，深入 List-Watch 和 Informer 的实现原理。上一篇 [[05 认证、授权与准入控制：K8s 的安全三级防线]] 讨论了 K8s 的安全机制，本文深入了控制器获取状态变更的核心机制。下一篇 [[07 etcd 深度剖析：Raft 共识、MVCC 与 Watch 机制]] 将深入 etcd 的内部实现——Raft 共识算法、MVCC 多版本并发控制、Watch 机制。
+> 本文是 [[云原生/Kubernetes/Kubernetes架构深度剖析/00 专栏导览|Kubernetes 架构深度剖析专栏]] 的第 06 篇，深入 List-Watch 和 Informer 的实现原理。上一篇 [[05 认证、授权与准入控制：K8s 的安全三级防线]] 讨论了 K8s 的安全机制，本文深入了控制器获取状态变更的核心机制。下一篇 [[07 etcd 深度剖析：Raft 共识、MVCC 与 Watch 机制]] 将深入 etcd 的内部实现——Raft 共识算法、MVCC 多版本并发控制、Watch 机制。
 
 ---
 

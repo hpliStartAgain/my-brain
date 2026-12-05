@@ -93,7 +93,7 @@ Pod 进 `PodWorker` 之前要过一次 `admitPod`。这道校验与调度器的�
 
 ### 2.1 先算差值，再动手
 
-`SyncPod` 的第一件事不是创建，而是 **`computePodActions`**：把期望的容器集合与 `PodStatus` 里记录的实际集合比对，算出一组动作——沙箱要不要重建、哪些 init 容器要跑、哪些业务容器要创建、哪些要杀掉重启。kubelet 从不"从头建一个 Pod"，它每一轮都在算差值。
+`SyncPod` 的第一件事不是创建，而是 `computePodActions`：把期望的容器集合与 `PodStatus` 里记录的实际集合比对，算出一组动作——沙箱要不要重建、哪些 init 容器要跑、哪些业务容器要创建、哪些要杀掉重启。kubelet 从不"从头建一个 Pod"，它每一轮都在算差值。
 
 这个设计带来一个排查上的校准：说"Pod 卡住了"，准确的意思是"某一轮算出的差值为非空，而完成这个差值的那个调用一直失败"。差值本身是可以推断的——Pod 的 `status.containerStatuses` 里已经出现的容器名，就是"已经过了创建关"的那些；没出现的，就是还没轮到。
 
@@ -147,7 +147,7 @@ sequenceDiagram
 
 ### 2.4 三个可观测面，各有失效条件
 
-**`status.containerStatuses[].state.waiting.reason`** 是 kubelet 亲自写的，最权威，但它只有有限几个取值，粒度粗。`kubectl get pods` 的 STATUS 列读的就是它，所以你看到的从来不是"原因"，而是"原因的分类"。
+`status.containerStatuses[].state.waiting.reason` 是 kubelet 亲自写的，最权威，但它只有有限几个取值，粒度粗。`kubectl get pods` 的 STATUS 列读的就是它，所以你看到的从来不是"原因"，而是"原因的分类"。
 
 **Events** 由 kubelet 的 recorder 写入 apiserver，是最贴近步骤的日志：kubelet 在每一步会写一条事件，失败时写失败事件。它的失效条件是保留期——apiserver 的 `--event-ttl` 默认 1 小时，一个卡了两小时的 Pod，关键事件早就过期了，`kubectl describe` 里能看到的是最新一轮重试的记录，而不是第一次失败的原因。这也解释了一个常见困惑：同一个故障，早看和晚看，事件内容不一样。
 
@@ -318,7 +318,7 @@ stateDiagram-v2
 
 第四种是 fsGroup 拖住了挂载。`securityContext.fsGroup` 的语义是"把挂载进来的卷递归改成该组所有"，这个递归由 kubelet 在挂载完成后同步执行，改的是卷里所有文件的元数据。文件数一多，这一步就从毫秒级变成分钟级，而它发生在容器创建之前，外观就是标准的 `ContainerCreating`。代价可以估算：一百万个小文件、每次 `chown` 平均几十微秒，累计就是几十秒到一两分钟（示例推算，随存储后端与元数据操作差异极大）；如果后端是 NFS 这类不支持 `chown` 语义的存储，还会直接失败，kubelet 日志里是 `failed to apply FSGroup` 一类的错误。治理手段不是删掉 `fsGroup`（很多镜像靠它才能写目录），而是设 `fsGroupChangePolicy: OnRootMismatch`——只在卷根目录的组不对时才递归，把每次挂载的代价从"与文件数成正比"降到"与根目录检查成正比"。
 
-第五种是 ConfigMap 或 Secret 缺失。这一种有两种完全不同的外观，取决于引用方式：作为 **volume** 挂载时，失败发生在卷准备阶段，Pod 停在 `ContainerCreating`，事件是 `MountVolume.SetUp failed for volume "xxx" : configmap "app-config" not found`；作为 **env 或 envFrom** 引用时，失败发生在生成容器配置阶段，reason 直接变成 `CreateContainerConfigError`，事件是 `Error: configmap "app-config" not found`。同一个根因、两种症状，分歧点在于"配置是当文件用还是当环境变量用"；两种引用方式在更新语义上的差异，[[02 配置管理——ConfigMap Secret 与外部密钥]] 里有更细的对照。知道这条对应关系，就不会在 `CreateContainerConfigError` 出现时去翻卷的挂载日志。
+第五种是 ConfigMap 或 Secret 缺失。这一种有两种完全不同的外观，取决于引用方式：作为 **volume** 挂载时，失败发生在卷准备阶段，Pod 停在 `ContainerCreating`，事件是 `MountVolume.SetUp failed for volume "xxx" : configmap "app-config" not found`；作为 env 或 envFrom 引用时，失败发生在生成容器配置阶段，reason 直接变成 `CreateContainerConfigError`，事件是 `Error: configmap "app-config" not found`。同一个根因、两种症状，分歧点在于"配置是当文件用还是当环境变量用"；两种引用方式在更新语义上的差异，[[02 配置管理——ConfigMap Secret 与外部密钥]] 里有更细的对照。知道这条对应关系，就不会在 `CreateContainerConfigError` 出现时去翻卷的挂载日志。
 
 第六种是沙箱创建失败。这一类的范围比想象中宽：pause 镜像拉不到（镜像仓库换了地址而运行时的 `sandbox_image` 没改）、cgroup 创建失败（kubelet 与运行时的 cgroup 驱动不一致）、磁盘满导致 runc 写不了 rootfs、`/etc/hosts` 写不进去、运行时进程卡死。共同的外观是 `FailedCreatePodSandBox`，而 message 是唯一有用的线索：
 
@@ -520,7 +520,7 @@ graph LR
 
 第一个后果是 `Guaranteed` 并不免疫。QoS 只决定排序，不提供豁免——节点压力足够大、其他类别都清空了，Guaranteed 的 Pod 一样会被驱逐。把它当"绝对不会被驱逐"来设计容量，是最常见的误判之一。真正影响"最后才被动"的因素除了 QoS 还有 PriorityClass：同一个 QoS 内部，优先级低的先被驱逐，系统级的关键组件靠它排在队尾。
 
-第二个后果是**驱逐的粒度是 Pod，不是字节**。kubelet 需要把可用内存拉回阈值以上，它只能整个 Pod 地拿掉，无法"回收这个 Pod 的一部分"。一次驱逐经常回收远超所需的量，被腾出的空间随即被其他 Pod 的缓存与突发用量吃掉，压力再次越线，于是出现一轮接一轮的驱逐。这是"驱逐雪崩"的形成机制，起点往往是一个 request 设置得过低的 Pod。
+第二个后果是驱逐的粒度是 Pod，不是字节。kubelet 需要把可用内存拉回阈值以上，它只能整个 Pod 地拿掉，无法"回收这个 Pod 的一部分"。一次驱逐经常回收远超所需的量，被腾出的空间随即被其他 Pod 的缓存与突发用量吃掉，压力再次越线，于是出现一轮接一轮的驱逐。这是"驱逐雪崩"的形成机制，起点往往是一个 request 设置得过低的 Pod。
 
 ### 8.3 三种"容器消失"必须分清
 
@@ -554,7 +554,7 @@ graph LR
 
 ### 9.1 把 ContainerCreating 一律当镜像问题
 
-这是最高频的误判。理由看起来很充分：容器没起来，最可能缺的就是镜像。但前面几章已经说明，六道手续里有四道失败都长成这个模样，镜像只是其中一道。判据其实只要一条：`kubectl describe pod` 的 **Events 里有没有 `Pulling image`**。没有这条事件，说明 kubelet 还没走到拉镜像那一步，此时任何关于"仓库带宽""镜像太大""私有仓库鉴权"的讨论都是空转。
+这是最高频的误判。理由看起来很充分：容器没起来，最可能缺的就是镜像。但前面几章已经说明，六道手续里有四道失败都长成这个模样，镜像只是其中一道。判据其实只要一条：`kubectl describe pod` 的 Events 里有没有 `Pulling image`。没有这条事件，说明 kubelet 还没走到拉镜像那一步，此时任何关于"仓库带宽""镜像太大""私有仓库鉴权"的讨论都是空转。
 
 误判的代价不只是浪费时间。为了"解决镜像问题"而去改 `imagePullPolicy`、加 `imagePullSecrets`、换镜像地址，这些动作会污染一份本来正确的 Pod 模板，等真正的问题（比如节点 CNI）被修好之后，模板上留下的改动成了新的技术债。
 

@@ -194,7 +194,7 @@ sequenceDiagram
 
 `dfs.datanode.transferTo.allowed` 默认为 `true`，允许 `BlockSender` 用 `FileChannel.transferTo` 把块数据直接从文件送到 socket。这条路径上，数据在内核的页缓存与网卡之间流动，DataNode 的 JVM 从头到尾没有拿到过这段字节的引用。
 
-省下来的是一次用户态拷贝与一次上下文切换，代价是**DataNode 自己失去了校验的机会**。零拷贝路径上无法边搬边算 CRC，所以服务端的完整性职责被切成了两半：一半交给客户端（读到的数据由客户端校验），一半交给后台的 `VolumeScanner`（周期性全量扫）。这也是为什么 `dfs.client.read.shortcircuit.skip.checksum` 这个参数危险——它把客户端那一半也关掉了，剩下的只有后台扫描这一道防线，而扫描周期是 504 小时。
+省下来的是一次用户态拷贝与一次上下文切换，代价是DataNode 自己失去了校验的机会。零拷贝路径上无法边搬边算 CRC，所以服务端的完整性职责被切成了两半：一半交给客户端（读到的数据由客户端校验），一半交给后台的 `VolumeScanner`（周期性全量扫）。这也是为什么 `dfs.client.read.shortcircuit.skip.checksum` 这个参数危险——它把客户端那一半也关掉了，剩下的只有后台扫描这一道防线，而扫描周期是 504 小时。
 
 把 `dfs.datanode.transferTo.allowed` 设成 `false` 会走传统的 `read + write` 路径，CPU 开销上升，但 DataNode 能在搬运过程中保持对数据的观察（比如配合某些需要在服务端做处理的场景）。除非有明确的诊断或兼容需求，不建议关闭它。
 
@@ -497,9 +497,9 @@ flowchart LR
     class A,G mc
 ```
 
-- **缓存池（cache pool）**：一个带配额与 TTL 上限的逻辑容器，由 `hdfs cacheadmin -addPool` 创建，可设 owner、group、权限、容量上限与最大存活时间。
-- **缓存指令（cache directive）**：把某个路径的块加入某个池，可指定副本数（即有几百个副本要被缓存）与 TTL。
-- **`dfs.datanode.max.locked.memory`**：每个 DataNode 允许用 `mlock` 锁住的字节数，默认 0，即不启用。
+- 缓存池（cache pool）：一个带配额与 TTL 上限的逻辑容器，由 `hdfs cacheadmin -addPool` 创建，可设 owner、group、权限、容量上限与最大存活时间。
+- 缓存指令（cache directive）：把某个路径的块加入某个池，可指定副本数（即有几百个副本要被缓存）与 TTL。
+- `dfs.datanode.max.locked.memory`：每个 DataNode 允许用 `mlock` 锁住的字节数，默认 0，即不启用。
 
 ```bash
 # 建池：容量上限与 TTL 上限是两个必须想清楚的数字

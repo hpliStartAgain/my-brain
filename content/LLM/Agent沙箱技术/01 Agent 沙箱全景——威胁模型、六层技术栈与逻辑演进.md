@@ -99,12 +99,12 @@ flowchart LR
 如果宿主环境仅仅采用了简单的进程隔离或未经加固的普通容器，攻击者便会立即尝试从沙箱环境向宿主机操作系统突破：
 
 1. 共享内核攻击面探测（Kernel Exploitation）：传统 Docker/runc 容器与宿主机共享同一套 Linux 内核。Linux 内核拥有多达 400 余个系统调用，历史代码库庞大且持续演进，难以避免存在内存破坏漏洞：
-   - **Dirty COW (CVE-2016-5195)**：利用写时复制（CoW）的竞态条件，将只读内存映射转换为可写，从而直接覆盖只读二进制文件或 libc。
-   - **Dirty Pipe (CVE-2022-0847)**：利用匿名管道缓冲区未初始化的 `PIPE_BUF_FLAG_CAN_MERGE` 标志位，直接向物理主机内核的页面缓存注入任意指令。
+   - Dirty COW (CVE-2016-5195)：利用写时复制（CoW）的竞态条件，将只读内存映射转换为可写，从而直接覆盖只读二进制文件或 libc。
+   - Dirty Pipe (CVE-2022-0847)：利用匿名管道缓冲区未初始化的 `PIPE_BUF_FLAG_CAN_MERGE` 标志位，直接向物理主机内核的页面缓存注入任意指令。
    - eBPF 验证器逃逸漏洞：利用 `bpf()` 系统调用在验证阶段的整数截断或符号推导缺陷，在宿主内核中获得任意内存读写原语。攻击者只需在沙箱内编译运行对应的内核 Exploit，即可直接篡改宿主机物理内存，劫持内核控制流，获取 Host 级 root 权限。
 2. 容器运行时实现漏洞（Runtime Escapes）：
-   - **CVE-2019-5736 (runc 逃逸)**：恶意容器在宿主机调用 `docker exec` 时，通过覆盖 `/proc/self/exe`，覆写宿主机上的 `runc` 二进制文件，使得宿主机下一次运行任何容器命令时直接执行后门代码。
-   - **CVE-2024-21626 (Leaky File Descriptor)**：由于 runc 在初始化执行环境时残留了宿主机内部文件描述符（`cwd` 指向 `/sys/fs/cgroup` 或主机根），攻击者只需将容器的工作目录设置为 `/proc/self/fd/7`，即可直接访问宿主机整盘文件系统。
+   - CVE-2019-5736 (runc 逃逸)：恶意容器在宿主机调用 `docker exec` 时，通过覆盖 `/proc/self/exe`，覆写宿主机上的 `runc` 二进制文件，使得宿主机下一次运行任何容器命令时直接执行后门代码。
+   - CVE-2024-21626 (Leaky File Descriptor)：由于 runc 在初始化执行环境时残留了宿主机内部文件描述符（`cwd` 指向 `/sys/fs/cgroup` 或主机根），攻击者只需将容器的工作目录设置为 `/proc/self/fd/7`，即可直接访问宿主机整盘文件系统。
 3. 特权与敏感挂载错配（Misconfigurations）：许多沙箱平台为了追求“开发便利”，违规赋予了容器过大的特权：
    - 启用了 `--privileged` 参数，导致容器内进程拥有几乎全部的 Linux Capabilities，可直接通过 `mknod` 创建设备节点并挂载宿主裸设备磁盘；
    - 挂载了宿主机的 `/var/run/docker.sock`，使得沙箱内的不可信代码可直接向 Docker Daemon 发送指令拉取特权容器，瞬间实现逃逸；
@@ -255,7 +255,7 @@ timeline
 
 ### 4.4 第四代：轻量级微虚拟机（MicroVM，Firecracker / RustVMM / Kata）
 
-2018 年底 AWS 在 re:Invent 大会上开源的 **Firecracker**，以及随后的 Cloud Hypervisor、RustVMM 项目，开辟了第四代隔离架构的黄金赛道——**微虚拟机（MicroVM）**。
+2018 年底 AWS 在 re:Invent 大会上开源的 **Firecracker**，以及随后的 Cloud Hypervisor、RustVMM 项目，开辟了第四代隔离架构的黄金赛道——微虚拟机（MicroVM）。
 
 传统的全功能虚拟机管理器（如 QEMU）为了兼容历史软硬件，模拟了数十种古老的设备（IDE 控制器、软驱、复杂的 ACPI 电源接口、PCIe 拓扑），导致单个虚机冷启动动辄需要数秒乃至数十秒，内存底噪高达数百兆字节，且 QEMU 自身历史上漏洞频发。
 
@@ -350,7 +350,7 @@ graph TD
 
 #### L1：业务适配与协议接入层（Protocol & SDK Layer）
 - **核心定位**：直接面对 Agent 框架与应用开发者的接入界面。
-- **关键机制**：提供 Python、TypeScript/JavaScript、Go、Java、C# 等主流语言的原生 SDK；实现标准化的 Tool 抽象（如 LangChain Tool、LlamaIndex Tool、AutoGPT Plugin）；通过 Anthropic 主导的 **Model Context Protocol（MCP）** 将沙箱的标准操作（创建、命令运行、文件读取、状态保存）封装为标准的 MCP Server。
+- **关键机制**：提供 Python、TypeScript/JavaScript、Go、Java、C# 等主流语言的原生 SDK；实现标准化的 Tool 抽象（如 LangChain Tool、LlamaIndex Tool、AutoGPT Plugin）；通过 Anthropic 主导的 Model Context Protocol（MCP） 将沙箱的标准操作（创建、命令运行、文件读取、状态保存）封装为标准的 MCP Server。
 - 行业事实标准：**E2B SDK 协议**已成为开源与商业领域事实上的接口标杆。无论是自研平台还是第三方开源沙箱，普遍选择向上兼容 E2B SDK 的调用方法签名，使用户无需重写业务代码即可自由切换底层平台。
 
 #### L2：平台控制与生命周期管理面（Control Plane）
@@ -359,7 +359,7 @@ graph TD
 
 #### L3：集群资源调度与编排层（Orchestration Layer）
 - **核心定位**：将沙箱抽象为集群中的标准资源对象，调度至最佳计算节点，并负责批量预热。
-- **关键机制**：定义面向沙箱的专用 Kubernetes Custom Resource Definition（CRD），如 CNCF OpenKruise 的 `Sandbox` 与 `SandboxSet`，或 OpenSandbox 的 `BatchSandbox`；运行声明式控制器（Reconciler）；维护常驻的**预热池（WarmPool）**，保证 Agent 发起创建请求时能直接“认领（Claim）”已处于就绪状态的实例，彻底抹平冷启动延迟；与集群自动伸缩器（Cluster Autoscaler）协同进行节点层面的容量扩缩。
+- **关键机制**：定义面向沙箱的专用 Kubernetes Custom Resource Definition（CRD），如 CNCF OpenKruise 的 `Sandbox` 与 `SandboxSet`，或 OpenSandbox 的 `BatchSandbox`；运行声明式控制器（Reconciler）；维护常驻的预热池（WarmPool），保证 Agent 发起创建请求时能直接“认领（Claim）”已处于就绪状态的实例，彻底抹平冷启动延迟；与集群自动伸缩器（Cluster Autoscaler）协同进行节点层面的容量扩缩。
 
 #### L4：数据面盒内守护与代理（In-Box Data Plane）
 - **核心定位**：注入在沙箱隔离边界内部的轻量级“特派员”，负责执行指令并采集数据。
@@ -385,11 +385,11 @@ graph TD
 当前开源生态中，针对 AI Agent 场景的沙箱平台百花齐放。盲目自研往往会导致在底层微虚拟化或上层编排陷阱中反复重蹈覆辙。
 
 为了建立严谨的技术选型基准，我们选取了业界最具技术代表性、架构完备且保持高度活跃的五大开源沙箱基础设施项目展开全方位的横向对比：
-1. **E2B (`e2b-dev/E2B`)**：微虚拟机快照懒加载与开发者 SDK 事实标准；
-2. **OpenSandbox (`opensandbox-group/OpenSandbox`)**：阿里巴巴开源的通用企业级多运行时沙箱平台；
-3. **OpenKruise Agents (`openkruise/kruise`)**：CNCF 顶级项目孵化的云原生 Kubernetes 沙箱工作负载标准；
-4. **CubeSandbox (`TencentCloud/CubeSandbox`)**：腾讯云开源的高性能 RustVMM 硬件隔离沙箱；
-5. **OpenShell (`NVIDIA/OpenShell`)**：NVIDIA 开源的面向自主 Agent 机群的内核级安全治理平台。
+1. E2B (`e2b-dev/E2B`)：微虚拟机快照懒加载与开发者 SDK 事实标准；
+2. OpenSandbox (`opensandbox-group/OpenSandbox`)：阿里巴巴开源的通用企业级多运行时沙箱平台；
+3. OpenKruise Agents (`openkruise/kruise`)：CNCF 顶级项目孵化的云原生 Kubernetes 沙箱工作负载标准；
+4. CubeSandbox (`TencentCloud/CubeSandbox`)：腾讯云开源的高性能 RustVMM 硬件隔离沙箱；
+5. OpenShell (`NVIDIA/OpenShell`)：NVIDIA 开源的面向自主 Agent 机群的内核级安全治理平台。
 
 ### 6.1 五大开源项目核心架构特征
 
@@ -434,11 +434,11 @@ graph LR
 
 #### 1. E2B (`e2b-dev/E2B`)
 - **技术路线**：专注于“云托管与自托管的 Agent 代码解释器”。
-- **杀手锏技术**：开创性地利用 Linux **`userfaultfd`** 实现了微虚拟机的内存快照按需懒加载。当 Agent 创建沙箱时，后台并非从零引导 Linux 内核，而是直接恢复预热模板的内存状态；当虚机访问到未载入的内存页时，触发缺页异常并由用户态守护进程按需从分布式块存储中拉取。配合 Copy-on-Write（CoW）文件系统，实现了亚秒级冷启动与任意状态的瞬间 Pause/Resume。
+- **杀手锏技术**：开创性地利用 Linux `userfaultfd` 实现了微虚拟机的内存快照按需懒加载。当 Agent 创建沙箱时，后台并非从零引导 Linux 内核，而是直接恢复预热模板的内存状态；当虚机访问到未载入的内存页时，触发缺页异常并由用户态守护进程按需从分布式块存储中拉取。配合 Copy-on-Write（CoW）文件系统，实现了亚秒级冷启动与任意状态的瞬间 Pause/Resume。
 - **局限**：底层与 Firecracker 紧密强绑定，深度依赖单机物理虚拟化环境，对传统 Kubernetes 容器生态的亲和度较低。
 
 #### 2. OpenSandbox (`opensandbox-group/OpenSandbox`)
-- **技术路线**：企业级通用沙箱平台，坚持**协议优先（Protocol-First）**设计理念。
+- **技术路线**：企业级通用沙箱平台，坚持协议优先（Protocol-First）设计理念。
 - **杀手锏技术**：一套控制面抽象，向下同时支持 Docker（单机开发环境）与 Kubernetes（生产集群）双运行后端；支持通过 K8s RuntimeClass 自由插拔 runc、gVisor 或 Kata Containers；盒内统一注入用 Go 开发的轻量级 `execd` 守护进程，提供标准化 REST / SSE 接口；内置基于 nftables 的 Egress 出站透明管控 sidecar。
 - **局限**：快照恢复基于 OCI 镜像提交与导出机制，在分钟级大镜像场景下速度劣于基于虚拟化页表的内存级快照。
 
@@ -458,7 +458,7 @@ graph LR
 
 #### 5. OpenShell (`NVIDIA/OpenShell`)
 - **技术路线**：聚焦于自主智能体机群（Autonomous Agent Fleets）的操作系统内核级安全边界与治理。
-- **杀手锏技术**：不同于单纯依赖虚机边界，OpenShell 深入 OS 内核，利用 **Linux Security Modules (LSM)、eBPF 与 Landlock** 原语，在内核层对 Agent 发起的每一次文件读取、网络连接和子进程派生实施动态策略裁决；主打凭据物理隔离（Credential Isolation），Agent 运行环境内绝不注入任何 Master API 密钥，所有外发请求在经过内核安全网关时，由安全边界透明代为注入最小权限的临时令牌（Scoped Tokens）；引入形式化验证（Formal Verification）确保动态安全策略变更的数学可靠性。
+- **杀手锏技术**：不同于单纯依赖虚机边界，OpenShell 深入 OS 内核，利用 Linux Security Modules (LSM)、eBPF 与 Landlock 原语，在内核层对 Agent 发起的每一次文件读取、网络连接和子进程派生实施动态策略裁决；主打凭据物理隔离（Credential Isolation），Agent 运行环境内绝不注入任何 Master API 密钥，所有外发请求在经过内核安全网关时，由安全边界透明代为注入最小权限的临时令牌（Scoped Tokens）；引入形式化验证（Formal Verification）确保动态安全策略变更的数学可靠性。
 - **局限**：要求宿主机运行非常现代的高版本 Linux 内核（支持完善的 LSM BPF 与 Landlock 特性），技术门槛极高。
 
 ### 6.2 五大开源沙箱全景基准对照矩阵
@@ -468,9 +468,9 @@ graph LR
 | **开源主导者** | E2B 团队 | 阿里巴巴 | CNCF / 阿里云 | 腾讯云 | NVIDIA |
 | 底层核心原语 | AWS Firecracker (KVM) | 插拔式 (Docker/K8s/Kata/gVisor) | Kubernetes Pod / CRI | 自研 RustVMM (KVM) | 内核级 eBPF / LSM / Landlock |
 | 隔离强度级别 | 硬件级 MicroVM | 取决于底层 RuntimeClass | 取决于节点 CRI 配置 | 硬件级 MicroVM | 操作系统内核级纵深防御 |
-| 典型冷启动耗时 | 150ms - 500ms (快照恢复) | 800ms - 2s (预热池认领) | 500ms - 1s (WarmPool) | **< 60ms (硬件冷启)** | < 100ms (进程级) |
+| 典型冷启动耗时 | 150ms - 500ms (快照恢复) | 800ms - 2s (预热池认领) | 500ms - 1s (WarmPool) | < 60ms (硬件冷启) | < 100ms (进程级) |
 | 单实例内存底噪 | ~15MB - 30MB | ~30MB - 80MB (含 Sidecar) | ~40MB - 100MB | **< 5MB (极限裁剪)** | 近乎零底噪 (<2MB) |
-| **K8s 生态集成度** | 较弱 (独立节点调度) | 良好 (支持 CRD 编排) | **原生卓越 (SandboxSet CRD)** | 独立编排 (CubeMaster) | 良好 (作为安全层叠加) |
+| **K8s 生态集成度** | 较弱 (独立节点调度) | 良好 (支持 CRD 编排) | 原生卓越 (SandboxSet CRD) | 独立编排 (CubeMaster) | 良好 (作为安全层叠加) |
 | 盒内守护与数据面 | `envd` (gRPC/REST) | `execd` (Go/Gin, SSE) | `agent-runtime` Sidecar | 内置轻量 Agent (兼容 E2B) | 透明系统调用拦截代理 |
 | 网络出站 Egress 管控 | 基础端口映射与边缘网关 | 内置 nftables Sidecar 代理 | 基于 Envoy 的 L4/L7 TrafficPolicy | 基于 eBPF 的 `CubeVS` 虚拟交换 | 内核级动态透明代理注入 |
 | 凭据隔离机制 | `/secrets` 端点元数据管理 | 环境变量注入 | Secret 动态挂载 | 环境变量与网关透传 | Master 凭据全隔离与 Scoped Token |
@@ -502,7 +502,7 @@ graph TD
     class Kruise,OpenSandbox,E2B,CubeSandbox,OpenShell choice;
 ```
 
-- 若企业已有深厚的 Kubernetes 技术资产与运维团队：首选 **OpenKruise Agents** 作为核心编排底座。它将沙箱视作标准 Kubernetes 工作负载，提供了与 Deployment / StatefulSet 体验完全一致的声明式 API 与自动弹性扩缩容，且天然兼容 E2B 开发者生态。
+- 若企业已有深厚的 Kubernetes 技术资产与运维团队：首选 OpenKruise Agents 作为核心编排底座。它将沙箱视作标准 Kubernetes 工作负载，提供了与 Deployment / StatefulSet 体验完全一致的声明式 API 与自动弹性扩缩容，且天然兼容 E2B 开发者生态。
 - 若需要建设企业统一的混合开发/测试沙箱平台：**OpenSandbox** 是理想的抓手。其协议优先的 OpenAPI 设计允许上层业务与底层运行时解耦，开发者在本地使用 Docker 即可完成调试，上线后无缝切入 K8s 与安全运行时。
 - 若业务场景是高频短命的数学建模、代码执行评测或数据分析：**E2B** 或 **CubeSandbox** 是性能最优解。它们基于硬件虚拟化消除了多租户安全隐患，并通过内存快照或极简启动将延迟降至微秒级体感。
 - 若涉及核心企业机密访问与高度自主的 Agent 机群：必须引入 **OpenShell** 倡导的“内核级调用拦截与凭据彻底物理隔离”架构范式，确保即便 Agent 逻辑被提示注入攻破，其权限依然受到内核的严格约束。
@@ -591,17 +591,17 @@ graph TD
 
 ## 参考资料
 
-1. **E2B Official Repository & Documentation**. E2B: Secure isolated virtual environments for AI agents and code execution. https://github.com/e2b-dev/E2B
-2. **OpenSandbox Official Repository & Architecture Specs**. General-purpose secure sandbox platform for AI applications. https://github.com/opensandbox-group/OpenSandbox
-3. **OpenKruise Agents (Kruise Agent Sandbox)**. Cloud-native AI Agent workload management & runtime orchestration. https://openkruise.io/
-4. **CubeSandbox Official Repository**. High-performance, hardware-isolated microVM sandbox built with RustVMM. https://github.com/TencentCloud/CubeSandbox
-5. **OpenShell Official Repository (NVIDIA)**. Safe, private runtime and kernel-level sandboxing environment for AI agents. https://github.com/NVIDIA/OpenShell
-6. **AWS Firecracker Architecture & Open Source Project**. Firecracker: Lightweight virtualization for serverless computing. https://github.com/firecracker-microvm/firecracker
-7. **Google gVisor Documentation**. Application Kernel for Containers. https://gvisor.dev/docs/
-8. **Kata Containers Architecture Overview**. Open source container runtime with lightweight virtual machines. https://katacontainers.io/
-9. **MITRE ATLAS (Adversarial Threat Landscape for AI Systems)**. Threat matrix for AI and autonomous agent systems. https://atlas.mitre.org/
-10. **OWASP Top 10 for Large Language Model Applications**. Standardized security risks and mitigations for LLMs and agents. https://owasp.org/www-project-top-10-for-large-language-model-applications/
-11. **Model Context Protocol (MCP) Specification**. Open standard for connecting AI models to data sources and execution sandboxes. https://modelcontextprotocol.io/
+1. E2B Official Repository & Documentation. E2B: Secure isolated virtual environments for AI agents and code execution. https://github.com/e2b-dev/E2B
+2. OpenSandbox Official Repository & Architecture Specs. General-purpose secure sandbox platform for AI applications. https://github.com/opensandbox-group/OpenSandbox
+3. OpenKruise Agents (Kruise Agent Sandbox). Cloud-native AI Agent workload management & runtime orchestration. https://openkruise.io/
+4. CubeSandbox Official Repository. High-performance, hardware-isolated microVM sandbox built with RustVMM. https://github.com/TencentCloud/CubeSandbox
+5. OpenShell Official Repository (NVIDIA). Safe, private runtime and kernel-level sandboxing environment for AI agents. https://github.com/NVIDIA/OpenShell
+6. AWS Firecracker Architecture & Open Source Project. Firecracker: Lightweight virtualization for serverless computing. https://github.com/firecracker-microvm/firecracker
+7. Google gVisor Documentation. Application Kernel for Containers. https://gvisor.dev/docs/
+8. Kata Containers Architecture Overview. Open source container runtime with lightweight virtual machines. https://katacontainers.io/
+9. MITRE ATLAS (Adversarial Threat Landscape for AI Systems). Threat matrix for AI and autonomous agent systems. https://atlas.mitre.org/
+10. OWASP Top 10 for Large Language Model Applications. Standardized security risks and mitigations for LLMs and agents. https://owasp.org/www-project-top-10-for-large-language-model-applications/
+11. Model Context Protocol (MCP) Specification. Open standard for connecting AI models to data sources and execution sandboxes. https://modelcontextprotocol.io/
 
 ---
 

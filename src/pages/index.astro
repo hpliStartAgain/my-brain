@@ -61,6 +61,12 @@ const DOMAIN_CARDS = [
     title: "编程语言与并发原理",
     desc: "运行时调度、内存分配与数据结构",
     domain: "Golang",
+    extraDomains: ["Java", "数据结构与算法"],
+    subdomainLinks: [
+      { label: "Golang", target: "Golang" },
+      { label: "Java", target: "Java" },
+      { label: "数据结构与算法", target: "数据结构与算法" },
+    ],
     links: [
       { label: "Go GMP 调度与 Channel", target: "Golang/Go并发编程/00 专栏导览" },
       { label: "Go 运行时 · 分配器与 GC", target: "Golang/Go运行时进阶与底层机制/00 专栏导览" },
@@ -87,6 +93,11 @@ const DOMAIN_CARDS = [
     title: "分布式架构与大数据",
     desc: "共识协议、计算引擎与现代数据湖",
     domain: "分布式架构",
+    extraDomains: ["大数据"],
+    subdomainLinks: [
+      { label: "分布式架构", target: "分布式架构" },
+      { label: "大数据", target: "大数据" },
+    ],
     links: [
       { label: "Paxos、Raft 与一致性模型", target: "分布式架构/分布式系统原理与协议/00 专栏导览" },
       { label: "数据密集型系统架构实战", target: "分布式架构/数据密集型系统架构实战/00 专栏导览" },
@@ -112,12 +123,12 @@ const DOMAIN_CARDS = [
   {
     title: "可观测性与 SRE",
     desc: "监控剖析、集群可靠性与故障复盘",
-    domain: "可观测",
+    domain: "SRE",
     links: [
-      { label: "可观测性全景导览", target: "可观测/00 可观测性全景导览" },
-      { label: "指标与 VictoriaMetrics", target: "可观测/指标/00 专栏导览" },
-      { label: "日志与 Grafana Loki", target: "可观测/日志/00 专栏导览" },
-      { label: "持续性能剖析与 eBPF", target: "可观测/Profiler/00 专栏导览" },
+      { label: "可观测性全景导览", target: "SRE/00 可观测性全景导览" },
+      { label: "指标与 VictoriaMetrics", target: "SRE/指标/00 专栏导览" },
+      { label: "日志与 Grafana Loki", target: "SRE/日志/00 专栏导览" },
+      { label: "持续性能剖析与 eBPF", target: "SRE/Profiler/00 专栏导览" },
       { label: "CVM 集群可靠性工程", target: "SRE/CVM集群可靠性工程/00 专栏导览" },
       { label: "生产故障排查与复盘索引", target: "SRE/故障排查与复盘/00 故障排查索引" },
     ],
@@ -149,11 +160,23 @@ const DOMAIN_CARDS = [
 ]
 
 const resolvedCards = DOMAIN_CARDS.map((card) => {
-  const domainMeta = graph.domains.find((d) => d.name === card.domain)
+  const domainNames = [card.domain, ...(("extraDomains" in card && card.extraDomains) || [])]
+  const domainMetas = domainNames
+    .map((name) => graph.domains.find((d) => d.name === name))
+    .filter((x): x is (typeof graph.domains)[number] => Boolean(x))
+  const domainMeta = domainMetas[0]
   return {
     ...card,
     domainHref: domainMeta?.href ?? "/",
-    totalNotes: domainMeta?.totalNotes ?? 0,
+    totalNotes: domainMetas.reduce((sum, d) => sum + d.totalNotes, 0),
+    resolvedSubdomains: (("subdomainLinks" in card && card.subdomainLinks) || [])
+      .map((l) => {
+        const domainHit = graph.domains.find((d) => d.name === l.target)
+        if (domainHit) return { label: l.label, href: domainHit.href }
+        const hit = graph.resolveWikilink(l.target, "")
+        return hit.note ? { label: l.label, href: hit.note.href } : null
+      })
+      .filter((x): x is { label: string; href: string } => Boolean(x)),
     resolvedLinks: card.links
       .map((l) => {
         const hit = graph.resolveWikilink(l.target, "")
@@ -240,6 +263,14 @@ const resolvedCards = DOMAIN_CARDS.map((card) => {
       </div>
     </section>
 
+    <section id="continue-reading-section" class="continue-reading-section" hidden aria-label="继续阅读">
+      <div class="section-heading-row" style="margin-top:0">
+        <h2 class="section-heading">继续阅读</h2>
+        <span class="section-sub">恢复上次未完成的进度</span>
+      </div>
+      <div id="continue-reading-list" class="continue-reading-list"></div>
+    </section>
+
     <section aria-label="知识领域">
       <div class="section-heading-row">
         <h2 class="section-heading">知识领域与专栏地图</h2>
@@ -267,6 +298,16 @@ const resolvedCards = DOMAIN_CARDS.map((card) => {
                   </li>
                 ))}
               </ul>
+              {card.resolvedSubdomains.length > 0 && (
+                <div class="domain-card-subdomains" aria-label="子领域直达">
+                  {card.resolvedSubdomains.map((sub, idx) => (
+                    <>
+                      {idx > 0 && <span class="subdomain-sep">·</span>}
+                      <a href={sub.href}>{sub.label}</a>
+                    </>
+                  ))}
+                </div>
+              )}
             </article>
           ))
         }
@@ -418,12 +459,6 @@ const resolvedCards = DOMAIN_CARDS.map((card) => {
           .join("")
       }
 
-      ensurePool().then((pool) => {
-        if (pool && pool.length > 8) {
-          renderShards(pickDiverseFour(pool), false)
-        }
-      })
-
       btn.addEventListener("click", async () => {
         btn.classList.add("is-spinning")
         const pool = await ensurePool()
@@ -431,6 +466,50 @@ const resolvedCards = DOMAIN_CARDS.map((card) => {
         window.setTimeout(() => btn.classList.remove("is-spinning"), 360)
       })
     }
+
+    function bootContinueReading() {
+      const section = document.getElementById("continue-reading-section")
+      const list = document.getElementById("continue-reading-list")
+      if (!section || !list || section.dataset.bound === "true") return
+      section.dataset.bound = "true"
+
+      let scrollMap = {}
+      try {
+        scrollMap = JSON.parse(localStorage.getItem("ting-scroll-pos") || "{}") || {}
+      } catch {}
+      const records = Object.entries(scrollMap)
+        .filter(([, rec]) => rec && rec.pct >= 5 && rec.pct <= 92)
+        .sort(([, a], [, b]) => (b.ts || 0) - (a.ts || 0))
+        .slice(0, 3)
+      if (records.length === 0) return
+
+      const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")
+      fetch("/search-meta.json")
+        .then((res) => (res.ok ? res.json() : []))
+        .then((docs) => {
+          const bySlug = new Map(docs.map((d) => [d.slug, d]))
+          const items = records
+            .map(([slug, rec]) => ({ rec, doc: bySlug.get(slug) }))
+            .filter((x) => x.doc)
+          if (items.length === 0) return
+          list.innerHTML = items
+            .map(({ rec, doc }) => `<a class="continue-reading-card" href="${esc(doc.href)}">
+              <span class="continue-reading-col">${esc(doc.column || doc.domain || "专栏")}</span>
+              <strong>${esc(doc.title)}</strong>
+              <span class="continue-reading-progress" aria-hidden="true"><i style="width:${Math.round(rec.pct)}%"></i></span>
+              <span class="continue-reading-pct">已读 ${Math.round(rec.pct)}% · 点击续读</span>
+            </a>`)
+            .join("")
+          section.hidden = false
+        })
+        .catch(() => {})
+    }
+
+    if (!window.__tingContinueReadingBound) {
+      window.__tingContinueReadingBound = true
+      document.addEventListener("astro:page-load", bootContinueReading)
+    }
+    bootContinueReading()
 
     if (!window.__tingHomeShardsBound) {
       window.__tingHomeShardsBound = true

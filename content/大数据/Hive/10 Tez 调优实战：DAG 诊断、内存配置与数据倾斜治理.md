@@ -283,7 +283,7 @@ graph TD
 
 ### 5.2 第一层：`hive.tez.container.size`
 
-这个参数的语义是"单个 task 容器的物理内存上限"，默认值 `-1`，表示不指定，由 Hive 取 YARN 的最小分配单位（`yarn.scheduler.minimum-allocation-mb`，常见 1024MB）作为容器大小。它的作用范围是**一次查询里的所有 vertex**，这是它最重要的性质，也是它最大的局限。
+这个参数的语义是"单个 task 容器的物理内存上限"，默认值 `-1`，表示不指定，由 Hive 取 YARN 的最小分配单位（`yarn.scheduler.minimum-allocation-mb`，常见 1024MB）作为容器大小。它的作用范围是一次查询里的所有 vertex，这是它最重要的性质，也是它最大的局限。
 
 一刀切带来两个方向的浪费：按最重的 vertex 配（广播维表 join 的那个），其他 vertex 全部超配，并发被容器大小压下去；按平均配，最重的 vertex 频繁 GC 与溢写，长尾拖住整张图。Hive 在 Tez 上没有按 vertex 单独配容器内存的正式参数，所以现实中只有两条路：要么承认一刀切、按最重 vertex 配并接受并发下降，要么把重活从这条查询里拆出去（落中间表、换 join 策略）。
 
@@ -406,7 +406,7 @@ graph LR
 
 Tez 的容器复用由 `tez.am.container.reuse.enabled` 控制。这个键在 Tez 0.10.2 的 `TezConfiguration` 里默认是 `true`，允许一个容器在完成任务后不被释放，直接跑下一个 task；不少集群会在 `tez-site.xml` 里显式关掉它，所以判断时必须以实际配置为准。复用窗口由两个参数框定：`tez.am.container.idle.release-timeout-min.millis`（默认 5000）与 `tez.am.container.idle.release-timeout-max.millis`（默认 10000），空闲容器在这两个值之间随机到期释放，形成一个渐次的收缩，而不是到点一起放掉。
 
-复用的收益是**省掉 task 的 JVM 启动与类加载**。量级判断：单次 task 的启动加类加载在 1-3 秒之间（取决于依赖 jar 数量与磁盘），一个 500 task 的 DAG 若不复用，固定开销总量是 500 到 1500 秒 CPU 时间，摊到 100 个并发容器上约 5 到 15 秒墙钟。这个数字在长作业里不显眼，但在交互式查询与大量中短作业的场景里，它是那几秒"为什么比 Presto 慢"的主要来源。反过来，如果客户端每次查询都新建 session（`hive -e` 那种用法），容器池刚建起来就随 session 结束销毁，复用率接近零，调窗口参数毫无意义。
+复用的收益是省掉 task 的 JVM 启动与类加载。量级判断：单次 task 的启动加类加载在 1-3 秒之间（取决于依赖 jar 数量与磁盘），一个 500 task 的 DAG 若不复用，固定开销总量是 500 到 1500 秒 CPU 时间，摊到 100 个并发容器上约 5 到 15 秒墙钟。这个数字在长作业里不显眼，但在交互式查询与大量中短作业的场景里，它是那几秒"为什么比 Presto 慢"的主要来源。反过来，如果客户端每次查询都新建 session（`hive -e` 那种用法），容器池刚建起来就随 session 结束销毁，复用率接近零，调窗口参数毫无意义。
 
 复用的代价有两面。一面是隔离性下降：同一个容器先后跑不同查询的 task，前一个查询留下的类加载缓存、静态变量、未释放的本地文件都会影响后者，这类问题在 MR 上很少见，在复用容器里以"偶发、不可复现"的形态出现。另一面是本地化被牺牲：`tez.am.container.reuse.rack-fallback.enabled` 默认 `true`，`tez.am.container.reuse.non-local-fallback.enabled` 默认 `false`，为了追求复用把后者打开，读 HDFS 的流量就会跨机架，数据量大的作业反而变慢。判断复用是否生效，看 AM 日志的复用记录，以及 `FALLOW_SLOTS_MILLIS_TASKS`（空闲槽位时间）与 `DATA_LOCAL_TASKS`、`RACK_LOCAL_TASKS` 的比例。
 

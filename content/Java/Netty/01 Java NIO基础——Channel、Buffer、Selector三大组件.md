@@ -252,7 +252,7 @@ graph TD
 
 `SocketChannel` 是 TCP 客户端 Channel，对应 BIO 的 `Socket`，用于建立 TCP 连接并进行数据收发。`ServerSocketChannel` 是 TCP 服务端监听 Channel，对应 BIO 的 `ServerSocket`，只负责监听端口和接受新连接——`accept()` 返回一个 `SocketChannel`，真正的数据读写由后者完成。`DatagramChannel` 是 UDP Channel，既可以发送也可以接收 UDP 数据报，UDP 是无连接协议，所以 `DatagramChannel` 不区分客户端和服务端，任何一方都可以用 `send()` 和 `receive()` 收发数据。
 
-`FileChannel` 是文件 I/O Channel，有一个重要限制：**`FileChannel` 不支持非阻塞模式**，也不能注册到 Selector。原因是文件 I/O 由操作系统内核以同步方式完成——磁盘 I/O 的延迟是确定的（毫秒级），不像网络 I/O 那样可能无限期等待，所以非阻塞模式对文件 I/O 意义不大。Java 7 的 NIO.2 引入了 `AsynchronousFileChannel` 来填补异步文件 I/O 的空白，但那是另一套 API。`FileChannel` 最大的价值在于 `transferTo()` 和 `transferFrom()` 方法，它们底层调用 Linux 的 `sendfile()` 系统调用，实现了操作系统级别的零拷贝文件传输。
+`FileChannel` 是文件 I/O Channel，有一个重要限制：`FileChannel` 不支持非阻塞模式，也不能注册到 Selector。原因是文件 I/O 由操作系统内核以同步方式完成——磁盘 I/O 的延迟是确定的（毫秒级），不像网络 I/O 那样可能无限期等待，所以非阻塞模式对文件 I/O 意义不大。Java 7 的 NIO.2 引入了 `AsynchronousFileChannel` 来填补异步文件 I/O 的空白，但那是另一套 API。`FileChannel` 最大的价值在于 `transferTo()` 和 `transferFrom()` 方法，它们底层调用 Linux 的 `sendfile()` 系统调用，实现了操作系统级别的零拷贝文件传输。
 
 ### 3.3 非阻塞模式与连接建立
 
@@ -428,7 +428,7 @@ sequenceDiagram
 | `OP_CONNECT` | 8 | 连接已建立完成 | `SocketChannel`（客户端） |
 | `OP_ACCEPT` | 16 | 有新连接可接受 | `ServerSocketChannel` |
 
-关于 `OP_WRITE` 有一个重要的工程细节：**几乎任何时候 `OP_WRITE` 都是就绪的**，只要发送缓冲区有空间，`select()` 就会立即返回并报告 `OP_WRITE` 事件。这意味着如果你一直注册 `OP_WRITE`，Selector 就会不断被唤醒，CPU 占用率飙升——这和没注册 Selector 的轮询没有本质区别。正确的做法是：平时只注册 `OP_READ`，当有数据需要写但发送缓冲区满了（`write()` 返回 0）时，才注册 `OP_WRITE`；写完数据后立即注销 `OP_WRITE`，切回只监听 `OP_READ`。这个"按需注册"的模式是 NIO 编程的标准实践，Netty 在内部对 `OP_WRITE` 的注册和注销做了完善的封装——程序员只需调用 `channel.write()`，Netty 自动判断是否需要注册 `OP_WRITE` 以及何时注销。
+关于 `OP_WRITE` 有一个重要的工程细节：几乎任何时候 `OP_WRITE` 都是就绪的，只要发送缓冲区有空间，`select()` 就会立即返回并报告 `OP_WRITE` 事件。这意味着如果你一直注册 `OP_WRITE`，Selector 就会不断被唤醒，CPU 占用率飙升——这和没注册 Selector 的轮询没有本质区别。正确的做法是：平时只注册 `OP_READ`，当有数据需要写但发送缓冲区满了（`write()` 返回 0）时，才注册 `OP_WRITE`；写完数据后立即注销 `OP_WRITE`，切回只监听 `OP_READ`。这个"按需注册"的模式是 NIO 编程的标准实践，Netty 在内部对 `OP_WRITE` 的注册和注销做了完善的封装——程序员只需调用 `channel.write()`，Netty 自动判断是否需要注册 `OP_WRITE` 以及何时注销。
 
 ### 4.4 SelectionKey 的状态与生命周期
 
@@ -532,13 +532,13 @@ public class NioEchoServer {
 
 **痛点一**：粘包与拆包完全没有处理。 TCP 是流协议，`read()` 一次可能读到半条消息，也可能读到两条消息粘在一起。Echo 服务器对此无所谓——原样返回即可——但真实业务协议（HTTP、自定义二进制协议）必须正确处理消息边界，这需要应用层自己维护一个累积缓冲区和解析状态机。这个问题的复杂度足以单独成篇：你需要处理"半条消息"（继续等更多数据）、"一条半消息"（先处理第一条，保留半条等下次拼接）、"消息长度字段本身不完整"（连长度字段都还没读全）等各种边界情况。Netty 用 `ByteToMessageDecoder` 体系给出了标准化的解决方案，内置了 `LengthFieldBasedFrameDecoder`、`LineBasedFrameDecoder` 等常用帧解码器。
 
-**痛点二：每次连接都要分配新 Buffer。** `ByteBuffer.allocate(1024)` 为每个连接分配独立的缓冲区，连接多了内存占用不可控，且没有池化复用，频繁分配带来 GC 压力。更麻烦的是，Buffer 的大小不好定——太小则大消息需要多次读取，太大则小连接浪费内存。Netty 的 `PooledByteBufAllocator` 用 jemalloc 算法池化内存块，按需分配不同大小的 `ByteBuf`，解决了这个问题。
+痛点二：每次连接都要分配新 Buffer。 `ByteBuffer.allocate(1024)` 为每个连接分配独立的缓冲区，连接多了内存占用不可控，且没有池化复用，频繁分配带来 GC 压力。更麻烦的是，Buffer 的大小不好定——太小则大消息需要多次读取，太大则小连接浪费内存。Netty 的 `PooledByteBufAllocator` 用 jemalloc 算法池化内存块，按需分配不同大小的 `ByteBuf`，解决了这个问题。
 
 **痛点三**：事件处理都在同一线程。 所有的 `handleAccept`、`handleRead`、`handleWrite` 都在同一个线程中执行。如果某个 `handleRead` 中有耗时操作（数据库查询、远程调用），会阻塞整个 Selector 循环，影响所有连接的响应速度。把耗时操作丢到线程池里说起来简单，但跨线程传递 Buffer 的线程安全问题、异步回写时如何安全地注册 `OP_WRITE`、异步结果如何通知 EventLoop，这些都是非平凡的工程问题。Netty 的 `EventLoopGroup` 和 `DefaultEventExecutorGroup` 给出了系统性的答案。
 
 **痛点四**：异常处理和连接管理粗糙。 连接的创建、关闭、超时、半关闭（客户端关了写但读还开着）等边界情况处理起来极其繁琐。`read()` 返回 -1 是正常关闭，`IOException` 是异常关闭，`SocketException: Connection reset` 是对端 RST——每种情况的处理路径不同，漏掉一种就是 bug。还有连接超时（连接建立后长时间没有数据）、空闲检测（需要心跳机制）、半关闭（对端调用了 `shutdownWrite()` 但 `read()` 还能返回数据）等场景，每一个都需要单独处理。Netty 的 `ChannelHandler` 生命周期回调（`channelActive`/`channelInactive`/`exceptionCaught`）和 `IdleStateHandler` 把这些边界情况封装成了清晰的事件。
 
-**痛点五：`OP_WRITE` 的管理容易出错。** 如前所述，`OP_WRITE` 的注册和注销时机需要小心处理，稍有不慎就会导致 Selector 空转。NIO 编程中"Selector 空转导致 CPU 100%"是一个经典 bug，Netty 的空轮询检测机制就是为此专门设计的。
+痛点五：`OP_WRITE` 的管理容易出错。 如前所述，`OP_WRITE` 的注册和注销时机需要小心处理，稍有不慎就会导致 Selector 空转。NIO 编程中"Selector 空转导致 CPU 100%"是一个经典 bug，Netty 的空轮询检测机制就是为此专门设计的。
 
 这五个痛点合在一起，构成了 Netty 的核心价值主张：Netty 不是 NIO 的薄封装，而是"用正确的方式实现 NIO 编程"的最佳实践集合。它把粘包拆包、Buffer 管理、线程模型、连接生命周期、空轮询规避等工程难题一一解决，让程序员专注于业务逻辑而非 I/O 底层细节。
 

@@ -17,7 +17,7 @@ Java 11 到 Java 17 中引入的 switch 表达式和密封类，提供了更具�
 
 基本数据类型，连同对象类型和数组，构成了 Java 中最简单类型系统的基础。Java 为这些基本类型保留了关键字，例如用于整数类型的 `int`、`short`、`long` 和 `byte`。浮点数使用 `float` 和 `double` 关键字；`boolean` 表示布尔类型；`char` 用于字符。`String` 对象本质上是字符组，并且具有不可变性；它们在 Java 中有自己的类：`java.lang.String`。各种整数和浮点数类型根据其大小和范围进行区分，如表 2.1 所示。
 
-**表 2.1 Java 基本数据类型**
+表 2.1 Java 基本数据类型
 
 | 数据类型 | 关键字 | 大小 | 范围* |
 |---|---|---|---|
@@ -84,9 +84,10 @@ public class DevWakeupDB implements WakeupDB {
 
 图 2.1 是一个简单的类图，其中 `DevWakeupDB` 是实现 `WakeupDB` 接口的类。`setWakeupHr` 和 `getWakeupHr` 方法在 `WakeupDB` 接口中定义，并在 `DevWakeupDB` 类中实现。`TIME_SYSTEM` 属性也是 `WakeupDB` 接口的一部分。
 
-**图 2.1 展示接口的类图**
+图 2.1 展示接口的类图
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 classDiagram
     class WakeupDB {
         <<interface>>
@@ -178,7 +179,7 @@ Bodin is a morning person
 
 数组提供了对同一类型多个元素的高效访问。因此，例如，如果我们想根据星期几来查找早起的人，我们可以将一维布尔数组修改为多维数组。在这个新数组中，一个维度（例如列）表示一周中的天数，而另一个维度（行）表示人员。这种结构可以如表 2.2 所示进行可视化。
 
-**表 2.2 多维数组**
+表 2.2 多维数组
 
 | 姓名 | 周日 | 周一 | 周二 | 周三 | 周四 | 周五 | 周六 |
 |---|---|---|---|---|---|---|---|
@@ -490,9 +491,10 @@ Java 的类型系统区分了基本数据类型和引用类型（对象）。基
 
 为了更好理解这一点，让我们可视化一个 Java 对象（图 2.2）。它由一个头部和一个字段体组成，对于数组对象，则是一个数组元素体。对象头包括一个标记字（mark word）和一个 klass 指针，该指针指向类的元数据（图 2.3）。对于数组，头中还包含一个长度字。
 
-**图 2.2 Java 对象**
+图 2.2 Java 对象
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TB
     subgraph JavaObject["Java 对象"]
         Header["对象头（Object Header）"]
@@ -505,9 +507,10 @@ flowchart TB
 
 > ▲ 上图根据原文 Figure 2.2 标题和上下文推测绘制，原文为英文截图。
 
-**图 2.3 Java 对象的头部**
+图 2.3 Java 对象的头部
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     subgraph ObjectHeader["Java 对象头"]
         MW["标记字（Mark Word）<br/>（同步、GC、标识哈希）"]
@@ -586,7 +589,7 @@ Space losses: 0 bytes internal + 0 bytes external = 0 bytes total
 
 [^6]: https://wiki.openjdk.org/display/HotSpot/CompressedOops
 
-**第2部分：字节数组内部结构**
+第2部分：字节数组内部结构
 
 ```
 [B object internals:
@@ -773,7 +776,7 @@ Project Valhalla 为 Java 类层次结构引入了几个新颖的概念，例如
 
 [^8]: JEP 401: Value Classes and Objects (Preview). https://openjdk.org/jeps/401
 
-值得注意的是，Project Valhalla 还为 JVM 中的八种基本类型引入了基本类：`byte`、`char`、`short`、`int`、`long`、`boolean`、`float` 和 `double`。这使得类型系统更加优雅和易于理解，因为不再需要将这些类型与其他类型区别对待。为这些基本类型引入基本类是 Project Valhalla 优化 Java 性能和内存管理工作的关键方面，使该语言在广泛的应用程序中更加高效。
+Project Valhalla 还为 JVM 中的八种基本类型引入了基本类：`byte`、`char`、`short`、`int`、`long`、`boolean`、`float` 和 `double`。这使得类型系统更加优雅和易于理解，因为不再需要将这些类型与其他类型区别对待。为这些基本类型引入基本类是 Project Valhalla 优化 Java 性能和内存管理工作的关键方面，使该语言在广泛的应用程序中更加高效。
 
 Project Valhalla 正在努力改进泛型，使其与值类更好地协作。目标是帮助泛型 API 在与值类一起使用时具有更好的性能。
 

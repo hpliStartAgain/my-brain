@@ -262,7 +262,7 @@ graph TD
 
 `@Value` 里的 `#{...}` 由 beans 侧触发求值，`spring-security` 的 `@PreAuthorize`、`spring-cache` 的 key 表达式、`spring-integration` 的路由表达式、Boot 的 `@ConditionalOnExpression` 都要用 SpEL。这些库大多不依赖 `spring-context`——`spring-security-core` 就不需要容器。如果 SpEL 实现放在 context，这些库要么被迫拖着 context，要么各自引入第三方表达式引擎，两种结果都很糟。
 
-这里有一个漂亮的依赖倒置例子，值得单独说。`spring-beans` 定义了一个只有两个方法的接口 `BeanExpressionResolver`，并在 `AbstractBeanFactory` 里留了 `setBeanExpressionResolver` 的入口；而它的标准实现 `StandardBeanExpressionResolver` 位于 **`spring-context`** 的 `org.springframework.context.expression` 包。谁把实现塞进去的？`prepareBeanFactory`——`refresh()` 的第 3 步。于是形成一条完整的链：beans 定义"怎么把字符串求值成对象"的抽象，context 提供 SpEL 实现，启动协议在第 3 步把两者接起来。这是**依赖倒置**的教科书式布局：抽象在底层、实现在上层、装配落在启动协议里，也是理解模块依赖方向的最佳样本。
+这里有一个漂亮的依赖倒置例子，值得单独说。`spring-beans` 定义了一个只有两个方法的接口 `BeanExpressionResolver`，并在 `AbstractBeanFactory` 里留了 `setBeanExpressionResolver` 的入口；而它的标准实现 `StandardBeanExpressionResolver` 位于 `spring-context` 的 `org.springframework.context.expression` 包。谁把实现塞进去的？`prepareBeanFactory`——`refresh()` 的第 3 步。于是形成一条完整的链：beans 定义"怎么把字符串求值成对象"的抽象，context 提供 SpEL 实现，启动协议在第 3 步把两者接起来。这是**依赖倒置**的教科书式布局：抽象在底层、实现在上层、装配落在启动协议里，也是理解模块依赖方向的最佳样本。
 
 ---
 
@@ -530,7 +530,7 @@ flowchart TD
 
 第一条：`prepareBeanFactory` 必须在 `invokeBeanFactoryPostProcessors` 之前。原因在依赖上——BFPP 的典型工作是解析占位符、替换属性值，而它需要 `Environment` 与表达式解析器已经就位。`prepareBeanFactory` 恰好是注册 `environment` 单例、装上 `StandardBeanExpressionResolver` 的地方。如果反过来，`PropertySourcesPlaceholderConfigurer` 会在一个还没有 `Environment` 的容器里工作。
 
-第二条：`invokeBeanFactoryPostProcessors` 必须在 `registerBeanPostProcessors` 之前。前者改的是定义，后者实例化的是处理器。`ConfigurationClassPostProcessor` 在第一步里通过扫描和解析 `@Configuration` 造出大量新定义，其中就包括用户声明的 `BeanPostProcessor`；如果先实例化处理器，这些刚被造出来的定义就赶不上这一轮注册。这就是**先有定义，再有处理器**的顺序来源。
+第二条：`invokeBeanFactoryPostProcessors` 必须在 `registerBeanPostProcessors` 之前。前者改的是定义，后者实例化的是处理器。`ConfigurationClassPostProcessor` 在第一步里通过扫描和解析 `@Configuration` 造出大量新定义，其中就包括用户声明的 `BeanPostProcessor`；如果先实例化处理器，这些刚被造出来的定义就赶不上这一轮注册。这就是先有定义，再有处理器的顺序来源。
 
 第三条：`registerBeanPostProcessors` 必须早于所有会 `getBean` 的步骤。第 7 到第 11 步都要取 Bean（`messageSource`、`applicationEventMulticaster`、Web 容器组件、全部单例），而 `getBean` 会走完整后处理器链。若处理器尚未注册，取出来的对象既没有注入也没有代理——最典型的症状是 `messageSource` 里 `@Autowired` 的字段全为 null，而容器启动不报任何错。
 
@@ -604,7 +604,7 @@ flowchart TB
 
 第二来源是元数据，这部分才是 Spring 特有的固定税：每个定义对应一份 `BeanDefinition` 与一份合并后的 `MergedBeanDefinition`，每个类对应一份注解元数据（`MergedAnnotations` 及其内部的注解缓存），每个被扫描的类都有对应的 `Class` 对象以及被缓存下来的 `Method`/`Field` 反射对象，每个被代理的类还对应一个生成的代理类与 CGLIB 的缓存条目。按数量级推算：若容器管理 400 个 Bean、扫描 2000 个候选类，元数据按每个类 1KB 量级估算，就是数 MB 级别的常驻占用；这个数字随类数量线性增长，与类的业务重量无关。
 
-这里有一个反直觉的结论：**Bean 多比 Bean 大更伤内存**。Bean 大，放大的是第一来源，而第一来源本来是应用自己的对象图；Bean 多，放大的是第二来源，每个 Bean 都要交一份元数据税，还要在后处理器链上被遍历若干次。
+这里有一个反直觉的结论：Bean 多比 Bean 大更伤内存。Bean 大，放大的是第一来源，而第一来源本来是应用自己的对象图；Bean 多，放大的是第二来源，每个 Bean 都要交一份元数据税，还要在后处理器链上被遍历若干次。
 
 ### 9.3 能减什么，不能减什么
 

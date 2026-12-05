@@ -111,6 +111,7 @@ aliases: ["Design Craigslist", "设计 Craigslist"]
 无论哪种设计，我们都要加入日志服务，因为日志几乎总是必需的，这样我们才能有效地调试系统。为了简单起见，我们可以暂时不考虑监控和告警。不过，大多数云厂商都提供容易配置的日志、监控和告警工具，我们应该使用它们。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TB
   subgraph A["图 7.1 上半部分：初始单体方案"]
     M["Monolith"]
@@ -140,7 +141,7 @@ flowchart TB
 
 参考图 7.2，主页是静态的，除了位置导航栏（包含一个区域位置，例如 “SF bay area”，以及更细位置的链接，例如 “sfc”、“sby”等）和 “nearby cl” 区块（包含其他城市列表）之外，其他内容都静态。左侧导航栏上的站点（如 “craigslist app” 和 “about craigslist”）是静态的；底部导航栏上的站点（如 “help”、“safety”、“privacy” 等）也是静态的。
 
-![图 7.2 Craigslist 主页截图](images/chapter-007/page0184_img001.png)
+Craigslist 主页的主体内容是静态区域导航、城市入口、分类列表以及页脚帮助链接；除位置导航和邻近城市入口外，页面很少依赖个性化动态数据。
 
 图 7.2  Craigslist 主页。（来源：https://sfbay.craigslist.org/）
 
@@ -183,6 +184,7 @@ flowchart TB
 我们应当预期迁移任务可能会因 bug 或网络问题而突然中断，届时需要重新启动脚本。写入端点应当具备幂等性，以防新数据存储中出现重复记录。脚本还应做检查点（checkpointing），这样就不会重新读取和重写已经迁移过的记录。一个简单的检查点机制就够了：每次写入后，都把对象 ID 保存到本地硬盘。如果任务中途失败，在修复 bug 后重新启动时，就可以从检查点继续。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
   LM["本地机器"]
   O["旧数据存储"]
@@ -224,6 +226,7 @@ flowchart LR
 2. 客户端可以一次上传一个图片文件到对象存储，也可以 fork 线程并行发起上传请求。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 sequenceDiagram
   participant "Client"
   participant "Backend"
@@ -245,6 +248,7 @@ sequenceDiagram
 在这种方法中，后端返回 200 成功时，并不知道图片文件是否已经成功上传到对象存储。若要让后端确保整个帖子都上传成功，它必须自己把图片上传到对象存储。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 sequenceDiagram
   participant "Client"
   participant "Backend"
@@ -294,6 +298,7 @@ Craigslist 通过为每个城市分配一个子域名来做地理分区（例如
 4. 浏览器向该子域名的 IP 地址发起请求。服务器返回该子域名对应的网页和数据。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 sequenceDiagram
   participant "Browser"
   participant "ISP"
@@ -329,6 +334,7 @@ AWS 等云服务提供了配置地理位置路由的指南：`https://docs.aws.a
 参考图 7.7，我们可以考虑使用 CDN，不过 Craigslist 几乎没有会展示给所有用户的静态媒体（即图片和视频）。它现有的静态内容只有 CSS 和 JavaScript 文件，总量也不过几 MB。我们还可以对这些 CSS 和 JavaScript 文件使用浏览器缓存。（浏览器缓存在第 4.10 节中已经讨论过。）
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TB
   C["Client"]
   B["Backend"]
@@ -362,6 +368,7 @@ flowchart TB
 图 7.8 展示了一个可能的设计。当发布者提交新帖子或更新帖子时，Post Writer Service 的主机可以向 `Post` topic 生产消息。这个服务是无状态的，可以水平扩展。我们可以新建一个名为 “Post Writer” 的服务，它持续从 `Post` topic 消费并写入 SQL 服务。这个 SQL 服务可以使用第 3 章讨论过的主从复制。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
   P0["producer 0"]
   P1["producer 1"]
@@ -438,6 +445,7 @@ Craigslist 帖子会在若干天后过期，过期后将无法访问。这个功
 图 7.9 展示了 Craigslist 的架构，其中包含我们前面讨论过的大部分服务，分别是客户端、后端、SQL、缓存、通知服务、搜索服务、对象存储、CDN、日志、监控、告警以及批处理 ETL。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TB
   C["Client"]
   B["Backend"]
@@ -525,6 +533,7 @@ Craigslist 帖子网页这种简单且小巧的设计，使得我们前面在 7.
 我们可以提供商品类别/标签，例如 “automotive”、“real estate”、“furniture” 等，并允许发布者在一个列表上放置不超过某个数量的标签（例如 3 个）。我们可以为标签创建一个 SQL 维度表。我们的 `Post` 表也可以包含一个逗号分隔的标签列表列。另一种做法是使用一个关联/连接表 `post_tag`，如图 7.10 所示。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 erDiagram
   post ||--o{ post_tag : has
   tag ||--o{ post_tag : has

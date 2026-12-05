@@ -340,7 +340,7 @@ spec:
         secretName: db-credentials
 ```
 
-后果是权限模型上的一个等式：在同一个 Namespace 内，**创建 Pod 的权限约等于读 Secret 的权限**。多团队共享 Namespace 时，这条等式会把"只给开发一个调试权限"变成"给了全部凭据"。缓解手段有三类：按团队拆 Namespace 并把 Secret 放在各自 Namespace；用准入策略限制 Pod 能引用的 Secret 白名单（Kyverno、OPA Gatekeeper 都能表达）；对不需要访问 API 的工作负载关掉 `automountServiceAccountToken`，减少凭据本身的暴露面。
+后果是权限模型上的一个等式：在同一个 Namespace 内，创建 Pod 的权限约等于读 Secret 的权限。多团队共享 Namespace 时，这条等式会把"只给开发一个调试权限"变成"给了全部凭据"。缓解手段有三类：按团队拆 Namespace 并把 Secret 放在各自 Namespace；用准入策略限制 Pod 能引用的 Secret 白名单（Kyverno、OPA Gatekeeper 都能表达）；对不需要访问 API 的工作负载关掉 `automountServiceAccountToken`，减少凭据本身的暴露面。
 
 同一条链上还有更狠的一档：能创建带 `hostPath` 的 Pod 就能读节点上所有 Pod 的挂载目录，包括 kubelet 写下的所有 Secret 卷。这条路径只有在 Pod 安全准入（Pod Security Admission 的 restricted 级别或等价策略）拦掉 hostPath 之后才被堵住，仅靠 RBAC 收 Secret 权限是堵不住的。
 
@@ -704,7 +704,7 @@ kubectl get secret regcred -o jsonpath='{.data.\.dockerconfigjson}' | base64 -d 
 
 三层的顺序不能颠倒。笔者见过把 Vault 接进来、却仍在用环境变量注入数据库密码的集群：密钥管理系统做得再漂亮，只要注入方式是环境变量，轮换仍然要重启 Pod，前一层的问题一点没解决。也见过配置全部进 Git、却仍靠 `kubectl edit` 应急的团队：GitOps 的收敛会把应急变更反向覆盖，反倒制造新的故障。
 
-所以真正的落点不是"用哪套工具"，而是先确认当前最痛的是哪一层的问题：**变更效率、可追溯性，还是凭据生命周期**。三个问题的答案不同，选型结论会完全不同，而这正是这类基础设施决策无法外包给别人的原因。
+所以真正的落点不是"用哪套工具"，而是先确认当前最痛的是哪一层的问题：变更效率、可追溯性，还是凭据生命周期。三个问题的答案不同，选型结论会完全不同，而这正是这类基础设施决策无法外包给别人的原因。
 
 ---
 

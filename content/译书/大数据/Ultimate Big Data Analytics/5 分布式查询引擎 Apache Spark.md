@@ -14,7 +14,7 @@ keywords: [DataFrame]
 本章将带您踏上探索 Apache Spark 动态版图的旅程。Apache Spark 是一个强大且多功能的开源数据处理引擎。在深入了解 Apache Spark 的基本原理和能力的过程中，您将洞察其架构、关键组件以及它如何彻底改变大数据处理。虽然 Spark 值得深入探索，但本书将提供一份面向初学者和中级学习者的高层次概述，作为通往令人兴奋的 Apache Spark 世界的大门。
 
 ![[Pasted image 20260517220303.png]]
-**图 5.1: Apache Spark**
+图 5.1: Apache Spark
 
 ### 本章结构
 
@@ -70,7 +70,7 @@ Apache Spark™ 是一个多语言引擎，用于在单节点机器或集群上�
 
 想象您是一位指挥家，正在领导一支交响乐团，您的目标是创造一部和谐的乐章（处理和分析大规模数据集）。以下是 Hadoop 生态系统中的各个组件在这个音乐类比中扮演的不同角色：
 
-**HDFS（Hadoop 分布式文件系统）：**
+HDFS（Hadoop 分布式文件系统）：
 
 将 HDFS 想象为乐谱（数据）的存储系统。每位乐手（数据节点）持有一部分乐谱，他们共同存储了整个作品。
 
@@ -82,7 +82,7 @@ Apache Spark™ 是一个多语言引擎，用于在单节点机器或集群上�
 
 指挥家（Hadoop）将乐曲的不同部分分配给各个乐器组（Mapper），每个组独立处理其分配的部分。然后将结果合并（Reduce）形成最终的乐章。
 
-**Apache Spark：**
+Apache Spark：
 
 现在，将 Spark 引入为一位多才多艺的音乐家，可以演奏多种乐器，并且特别擅长与他人协作。Spark 为乐团带来了额外的乐器，如鼓、弦乐和铜管。
 
@@ -96,13 +96,13 @@ Apache Spark™ 是一个多语言引擎，用于在单节点机器或集群上�
 
 想象您是一家大公司的管理者，桌上有一大堆文件代表需要完成的大量工作。您的目标是高效地处理和组织这些工作。以下是这个场景与 Apache Spark 的关系：
 
-**传统方法（MapReduce）：**
+传统方法（MapReduce）：
 
 - 将工作想象为一系列需要完成的任务。
 - 在传统的 MapReduce 模型中，您为每项任务分配一个特定的员工，他们一个接一个地完成。
 - 这类似于按顺序处理文件——一个接一个。这很有效，但如果您有一大堆文件，单个人完成整个工作量可能需要很长时间。
 
-**Apache Spark 方法：**
+Apache Spark 方法：
 
 - 现在，想象您有一支高效的助理团队（Spark Worker），他们具有出色的沟通能力（内存计算）。
 - 您不是一次分发一项任务，而是给每位助理提供一部分文件（一个分区），他们独立工作。
@@ -118,43 +118,43 @@ Apache Spark 是一个强大的开源分布式计算系统，为大数据处理�
 **速度（Speed）：**
 Spark 为速度而设计，可以执行内存计算，从而实现快速的迭代算法和交互式查询。
 
-**易用性（Ease of Use）：**
+易用性（Ease of Use）：
 Spark 提供 Java、Scala、Python 和 R 的高级 API，使具有不同语言偏好的广大开发者都能使用。
 
-**多功能性（Versatility）：**
+多功能性（Versatility）：
 Spark 支持各种数据处理工作负载，包括批处理、迭代算法、交互式查询和实时流处理。
 
-**内存计算（In-memory Processing）：**
+内存计算（In-memory Processing）：
 Spark 将中间数据存储在内存中，使迭代算法比 Hadoop MapReduce 等传统基于磁盘的系统显著更快。
 
-**容错性（Fault Tolerance）：**
+容错性（Fault Tolerance）：
 Spark 通过弹性分布式数据集（RDD）提供容错能力，可以通过重新计算来恢复因节点故障而丢失的数据分区。
 
-**易部署性（Ease of Deployment）：**
+易部署性（Ease of Deployment）：
 Spark 可以轻松部署在各种集群管理器上，包括 Apache Mesos、Hadoop YARN 及其自带的 Standalone 集群管理器。
 
-**丰富的库集（Rich Set of Libraries）：**
+丰富的库集（Rich Set of Libraries）：
 Spark 附带丰富的库集，用于各种任务，如用于结构化数据处理的 Spark SQL、用于机器学习的 MLlib、用于图处理的 GraphX，以及用于实时数据处理的 Spark Streaming。
 
-**与 Hadoop 的兼容性（Compatibility with Hadoop）：**
+与 Hadoop 的兼容性（Compatibility with Hadoop）：
 Spark 可以从 Hadoop 分布式文件系统（HDFS）和其他 Hadoop 数据源读取数据，确保与 Hadoop 生态系统的兼容性。
 
-**统一数据处理引擎（Unified Data Processing Engine）：**
+统一数据处理引擎（Unified Data Processing Engine）：
 Spark 作为多样化工作负载的统一引擎，无需为批处理、交互式查询、机器学习和流处理使用不同的工具。
 
-**Catalyst 优化器（Catalyst Optimizer）：**
+Catalyst 优化器（Catalyst Optimizer）：
 Spark 集成了 Catalyst 优化器，这是一个强大的查询优化引擎，可优化 Spark SQL 查询的执行计划。
 
-**Tungsten 执行引擎（Tungsten Execution Engine）：**
+Tungsten 执行引擎（Tungsten Execution Engine）：
 Tungsten 是 Spark 的执行引擎，通过增强的代码生成和内存管理来提高内存计算的效率。
 
-**社区和生态系统（Community and Ecosystem）：**
+社区和生态系统（Community and Ecosystem）：
 Spark 拥有一个充满活力的活跃开源社区。其生态系统包括广泛的第三方包、连接器和集成，为其可扩展性做出了贡献。
 
-**自适应查询执行（Adaptive Query Execution）：**
+自适应查询执行（Adaptive Query Execution）：
 Spark 3.0 引入了自适应查询执行，这一功能根据运行时统计信息动态调整执行计划，提高查询效率。
 
-**结构化流处理（Structured Streaming）：**
+结构化流处理（Structured Streaming）：
 Spark 通过 Structured Streaming 提供高级的声明式实时流处理 API，允许开发者使用相同的 DataFrame/Dataset API 来表达流数据的计算。
 
 这些特性共同使 Apache Spark 成为大数据处理的热门且多功能的选择，为各种数据处理任务提供灵活且高效的平台。
@@ -165,29 +165,29 @@ Spark 通过 Structured Streaming 提供高级的声明式实时流处理 API，
 
 | 术语 | 描述 |
 |------|------|
-| **RDD (Resilient Distributed Dataset)** | Spark 的基本数据抽象，表示可并行处理的不可变、分区化的元素集合 |
+| RDD (Resilient Distributed Dataset) | Spark 的基本数据抽象，表示可并行处理的不可变、分区化的元素集合 |
 | **DataFrame** | 组织成命名列的数据集，概念上等同于关系数据库中的表或 R/Python 中的数据框 |
 | **Dataset** | Spark SQL 的扩展，提供类型安全的面向对象编程接口，结合了 RDD 和 DataFrame 的优点 |
 | **SparkContext** | Spark 功能的入口点，表示与 Spark 集群的连接 |
 | **SparkSession** | Spark 2.0 引入的统一入口点，整合了 SparkContext、SQLContext 和 HiveContext |
-| **Driver Program** | 运行 main() 函数并创建 SparkContext 的程序，负责将应用程序分解为任务并调度执行 |
-| **Cluster Manager** | 负责跨集群分配和协调资源的管理器（Standalone、YARN、Mesos、Kubernetes） |
+| Driver Program | 运行 main() 函数并创建 SparkContext 的程序，负责将应用程序分解为任务并调度执行 |
+| Cluster Manager | 负责跨集群分配和协调资源的管理器（Standalone、YARN、Mesos、Kubernetes） |
 | **Executor** | 在 Worker 节点上运行的计算单元，执行任务并管理分配的数据分区 |
 | **Task** | Spark 中的基本工作单元，代表对数据分区的转换或操作 |
 | **Job** | 由 Spark 操作（action）触发的完整计算流程，包含多个 Stage |
 | **Stage** | Job 中可并行执行的任务集合，由 DAG Scheduler 按依赖关系组织 |
 | **Shuffle** | 跨分区重新分布数据的过程，涉及网络数据传输 |
-| **Transformation** | 从现有数据集创建新数据集的惰性操作（如 map、filter） |
+| Transformation | 从现有数据集创建新数据集的惰性操作（如 map、filter） |
 | **Action** | 触发计算并返回结果给 Driver 或写入外部存储的操作（如 count、collect） |
-| **Catalyst Optimizer** | Spark 的查询优化引擎，优化 Spark SQL 和 DataFrame 查询的逻辑和物理执行计划 |
+| Catalyst Optimizer | Spark 的查询优化引擎，优化 Spark SQL 和 DataFrame 查询的逻辑和物理执行计划 |
 | **Tungsten** | Spark 的物理执行引擎，通过代码生成和高效内存管理提升性能 |
-| **DAG Scheduler** | 将有向无环图（DAG）的 Stage 转换为可并行执行的 Task 集合 |
-| **Broadcast Variable** | 在所有 Worker 节点上高效分发只读数据的共享变量 |
+| DAG Scheduler | 将有向无环图（DAG）的 Stage 转换为可并行执行的 Task 集合 |
+| Broadcast Variable | 在所有 Worker 节点上高效分发只读数据的共享变量 |
 | **Accumulator** | 可由多个 Task 高效更新的变量，用于聚合操作（如计数器和求和） |
-| **Lazy Evaluation** | 延迟计算策略：转换操作不立即执行，而是在 Action 触发时一起计算 |
+| Lazy Evaluation | 延迟计算策略：转换操作不立即执行，而是在 Action 触发时一起计算 |
 | **Lineage** | RDD 的转换操作历史记录，用于在节点故障时重建丢失的分区 |
 
-**表 5.1: 术语表**
+表 5.1: 术语表
 
 ### Apache Spark 架构：全面概述
 
@@ -195,7 +195,7 @@ Spark 通过 Structured Streaming 提供高级的声明式实时流处理 API，
 
 ![[Pasted image 20260517220344.png]]
 
-**图 5.2: Spark 架构**
+图 5.2: Spark 架构
 
 #### Apache Spark 架构：高层次概述
 
@@ -232,7 +232,7 @@ DAG 调度器将 Driver Program 定义的高层执行计划转换为有向无环
 
 #### Catalyst 优化器与 Tungsten 执行引擎：性能增强
 
-Catalyst 优化器是一个查询优化器，它增强了 Spark SQL 和 DataFrame 操作生成的逻辑执行计划。它应用各种优化，如**谓词下推（Predicate Pushdown）** 和**常量折叠（Constant Folding）**，以提高查询效率。Tungsten 执行引擎将优化后的逻辑计划转换为物理计划，并使用高效的字节码生成和内存管理技术执行它，最大限度地减少 CPU 和内存开销。
+Catalyst 优化器是一个查询优化器，它增强了 Spark SQL 和 DataFrame 操作生成的逻辑执行计划。它应用各种优化，如谓词下推（Predicate Pushdown） 和常量折叠（Constant Folding），以提高查询效率。Tungsten 执行引擎将优化后的逻辑计划转换为物理计划，并使用高效的字节码生成和内存管理技术执行它，最大限度地减少 CPU 和内存开销。
 
 ### 分布式数据处理的抽象层：弹性分布式数据集（RDD）和 DataFrame
 
@@ -242,21 +242,21 @@ Catalyst 优化器是一个查询优化器，它增强了 Spark SQL 和 DataFram
 
 Apache Spark 数据处理能力的核心是弹性分布式数据集（RDD）的概念。RDD 代表不可变的、容错的、可并行处理的分布式对象集合。这种抽象作为 Spark 应用程序的基础构建块，实现了高效和可扩展的数据操作。RDD 的特性和功能可以进一步阐述如下：
 
-**不可变性（Immutability）：** RDD 是不可变的，这意味着它们的内容在创建后不能被更改。这种不可变性确保了数据一致性并简化了故障恢复，因为原始数据状态在整个处理过程中保持不变。
+不可变性（Immutability）： RDD 是不可变的，这意味着它们的内容在创建后不能被更改。这种不可变性确保了数据一致性并简化了故障恢复，因为原始数据状态在整个处理过程中保持不变。
 
-**容错性（Fault Tolerance）：** RDD 通过**血缘关系（Lineage）** 信息展示容错性，这允许重新创建丢失的数据分区。在节点故障的情况下，Spark 可以通过引用导致其创建的转换血缘关系来重建丢失的 RDD 分区。
+容错性（Fault Tolerance）： RDD 通过血缘关系（Lineage） 信息展示容错性，这允许重新创建丢失的数据分区。在节点故障的情况下，Spark 可以通过引用导致其创建的转换血缘关系来重建丢失的 RDD 分区。
 
-**分布式特性（Distributed Nature）：** RDD 分布在 Spark 集群的各个节点上，促进了数据的并行处理。这种分布允许 Spark 同时利用多个节点的计算能力，从而加快任务执行速度。
+分布式特性（Distributed Nature）： RDD 分布在 Spark 集群的各个节点上，促进了数据的并行处理。这种分布允许 Spark 同时利用多个节点的计算能力，从而加快任务执行速度。
 
-**惰性计算（Lazy Evaluation）：** RDD 采用惰性计算策略，这意味着对 RDD 的转换（Transformation）在调用时不会立即执行。相反，Spark 将转换记录在逻辑执行计划中。操作（Action）触发实际计算，仅在需要结果时才执行，从而优化资源利用。
+惰性计算（Lazy Evaluation）： RDD 采用惰性计算策略，这意味着对 RDD 的转换（Transformation）在调用时不会立即执行。相反，Spark 将转换记录在逻辑执行计划中。操作（Action）触发实际计算，仅在需要结果时才执行，从而优化资源利用。
 
-**弹性存储（Resilient Storage）：** RDD 可以持久存储在内存中以加快访问速度，这一特性对迭代算法和交互式数据分析至关重要。通过在内存中持久化 RDD，Spark 最大限度地减少了每次转换后重新计算数据的需求。
+弹性存储（Resilient Storage）： RDD 可以持久存储在内存中以加快访问速度，这一特性对迭代算法和交互式数据分析至关重要。通过在内存中持久化 RDD，Spark 最大限度地减少了每次转换后重新计算数据的需求。
 
-**并行处理（Parallel Processing）：** RDD 通过将数据集划分为分区来实现并行处理，每个分区由集群中不同的节点独立处理。这种并行性显著加速了对大规模数据集的计算执行。
+并行处理（Parallel Processing）： RDD 通过将数据集划分为分区来实现并行处理，每个分区由集群中不同的节点独立处理。这种并行性显著加速了对大规模数据集的计算执行。
 
-**转换和操作运算（Transformation and Action Operations）：** RDD 支持两种类型的运算：转换和操作。转换从现有 RDD 创建新 RDD，定义一系列数据操作步骤。而操作触发实际计算，生成结果或副作用。
+转换和操作运算（Transformation and Action Operations）： RDD 支持两种类型的运算：转换和操作。转换从现有 RDD 创建新 RDD，定义一系列数据操作步骤。而操作触发实际计算，生成结果或副作用。
 
-**跨编程语言的灵活性（Flexibility Across Programming Languages）：** RDD 提供语言互操作性，允许使用多种编程语言（如 Scala、Java、Python 和 R）开发 Spark 应用程序。这种灵活性增强了 Apache Spark 在不同开发者社区中的可访问性和采用率。
+跨编程语言的灵活性（Flexibility Across Programming Languages）： RDD 提供语言互操作性，允许使用多种编程语言（如 Scala、Java、Python 和 R）开发 Spark 应用程序。这种灵活性增强了 Apache Spark 在不同开发者社区中的可访问性和采用率。
 
 总之，RDD 在 Apache Spark 架构中扮演着关键角色，提供了一种弹性和分布式的数据抽象，支撑着大规模数据集的高效、容错处理。RDD 固有的特性有助于提升 Spark 应用程序的整体性能、可扩展性和多功能性。
 
@@ -264,23 +264,23 @@ Apache Spark 数据处理能力的核心是弹性分布式数据集（RDD）的�
 
 Apache Spark 的 DataFrame 为分布式数据处理引入了更高层次的抽象，提供了结构化且高效的方式来处理大规模数据集。Spark 中的 DataFrame 在概念上类似于关系数据库中的表或 R 和 Python Pandas 库中的数据框。以下是与 DataFrame 相关的关键方面和功能概述：
 
-**结构化表示（Structured Representation）：** DataFrame 将数据组织为命名列，类似于关系数据库中的表。这种结构化表示允许使用声明式 API 轻松操作和查询数据。
+结构化表示（Structured Representation）： DataFrame 将数据组织为命名列，类似于关系数据库中的表。这种结构化表示允许使用声明式 API 轻松操作和查询数据。
 
-**不可变和惰性计算（Immutable and Lazy Evaluation）：** 与 RDD 一样，DataFrame 是不可变的，这意味着它们的内容在创建后不能更改。此外，DataFrame 利用惰性计算，延迟操作的执行直到明确需要结果为止。这种优化最大限度地减少了不必要的计算。
+不可变和惰性计算（Immutable and Lazy Evaluation）： 与 RDD 一样，DataFrame 是不可变的，这意味着它们的内容在创建后不能更改。此外，DataFrame 利用惰性计算，延迟操作的执行直到明确需要结果为止。这种优化最大限度地减少了不必要的计算。
 
 **跨编程语言的灵活性**：DataFrame 提供与各种编程语言（包括 Scala、Java、Python 和 R）的无缝互操作性。这种灵活性使 Spark 能够被更广泛的开发者和数据科学家社区使用。
 
-**优化的 Catalyst 查询规划器（Optimized Catalyst Query Planner）：** DataFrame 受益于 Spark 的 Catalyst 查询规划器，它优化了查询的逻辑和物理执行计划。Catalyst 优化器通过重新排列和优化转换和操作来提高性能。
+优化的 Catalyst 查询规划器（Optimized Catalyst Query Planner）： DataFrame 受益于 Spark 的 Catalyst 查询规划器，它优化了查询的逻辑和物理执行计划。Catalyst 优化器通过重新排列和优化转换和操作来提高性能。
 
-**数据源和数据接收器（Data Sources and Sinks）：** Spark DataFrame 支持广泛的数据源和数据接收器，包括 Hive、Avro、Parquet、ORC、JSON、JDBC 等。这种多功能性使得与不同数据格式和存储系统的轻松集成成为可能。
+数据源和数据接收器（Data Sources and Sinks）： Spark DataFrame 支持广泛的数据源和数据接收器，包括 Hive、Avro、Parquet、ORC、JSON、JDBC 等。这种多功能性使得与不同数据格式和存储系统的轻松集成成为可能。
 
 **Spark SQL：** DataFrame 与 Spark SQL 无缝集成，允许用户对结构化数据执行 SQL 查询。这种集成增强了 Spark 对熟悉基于 SQL 的数据操作的人员的表现力和亲和力。
 
 **用户定义函数（UDF）：** DataFrame 支持创建和应用用户定义函数（UDF），允许开发者通过对 DataFrame 中的数据应用自定义操作来扩展 Spark 的功能。
 
-**Tungsten 执行引擎：** Spark 使用的 Tungsten 执行引擎增强了 DataFrame 操作的性能。它利用代码生成和内存管理技术来实现数据处理的大幅加速。
+Tungsten 执行引擎： Spark 使用的 Tungsten 执行引擎增强了 DataFrame 操作的性能。它利用代码生成和内存管理技术来实现数据处理的大幅加速。
 
-**Dataset：类型安全的扩展：** Dataset 是 DataFrame 的类型安全扩展，允许用户使用强类型数据结构。虽然 DataFrame 提供了方便的编程接口，但 Dataset 提供了额外的类型安全和编译时检查。
+Dataset：类型安全的扩展： Dataset 是 DataFrame 的类型安全扩展，允许用户使用强类型数据结构。虽然 DataFrame 提供了方便的编程接口，但 Dataset 提供了额外的类型安全和编译时检查。
 
 **机器学习集成：** Spark 的 MLlib 机器学习库与 DataFrame 无缝集成，使得机器学习算法能够应用于结构化数据。这种集成简化了端到端机器学习流水线的开发。（我们将在机器学习相关章节中详细介绍）。
 
@@ -302,7 +302,7 @@ Apache Spark 的 DataFrame 为分布式数据处理引入了更高层次的抽�
 | **易用性** | 更复杂的编程模型 | 更简单、更直观的 API |
 | **用例** | 非结构化数据、低级转换 | 结构化数据、SQL 查询、ETL 管道 |
 
-**表 5.2: RDD 与 DataFrame 的主要区别总结**
+表 5.2: RDD 与 DataFrame 的主要区别总结
 
 ### 共享变量
 
@@ -352,7 +352,7 @@ Apache Spark 的设计以其统一编程模型（Unified Programming Model）和
 
 统一编程模型的关键方面包括：
 
-**弹性分布式数据集（RDD）：** RDD 构成 Spark 编程模型的基础。它们代表不可变的、容错的分布式对象集合。RDD 支持粗粒度转换（如 map、filter）和操作（如 count、collect）。RDD 是低级构建块，提供细粒度控制和容错能力。
+弹性分布式数据集（RDD）： RDD 构成 Spark 编程模型的基础。它们代表不可变的、容错的分布式对象集合。RDD 支持粗粒度转换（如 map、filter）和操作（如 count、collect）。RDD 是低级构建块，提供细粒度控制和容错能力。
 
 **DataFrame：** DataFrame 在 Spark 演进后期引入，提供了 RDD 之上的更高级抽象。结构化和优化的 DataFrame 类似于关系表，并为处理分布式数据提供更具表现力的接口。利用 Catalyst 和 Tungsten 引擎，DataFrame 实现优化并提升性能。
 
@@ -362,10 +362,10 @@ Apache Spark 的设计以其统一编程模型（Unified Programming Model）和
 
 这些抽象层简化了跨多台机器或数据中心处理大规模数据所涉及的复杂性：
 
-**物理层（Physical Layer）：**
+物理层（Physical Layer）：
 物理层处理 Spark 任务的实际执行。Tungsten（Spark 的物理执行引擎）优化低级计算和存储的执行。它专注于内存计算、代码生成和高效内存管理。
 
-**逻辑层（Logical Layer / Catalyst）：**
+逻辑层（Logical Layer / Catalyst）：
 Catalyst 是 Spark 的查询优化引擎，位于逻辑层。它将高级查询计划转换为优化的物理计划。Catalyst 执行各种优化，包括谓词下推、常量折叠和过滤器下推，有助于提升性能。
 
 **优势与用例：**
@@ -374,7 +374,7 @@ Catalyst 是 Spark 的查询优化引擎，位于逻辑层。它将高级查询�
 - **性能优化：** 抽象层（特别是 Catalyst 和 Tungsten）为 Spark 的性能优化做出贡献。Catalyst 增强查询规划和优化，而 Tungsten 专注于高效执行，实现更快、更资源高效的处理。
 - **跨工作负载的多功能性：** 统一编程模型和抽象层使 Spark 能够在各种数据处理工作负载中表现卓越。从即席查询到迭代机器学习算法，Spark 的设计适应了广泛的使用场景。
 
-**示例：集成 RDD 和 DataFrame**
+示例：集成 RDD 和 DataFrame
 
 ```scala
 // 使用 RDD 转换
@@ -401,21 +401,21 @@ Apache Spark 的统一编程模型和抽象层为分布式数据处理的高效�
 
 Apache Spark 中作业的执行涉及一个系统性的步骤序列，高效地处理大规模数据。这个过程以各个组件之间的精心协调为特征，可以概括如下：
 
-**1. 作业提交（Job Submission）：** Spark 作业的启动始于用户应用程序的提交。该应用程序通常包含一个 Driver Program，它初始化 SparkContext，定义数据转换和操作，并提交任务以供执行。
+1. 作业提交（Job Submission）： Spark 作业的启动始于用户应用程序的提交。该应用程序通常包含一个 Driver Program，它初始化 SparkContext，定义数据转换和操作，并提交任务以供执行。
 
-**2. 任务划分（Task Division）：** Driver Program 将逻辑执行计划分解为独立的任务，每个任务代表特定的工作单元。这些任务设计用于并行执行，是 Spark 作业中最小的操作单元。
+2. 任务划分（Task Division）： Driver Program 将逻辑执行计划分解为独立的任务，每个任务代表特定的工作单元。这些任务设计用于并行执行，是 Spark 作业中最小的操作单元。
 
-**3. Stage 创建（Stage Creation）：** 任务根据依赖关系组织为 Stage。有向无环图（DAG）调度器促进 Stage 的创建，确保任务的最优并行执行，无需在 Stage 之间进行数据交换。
+3. Stage 创建（Stage Creation）： 任务根据依赖关系组织为 Stage。有向无环图（DAG）调度器促进 Stage 的创建，确保任务的最优并行执行，无需在 Stage 之间进行数据交换。
 
-**4. 任务分发（Task Distribution）：** Cluster Manager 负责在集群的 Worker 节点上分配 Executor。Executor 负责执行分配的任务。Driver Program 和 Cluster Manager 之间的通信确保 Executor 拥有高效执行任务所需的资源。
+4. 任务分发（Task Distribution）： Cluster Manager 负责在集群的 Worker 节点上分配 Executor。Executor 负责执行分配的任务。Driver Program 和 Cluster Manager 之间的通信确保 Executor 拥有高效执行任务所需的资源。
 
-**5. 数据处理（Data Processing）：** Executor 开始并行处理任务，从分布式存储中检索数据分区，应用指定的转换，并执行操作。弹性分布式数据集（RDD）作为核心数据抽象，在促进集群中并行数据处理方面发挥着关键作用。
+5. 数据处理（Data Processing）： Executor 开始并行处理任务，从分布式存储中检索数据分区，应用指定的转换，并执行操作。弹性分布式数据集（RDD）作为核心数据抽象，在促进集群中并行数据处理方面发挥着关键作用。
 
-**6. Shuffle 与数据交换（Shuffle and Data Exchange）：** 在需要 Shuffle 的操作中（如 groupByKey），Executor 之间发生数据交换。这个阶段涉及数据在分区和 Executor 之间的移动，以满足任务之间的依赖关系。
+6. Shuffle 与数据交换（Shuffle and Data Exchange）： 在需要 Shuffle 的操作中（如 groupByKey），Executor 之间发生数据交换。这个阶段涉及数据在分区和 Executor 之间的移动，以满足任务之间的依赖关系。
 
-**7. 结果收集（Result Collection）：** 任务完成后，Driver Program 收集并聚合结果。如果 Spark 应用程序包含需要将数据返回给用户的操作（如 collect 或 save），则在此阶段整合结果。
+7. 结果收集（Result Collection）： 任务完成后，Driver Program 收集并聚合结果。如果 Spark 应用程序包含需要将数据返回给用户的操作（如 collect 或 save），则在此阶段整合结果。
 
-**8. 作业完成（Job Completion）：** 当所有 Stage 和任务成功执行后，Spark 作业结束。Driver Program 监控任务进度，收集最终输出，或报告任何错误。Cluster Manager 释放已分配的资源，结束 Spark 应用程序。
+8. 作业完成（Job Completion）： 当所有 Stage 和任务成功执行后，Spark 作业结束。Driver Program 监控任务进度，收集最终输出，或报告任何错误。Cluster Manager 释放已分配的资源，结束 Spark 应用程序。
 
 这种对 Spark 作业执行过程的描述强调了框架在分布式数据处理中的效率，突出了并行性、容错性和最优资源利用。
 
@@ -436,10 +436,10 @@ Spark 可以高效地处理和加工大规模数据：
 
 让我们看看 Spark 的速度如何助力大数据处理：
 
-- **内存计算（In-Memory Processing）：** Spark 的一个关键特性是能够执行内存计算。通过在内存中缓存中间数据，Spark 减少了反复从磁盘读取和写入的需求，显著提高了数据处理任务的速度。
-- **惰性计算（Lazy Evaluation）：** Spark 采用惰性计算，意味着对数据的转换不会立即执行。相反，Spark 构建逻辑执行计划并在触发实际计算之前对其进行优化。这种方法最大限度地减少了不必要的计算，有助于提升整体速度。
-- **Tungsten 执行引擎：** Spark 的 Tungsten 执行引擎为速度而设计。它采用代码生成和二进制处理等技术，使计算更加高效。Tungsten 对内存计算的关注进一步加快了 Spark 的性能。
-- **通过 Catalyst 优化：** Catalyst（Spark 的查询优化引擎）优化逻辑和物理查询计划。这种优化通过根据数据结构和要执行的操作选择最高效的执行路径，提升了 Spark 应用程序的执行速度。
+- 内存计算（In-Memory Processing）： Spark 的一个关键特性是能够执行内存计算。通过在内存中缓存中间数据，Spark 减少了反复从磁盘读取和写入的需求，显著提高了数据处理任务的速度。
+- 惰性计算（Lazy Evaluation）： Spark 采用惰性计算，意味着对数据的转换不会立即执行。相反，Spark 构建逻辑执行计划并在触发实际计算之前对其进行优化。这种方法最大限度地减少了不必要的计算，有助于提升整体速度。
+- Tungsten 执行引擎： Spark 的 Tungsten 执行引擎为速度而设计。它采用代码生成和二进制处理等技术，使计算更加高效。Tungsten 对内存计算的关注进一步加快了 Spark 的性能。
+- 通过 Catalyst 优化： Catalyst（Spark 的查询优化引擎）优化逻辑和物理查询计划。这种优化通过根据数据结构和要执行的操作选择最高效的执行路径，提升了 Spark 应用程序的执行速度。
 
 #### 整体影响
 
@@ -453,7 +453,7 @@ Spark 可以高效地处理和加工大规模数据：
 
 ### Spark on YARN：集群模式与客户端模式
 
-Apache Spark 与 Apache Hadoop YARN（Yet Another Resource Negotiator）的集成为分布式数据处理提供了强大的框架。Spark 应用程序可以以**集群模式（Cluster Mode）** 或**客户端模式（Client Mode）** 部署在 YARN 集群上，每种模式都满足特定的用例和需求。
+Apache Spark 与 Apache Hadoop YARN（Yet Another Resource Negotiator）的集成为分布式数据处理提供了强大的框架。Spark 应用程序可以以集群模式（Cluster Mode） 或客户端模式（Client Mode） 部署在 YARN 集群上，每种模式都满足特定的用例和需求。
 
 #### 集群模式：高效资源利用
 
@@ -491,19 +491,19 @@ Apache Spark 是一个强大的多功能数据处理框架，在更广泛的 Had
 
 ![[Pasted image 20260517220400.png]]
 
-**图 5.3: Spark 在 Hadoop 技术栈中的定位**
+图 5.3: Spark 在 Hadoop 技术栈中的定位
 
 **补充工具：** Spark 通常被定位为 Hadoop 生态系统中的补充工具。它不取代 Hadoop；而是与 Hadoop 组件并肩工作，以增强和加速某些数据处理任务。
 
 **数据处理引擎：** Apache Spark 作为高性能数据处理引擎，能够处理批处理、交互式查询、流分析和机器学习工作负载。它可以处理来自各种数据源的数据，包括 Hadoop 分布式文件系统（HDFS）、HBase 等。
 
-**MapReduce 的替代方案：** Spark 的主要角色之一是作为 MapReduce（Hadoop 生态系统中的传统处理引擎）的替代方案。Spark 的内存计算和 DAG（有向无环图）执行模型通常比 MapReduce 产生更快、更具表现力的数据处理工作流。
+MapReduce 的替代方案： Spark 的主要角色之一是作为 MapReduce（Hadoop 生态系统中的传统处理引擎）的替代方案。Spark 的内存计算和 DAG（有向无环图）执行模型通常比 MapReduce 产生更快、更具表现力的数据处理工作流。
 
 **与 HDFS 的兼容性：** Spark 与 HDFS（Hadoop 生态系统中的分布式存储系统）无缝集成。它可以直接从 HDFS 读取数据以及向 HDFS 写入数据，使其成为已经利用 Hadoop 分布式文件系统的组织的便利选择。
 
 **与 YARN 的集成：** Spark 可以在 YARN（Yet Another Resource Negotiator，Hadoop 生态系统中的资源管理器）上运行。这种集成允许 Spark 在多租户环境中与其他 Hadoop 应用程序高效共享资源。
 
-**利用 Hadoop 组件：** 虽然 Spark 不直接利用 Hadoop MapReduce 等组件，但它可以利用其他 Hadoop 生态系统工具，如 Hive、Pig 和 HBase。例如，Spark 与 Hive 的兼容性允许用户在 Hive 表上执行 Spark SQL 查询。
+利用 Hadoop 组件： 虽然 Spark 不直接利用 Hadoop MapReduce 等组件，但它可以利用其他 Hadoop 生态系统工具，如 Hive、Pig 和 HBase。例如，Spark 与 Hive 的兼容性允许用户在 Hive 表上执行 Spark SQL 查询。
 
 **统一数据处理框架：** Spark 通常被视为超越传统 MapReduce 能力的统一数据处理框架。它支持多样化的工作负载，包括批处理、交互式查询、流处理和机器学习，使其成为满足各种数据处理需求的多功能选择。
 
@@ -519,7 +519,7 @@ Apache Spark 是一个强大的多功能数据处理框架，在更广泛的 Had
 
 让我们开始安装：
 
-**步骤 1：下载并解压 Spark tar 包**
+步骤 1：下载并解压 Spark tar 包
 
 在本节中，我们将使用以下版本的 Hadoop 和 Spark：
 
@@ -532,7 +532,7 @@ Apache Spark 是一个强大的多功能数据处理框架，在更广泛的 Had
 
 https://dlcdn.apache.org/spark/spark-3.5.0/spark-3.5.0-bin-hadoop3.tgz
 
-**步骤 2：更新 Dockerfile 和脚本来设置 Spark**
+步骤 2：更新 Dockerfile 和脚本来设置 Spark
 
 我们将更新 Dockerfile 和 bootstrap.sh 脚本来解压 tar 包并设置环境变量。
 
@@ -638,7 +638,7 @@ EXPOSE 9866
 EXPOSE 3306
 ```
 
-**步骤 3：启动 Docker 容器，启动 Spark，并验证设置**
+步骤 3：启动 Docker 容器，启动 Spark，并验证设置
 
 克隆本书的 GitHub 仓库，导航到第 5 章。
 
@@ -664,7 +664,7 @@ docker run --rm -t --name analytics-with-hadoop-spark --hostname localhost \
 docker exec -it analytics-with-hadoop-spark "/bin/bash"
 ```
 
-**步骤 4：启动 spark-shell 并验证设置**
+步骤 4：启动 spark-shell 并验证设置
 
 让我们启动 spark-shell 并验证设置。
 
@@ -735,7 +735,7 @@ val df = spark.read.json("/spark/examples/src/main/resources/people.json")
 
 从 JSON 数据推断的 Schema 会自动应用于 DataFrame。
 
-**显示 DataFrame：**
+显示 DataFrame：
 
 ```scala
 df.show()
@@ -766,7 +766,7 @@ Apache Spark 提供多种编程语言的 API，使开发者能够交互和构建
 
 - **Scala：** Spark 的原生语言，提供最丰富的 API 和对新功能的最早访问。可以使用 `spark-shell` 命令启动。
 - **Java：** 功能齐全的 API，与 Scala 类似，使 Spark 对 Java 开发者可用。
-- **Python（PySpark）：** Python 开发者可以利用 PySpark，它通过 Python API 暴露 Spark 功能。PySpark 以其简洁的语法和易用性而受欢迎。
+- Python（PySpark）： Python 开发者可以利用 PySpark，它通过 Python API 暴露 Spark 功能。PySpark 以其简洁的语法和易用性而受欢迎。
 - **R（SparkR）：** SparkR 允许 R 开发者与 Spark 交互，将 R 的统计计算能力与 Spark 的分布式处理相结合。
 - **SQL：** 使用 `spark-sql` 命令启动。
 
@@ -813,7 +813,7 @@ object SparkAppExample {
 
 Spark 为各种编程语言提供交互式 Shell，包括 Scala（spark-shell）、Python（pyspark）和 R（sparkR）。这些 Shell 允许用户在 REPL（Read-Eval-Print Loop）环境中交互式地探索和分析数据。
 
-**示例（Scala spark-shell）：**
+示例（Scala spark-shell）：
 
 ```scala
 // 启动 spark-shell
@@ -867,37 +867,37 @@ scala> df1.show()
 
 ![[Pasted image 20260517220423.png]]
 
-**图 5.4: Spark UI 中的 Overview 标签页**
+图 5.4: Spark UI 中的 Overview 标签页
 
-**概览（Overview）标签页** 提供 Spark 应用程序的高级别摘要，包括应用程序的一般信息，如应用程序 ID、持续时间和完成状态。
+概览（Overview）标签页 提供 Spark 应用程序的高级别摘要，包括应用程序的一般信息，如应用程序 ID、持续时间和完成状态。
 
 ![[Pasted image 20260517220434.png]]
 
-**图 5.5: Spark Jobs/Stages 标签页**
+图 5.5: Spark Jobs/Stages 标签页
 
-**Jobs 和 Stages 标签页** 提供 Spark 作业和 Stage 的详细洞察。用户可以检查有向无环图（DAG）的可视化，跟踪每个 Stage 的进度，并识别任何瓶颈或延迟。
+Jobs 和 Stages 标签页 提供 Spark 作业和 Stage 的详细洞察。用户可以检查有向无环图（DAG）的可视化，跟踪每个 Stage 的进度，并识别任何瓶颈或延迟。
 
-**Executors 和 Tasks：** Executors 标签页提供关于分配给 Executor 的资源信息，包括内存和 CPU 使用情况。用户可以监控各个 Executor 的健康状况和性能，并查看每个 Executor 上运行的任务分解。
+Executors 和 Tasks： Executors 标签页提供关于分配给 Executor 的资源信息，包括内存和 CPU 使用情况。用户可以监控各个 Executor 的健康状况和性能，并查看每个 Executor 上运行的任务分解。
 
 **Storage 标签页** 显示关于缓存在内存或磁盘上的弹性分布式数据集（RDD）的信息。用户可以分析缓存 RDD 的大小、存储级别和其他详细信息。
 
-**Environment 标签页** 提供 Spark 应用程序配置、运行时环境和系统属性的详细视图。这对于诊断配置问题和理解运行时环境很有价值。
+Environment 标签页 提供 Spark 应用程序配置、运行时环境和系统属性的详细视图。这对于诊断配置问题和理解运行时环境很有价值。
 
-**SQL 和 Streaming 标签页** 对于 Spark SQL 应用程序，额外的标签页分别提供对 SQL 查询和流查询执行情况的洞察。
+SQL 和 Streaming 标签页 对于 Spark SQL 应用程序，额外的标签页分别提供对 SQL 查询和流查询执行情况的洞察。
 
 ![[Pasted image 20260517220449.png]]
 
-**图 5.6: SQL/Dataframe/Query Plan 标签页**
+图 5.6: SQL/Dataframe/Query Plan 标签页
 
-**Event Timeline 标签页** 呈现 Spark 应用程序执行期间重要事件的时间线，包括作业和 Stage 完成、资源分配变更等。
+Event Timeline 标签页 呈现 Spark 应用程序执行期间重要事件的时间线，包括作业和 Stage 完成、资源分配变更等。
 
 **诊断和日志记录：** Spark UI 包含指向事件日志和诊断信息的链接，有助于故障排除和调试。日志信息对于识别错误、异常或意外行为至关重要。
 
 **实时更新：** Spark UI 提供实时更新，允许用户实时监控应用程序的进度。这对于观察长时间运行的 Spark 作业或流应用程序的行为特别有用。
 
-**资源分配和 Executor 可视化：** Executors 标签页上的可视化提供 Executor 资源使用情况的图形表示，有助于快速识别资源瓶颈或不平衡。
+资源分配和 Executor 可视化： Executors 标签页上的可视化提供 Executor 资源使用情况的图形表示，有助于快速识别资源瓶颈或不平衡。
 
-**任务指标和 Shuffle 指标：** UI 提供与各个任务相关的详细指标，包括任务持续时间、输入/输出大小等。Shuffle 指标提供数据 Shuffle 的洞察，帮助优化 groupByKey 和 reduceByKey 等操作的性能。
+任务指标和 Shuffle 指标： UI 提供与各个任务相关的详细指标，包括任务持续时间、输入/输出大小等。Shuffle 指标提供数据 Shuffle 的洞察，帮助优化 groupByKey 和 reduceByKey 等操作的性能。
 
 利用 Spark UI 对于优化性能、诊断问题以及全面了解 Spark 应用程序行为至关重要。在开发和生产阶段定期监控 Spark UI 可实现高效的性能调优，并确保 Spark 工作流的顺畅执行。
 
@@ -908,28 +908,28 @@ Apache Spark 中的 DataFrame API 为处理结构化和半结构化数据提供�
 | 操作 | 说明 | 示例用法（Scala） |
 |------|------|-------------------|
 | **select** | 从 DataFrame 中选择特定列 | `df.select("name", "age")` |
-| **filter / where** | 根据条件筛选行 | `df.filter(col("age") > 25)` 或 `df.where("age > 25")` |
+| filter / where | 根据条件筛选行 | `df.filter(col("age") > 25)` 或 `df.where("age > 25")` |
 | **groupBy** | 按指定列分组 | `df.groupBy("department").count()` |
 | **agg** | 执行聚合操作 | `df.agg(sum("salary"), avg("age"))` |
-| **orderBy / sort** | 按指定列排序 | `df.orderBy(col("age").desc)` |
+| orderBy / sort | 按指定列排序 | `df.orderBy(col("age").desc)` |
 | **join** | 将两个 DataFrame 连接 | `df1.join(df2, "id")` |
 | **withColumn** | 添加或替换列 | `df.withColumn("age2", col("age") * 2)` |
-| **withColumnRenamed** | 重命名列 | `df.withColumnRenamed("oldName", "newName")` |
+| withColumnRenamed | 重命名列 | `df.withColumnRenamed("oldName", "newName")` |
 | **drop** | 删除列 | `df.drop("unnecessaryColumn")` |
 | **distinct** | 返回去重后的行 | `df.distinct()` |
-| **dropDuplicates** | 删除指定列的重复行 | `df.dropDuplicates("name")` |
+| dropDuplicates | 删除指定列的重复行 | `df.dropDuplicates("name")` |
 | **limit** | 返回前 N 行 | `df.limit(100)` |
-| **union / unionAll** | 合并两个 DataFrame | `df1.union(df2)` |
-| **na.fill** | 填充空值 | `df.na.fill(0)` |
-| **na.drop** | 删除包含空值的行 | `df.na.drop()` |
+| union / unionAll | 合并两个 DataFrame | `df1.union(df2)` |
+| na.fill | 填充空值 | `df.na.fill(0)` |
+| na.drop | 删除包含空值的行 | `df.na.drop()` |
 | **sample** | 随机抽样 | `df.sample(0.1)` |
 | **describe** | 计算列的统计摘要 | `df.describe("age", "salary")` |
 | **alias** | 为 DataFrame 设置别名 | `df.alias("a")` |
-| **cache / persist** | 缓存 DataFrame 到内存 | `df.cache()` |
+| cache / persist | 缓存 DataFrame 到内存 | `df.cache()` |
 | **printSchema** | 打印 DataFrame 的 Schema | `df.printSchema()` |
 | **show** | 显示前 N 行 | `df.show(20)` |
 
-**表 5.3: Apache Spark 中的 DataFrame 操作**
+表 5.3: Apache Spark 中的 DataFrame 操作
 
 这些只是 Spark 中众多 DataFrame API 的一些示例。DataFrame API 为 ETL（Extract, Transform, Load）流程、数据探索和分析提供了丰富的操作集。这些 API 可用于多种编程语言，包括 Scala、Java、Python（PySpark）和 R（SparkR）。
 
@@ -947,7 +947,7 @@ Apache Spark 中的 DataFrame API 为处理结构化和半结构化数据提供�
 
 有两种类型的转换：
 
-**窄依赖转换（Narrow Transformations）**
+窄依赖转换（Narrow Transformations）
 
 在窄依赖转换中，计算单个分区中记录所需的所有元素都位于父 RDD 的单个分区中。这些转换不需要数据通过网络 Shuffle。
 
@@ -971,7 +971,7 @@ rdd.filter(lambda x: x % 2 == 0)
 rdd.union(other_rdd)
 ```
 
-**宽依赖转换（Wide Transformations）**
+宽依赖转换（Wide Transformations）
 
 在宽依赖转换中，计算单个分区中记录所需的元素可能存在于父 RDD 的多个分区中。这些转换涉及数据通过网络 Shuffle，并在不同的 Stage 之间分割。
 
@@ -1042,26 +1042,26 @@ rdd.reduce(lambda x, y: x + y)
 |------|------|------|
 | **map(func)** | 转换（窄） | 对每个元素应用函数，返回新 RDD |
 | **filter(func)** | 转换（窄） | 返回满足条件的元素 |
-| **flatMap(func)** | 转换（窄） | 类似 map，但每个输入项可以映射到 0 个或多个输出项 |
-| **mapPartitions(func)** | 转换（窄） | 类似 map，但在每个分区上运行 |
-| **union(otherRDD)** | 转换（窄） | 返回两个 RDD 的并集 |
+| flatMap(func) | 转换（窄） | 类似 map，但每个输入项可以映射到 0 个或多个输出项 |
+| mapPartitions(func) | 转换（窄） | 类似 map，但在每个分区上运行 |
+| union(otherRDD) | 转换（窄） | 返回两个 RDD 的并集 |
 | **distinct()** | 转换（宽） | 返回去重后的 RDD |
 | **groupByKey()** | 转换（宽） | 按键分组 |
-| **reduceByKey(func)** | 转换（宽） | 按 Key 聚合值 |
+| reduceByKey(func) | 转换（宽） | 按 Key 聚合值 |
 | **sortByKey()** | 转换（宽） | 按 Key 排序 |
-| **join(otherRDD)** | 转换（宽） | 按 Key 连接两个 RDD |
+| join(otherRDD) | 转换（宽） | 按 Key 连接两个 RDD |
 | **coalesce(n)** | 转换（窄） | 减少分区数 |
-| **repartition(n)** | 转换（宽） | 重新分区，会触发 Shuffle |
+| repartition(n) | 转换（宽） | 重新分区，会触发 Shuffle |
 | **collect()** | 操作 | 返回所有元素到 Driver |
 | **count()** | 操作 | 返回元素数量 |
 | **first()** | 操作 | 返回第一个元素 |
 | **take(n)** | 操作 | 返回前 n 个元素 |
 | **reduce(func)** | 操作 | 使用函数聚合元素 |
-| **foreach(func)** | 操作 | 对每个元素执行函数 |
-| **saveAsTextFile(path)** | 操作 | 将 RDD 保存为文本文件 |
+| foreach(func) | 操作 | 对每个元素执行函数 |
+| saveAsTextFile(path) | 操作 | 将 RDD 保存为文本文件 |
 | **countByKey()** | 操作 | 返回每个 Key 的计数 |
 
-**表 5.4: Apache Spark 中重要的 RDD 操作**
+表 5.4: Apache Spark 中重要的 RDD 操作
 
 这些只是 Apache Spark 中众多 RDD 操作的一些示例。RDD 为分布式数据处理提供了灵活且强大的 API，使其成为 Spark 应用程序的基础概念。
 
@@ -1069,35 +1069,35 @@ rdd.reduce(lambda x, y: x + y)
 
 优化 Apache Spark 应用程序的性能对于高效处理大规模数据集至关重要。性能调优涉及微调各种配置、利用 Spark 提供的优化以及采用最佳实践。以下是 Apache Spark 性能调优的关键考虑因素和策略：
 
-**集群配置（Cluster Configuration）：** 根据应用程序的具体需求调整 Spark 集群配置。考虑因素包括 Executor 实例数、每个 Executor 的内存分配以及整体集群规模。
+集群配置（Cluster Configuration）： 根据应用程序的具体需求调整 Spark 集群配置。考虑因素包括 Executor 实例数、每个 Executor 的内存分配以及整体集群规模。
 
-**Executor 内存管理（Executor Memory Management）：** 通过在存储（缓存）、执行和开销之间平衡内存分配来优化 Executor 内存设置。确保有足够的内存用于处理任务和缓存频繁访问的数据。
+Executor 内存管理（Executor Memory Management）： 通过在存储（缓存）、执行和开销之间平衡内存分配来优化 Executor 内存设置。确保有足够的内存用于处理任务和缓存频繁访问的数据。
 
-**缓存和持久化（Caching and Persistence）：** 合理利用 Spark 的缓存和持久化机制。在内存中缓存常用数据集可以显著提高迭代算法和重复查询的性能。
+缓存和持久化（Caching and Persistence）： 合理利用 Spark 的缓存和持久化机制。在内存中缓存常用数据集可以显著提高迭代算法和重复查询的性能。
 
-**数据序列化（Data Serialization）：** 选择适当的数据序列化格式以减少节点间传输的数据量。考虑使用更高效的序列化格式，如 Kryo，特别是在处理复杂数据结构时。
+数据序列化（Data Serialization）： 选择适当的数据序列化格式以减少节点间传输的数据量。考虑使用更高效的序列化格式，如 Kryo，特别是在处理复杂数据结构时。
 
-**广播变量（Broadcast Variables）：** 使用广播变量在集群中的所有节点上高效共享只读数据。这在处理大型查找表或参考数据时特别有用。
+广播变量（Broadcast Variables）： 使用广播变量在集群中的所有节点上高效共享只读数据。这在处理大型查找表或参考数据时特别有用。
 
-**分区（Partitioning）：** 根据数据特征和可用资源，仔细选择 RDD 和 DataFrame 的分区数。最优的分区数确保更好的并行性和资源利用率。
+分区（Partitioning）： 根据数据特征和可用资源，仔细选择 RDD 和 DataFrame 的分区数。最优的分区数确保更好的并行性和资源利用率。
 
-**Shuffle 调优（Shuffle Tuning）：** Shuffle 涉及跨集群重新分布数据，但可能是性能密集型操作。调优与 Shuffle 相关的参数（如 `spark.sql.shuffle.partitions` 和 `spark.shuffle.compress`）以优化 Shuffle 过程。
+Shuffle 调优（Shuffle Tuning）： Shuffle 涉及跨集群重新分布数据，但可能是性能密集型操作。调优与 Shuffle 相关的参数（如 `spark.sql.shuffle.partitions` 和 `spark.shuffle.compress`）以优化 Shuffle 过程。
 
-**数据倾斜处理（Data Skew Handling）：** 通过识别倾斜 Key 并应用策略（如 Salting、Bucketing 或自定义分区）来解决数据倾斜问题，以均匀分布工作负载。
+数据倾斜处理（Data Skew Handling）： 通过识别倾斜 Key 并应用策略（如 Salting、Bucketing 或自定义分区）来解决数据倾斜问题，以均匀分布工作负载。
 
-**动态分配（Dynamic Allocation）：** 启用动态分配，允许 Spark 根据工作负载动态调整 Executor 数量。这有助于高效利用资源并减少空闲时间。
+动态分配（Dynamic Allocation）： 启用动态分配，允许 Spark 根据工作负载动态调整 Executor 数量。这有助于高效利用资源并减少空闲时间。
 
-**广播哈希连接（Broadcast Hash Join）：** 对于较小的数据集，选择广播哈希连接以避免 Shuffle。当其中一个 DataFrame 可以放入所有节点的内存时，这是一个有效的策略。
+广播哈希连接（Broadcast Hash Join）： 对于较小的数据集，选择广播哈希连接以避免 Shuffle。当其中一个 DataFrame 可以放入所有节点的内存时，这是一个有效的策略。
 
-**列裁剪和谓词下推（Column Pruning and Predicate Pushdown）：** 利用 Spark 的 Catalyst 优化器执行列裁剪和谓词下推，减少从存储读取和处理的数据量。
+列裁剪和谓词下推（Column Pruning and Predicate Pushdown）： 利用 Spark 的 Catalyst 优化器执行列裁剪和谓词下推，减少从存储读取和处理的数据量。
 
-**Tungsten 执行引擎：** 利用 Spark 1.6 中引入的 Tungsten 执行引擎进行改进的代码生成和内存管理。Tungsten 可以为某些工作负载提供显著的性能优势。
+Tungsten 执行引擎： 利用 Spark 1.6 中引入的 Tungsten 执行引擎进行改进的代码生成和内存管理。Tungsten 可以为某些工作负载提供显著的性能优势。
 
-**自适应查询执行（Adaptive Query Execution）：** Spark 3.0 及后续版本使用自适应查询执行，根据运行时统计信息动态调整执行计划，提高查询效率。
+自适应查询执行（Adaptive Query Execution）： Spark 3.0 及后续版本使用自适应查询执行，根据运行时统计信息动态调整执行计划，提高查询效率。
 
-**监控和分析（Monitoring and Profiling）：** 使用 Spark UI、指标和日志等工具定期监控 Spark 应用程序。分析工具有助于识别瓶颈和改进领域。
+监控和分析（Monitoring and Profiling）： 使用 Spark UI、指标和日志等工具定期监控 Spark 应用程序。分析工具有助于识别瓶颈和改进领域。
 
-**硬件考虑（Hardware Considerations）：** 考虑底层硬件和基础设施。确保集群有足够的 CPU、内存和网络资源来高效处理工作负载。
+硬件考虑（Hardware Considerations）： 考虑底层硬件和基础设施。确保集群有足够的 CPU、内存和网络资源来高效处理工作负载。
 
 通过仔细考虑这些性能调优策略并持续监控和分析 Spark 应用程序，开发者和管理员可以优化其 Spark 工作流的性能，实现更快、更高效的数据处理。
 
@@ -1117,7 +1117,7 @@ val df = spark.read.option("header", true).csv("/GHCND_sample_csv.csv")
 
 您正在从 CSV 文件中读取天气数据到一个 DataFrame `df` 中。`option("header", true)` 表示 CSV 文件的第一行包含列标题。
 
-**步骤 2：打印 Schema**
+步骤 2：打印 Schema
 
 ```scala
 df.printSchema
@@ -1209,35 +1209,35 @@ df.where("TMAX<-100 and TMIN>-222").show
 
 ## 本章自测
 
-**1. 以下哪项是 Apache Spark 中 RDD 的特征？**
+1. 以下哪项是 Apache Spark 中 RDD 的特征？
 
 A. 可变且不具有容错性
 B. 不可变且具有容错性
 C. 不可变但不具有容错性
 D. 可变且具有容错性
 
-**2. 在 Apache Spark 中，以下哪种操作会触发实际计算？**
+2. 在 Apache Spark 中，以下哪种操作会触发实际计算？
 
 A. map()
 B. filter()
 C. collect()
 D. groupByKey()
 
-**3. Spark 中 Catalyst 优化器的主要功能是什么？**
+3. Spark 中 Catalyst 优化器的主要功能是什么？
 
 A. 管理集群资源
 B. 优化查询执行计划
 C. 处理数据序列化
 D. 管理内存分配
 
-**4. 在 Spark on YARN 中，哪种部署模式将 Driver 运行在客户端机器上？**
+4. 在 Spark on YARN 中，哪种部署模式将 Driver 运行在客户端机器上？
 
 A. Cluster 模式
 B. Standalone 模式
 C. Client 模式
 D. Local 模式
 
-**5. Apache Spark 中的 DataFrame 与 RDD 相比，以下哪项是主要优势？**
+5. Apache Spark 中的 DataFrame 与 RDD 相比，以下哪项是主要优势？
 
 A. 更低的抽象级别
 B. 通过 Catalyst 优化器的自动优化
@@ -1254,6 +1254,6 @@ D. 只能使用 Scala 编程
 
 3. **B** — Catalyst 优化器是 Spark 的查询优化引擎，负责优化 Spark SQL 和 DataFrame 操作的逻辑和物理执行计划，应用谓词下推、常量折叠等优化。
 
-4. **C** — 在 Client 模式下，Spark Driver 运行在提交应用程序的客户端机器上（YARN 集群外部），便于调试和监控。
+4. C — 在 Client 模式下，Spark Driver 运行在提交应用程序的客户端机器上（YARN 集群外部），便于调试和监控。
 
-5. **B** — DataFrame 受益于 Catalyst 优化器的自动查询优化（如谓词下推、列裁剪等），而 RDD 没有内置的自动优化机制，需要手动优化。
+5. B — DataFrame 受益于 Catalyst 优化器的自动查询优化（如谓词下推、列裁剪等），而 RDD 没有内置的自动优化机制，需要手动优化。

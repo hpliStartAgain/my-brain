@@ -40,7 +40,7 @@ src
     └── module-info.java
 ```
 
-**com.house.brickhouse 的 module-info.java：**
+com.house.brickhouse 的 module-info.java：
 
 ```java
 module com.house.brickhouse {
@@ -49,7 +49,7 @@ module com.house.brickhouse {
 }
 ```
 
-**com/house/brickhouse/House1.java：**
+com/house/brickhouse/House1.java：
 
 ```java
 package com.house.brickhouse;
@@ -61,7 +61,7 @@ public class House1 {
 }
 ```
 
-**com/house/brickhouse/House2.java：**
+com/house/brickhouse/House2.java：
 
 ```java
 package com.house.brickhouse;
@@ -85,7 +85,7 @@ src
     └── module-info.java
 ```
 
-**com.house.bricks 的 module-info.java：**
+com.house.bricks 的 module-info.java：
 
 ```java
 module com.house.bricks {
@@ -93,7 +93,7 @@ module com.house.bricks {
 }
 ```
 
-**com/house/bricks/Story.java：**
+com/house/bricks/Story.java：
 
 ```java
 package com.house.bricks;
@@ -157,7 +157,7 @@ src
     └── module-info.java
 ```
 
-**com.house.bricktypes 的 module-info.java：**
+com.house.bricktypes 的 module-info.java：
 
 ```java
 module com.house.bricktypes {
@@ -167,7 +167,7 @@ module com.house.bricktypes {
 
 `ClayBrick.java` 和 `ConcreteBrick.java` 类将定义各自砖块类型的属性和方法。
 
-**ClayBrick.java：**
+ClayBrick.java：
 
 ```java
 package com.house.bricktypes;
@@ -178,7 +178,7 @@ public class ClayBrick {
 }
 ```
 
-**ConcreteBrick.java：**
+ConcreteBrick.java：
 
 ```java
 package com.house.bricktypes;
@@ -201,7 +201,7 @@ module com.house.brickhouse {
 
 我们修改 `House1.java` 和 `House2.java` 文件以使用新的砖块类型。
 
-**House1.java：**
+House1.java：
 
 ```java
 package com.house.brickhouse;
@@ -216,7 +216,7 @@ public class House1 {
 }
 ```
 
-**House2.java：**
+House2.java：
 
 ```java
 package com.house.brickhouse;
@@ -269,7 +269,7 @@ $ javac --module-path mods -d mods/com.house.brickhouse src/com.house.brickhouse
 
 现在让我们用类图来可视化这些关系。图 3.1 包含了新模块 `com.house.bricktypes`，箭头表示"使用"关系。`House1` 使用 `Story` 和 `ClayBrick`，而 `House2` 使用 `Story` 和 `ConcreteBrick`。因此，`House1` 和 `House2` 的实例将包含对 `Story` 实例以及 `ClayBrick` 或 `ConcreteBrick` 实例的引用。它们使用这些引用来与 `Story`、`ClayBrick` 和 `ConcreteBrick` 类的方法和属性进行交互。更多细节如下：
 
-- **House1 和 House2**：这两个类代表两种不同类型的房屋。两个类都具有以下属性：
+- House1 和 House2：这两个类代表两种不同类型的房屋。两个类都具有以下属性：
   - `name`：一个字符串，表示房屋的名称。
   - `levels`：一个整数，表示房屋的楼层数。
   - `story`：一个 `Story` 类实例，表示房屋的一层。
@@ -280,10 +280,11 @@ $ javac --module-path mods -d mods/com.house.brickhouse src/com.house.brickhouse
   - `bricksPerSquareMeter`：一个整数，表示该楼层每平方米的砖块数。
   - `count(int level, int bricksPerSquareMeter)`：一个方法，计算给定楼层和每平方米砖块数所需的总砖块数。
 
-- **ClayBrick 和 ConcreteBrick**：这两个类代表两种不同类型的砖块。两个类都具有以下属性：
+- ClayBrick 和 ConcreteBrick：这两个类代表两种不同类型的砖块。两个类都具有以下属性：
   - `getBricksPerSquareMeter()`：一个静态方法，返回每平方米的砖块数量。房屋调用此方法以获取 `Story` 类计算所需的值。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 classDiagram
     class House1 {
         -String name
@@ -326,13 +327,14 @@ classDiagram
   - 选择砖块类型
 
 - **砖房建造系统**：该系统帮助房主完成建造过程。它提供以下用例：
-  - **计算 House 1 的砖块数量**：该用例计算 House 1 所需的砖块数量。它与黏土砖和混凝土砖系统交互以获取必要数据。
-  - **计算 House 2 的砖块数量**：该用例计算 House 2 所需的砖块数量。它也与黏土砖和混凝土砖系统交互以获取必要数据。
+  - 计算 House 1 的砖块数量：该用例计算 House 1 所需的砖块数量。它与黏土砖和混凝土砖系统交互以获取必要数据。
+  - 计算 House 2 的砖块数量：该用例计算 House 2 所需的砖块数量。它也与黏土砖和混凝土砖系统交互以获取必要数据。
   - **选择砖块类型**：该用例允许房主选择建造所用的砖块类型。
 
 - **黏土砖和混凝土砖**：这些系统向砖房建造系统提供计算建造房屋所需砖块数量所需的数据（例如尺寸、成本）。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Actor[房主] --> UC1[计算 House 1 的砖块数量]
     Actor --> UC2[计算 House 2 的砖块数量]
@@ -440,6 +442,7 @@ public class Builder {
 然后，构建者可以使用 `ServiceLoader` API 来发现并实例化由 `com.example.bricksprovider` 模块提供的 `BrickHouse` 实现。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     subgraph builderModule [com.example.builder]
         Builder[Builder.java]
@@ -494,6 +497,7 @@ flowchart LR
   - **添加更多服务提供者**：服务提供者可以使用模块化 JDK 为服务添加更多提供者，增强系统的模块化和可扩展性。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     Consumer[服务消费者] --> Discover[发现服务实现]
     Consumer --> Instantiate[实例化服务实现]
@@ -530,6 +534,7 @@ Java 的向后兼容性是其主要特性之一。这种兼容性确保了当新
 为了解决此类情况，JPMS 提供了 `ModuleLayer` 特性，允许以隔离的方式将模块子图安装到模块系统中。当冲突库的不同版本被放置到不同的层中时，两个版本都可以被 JPMS 加载。虽然没有直接的方法从父层访问子层的模块，但可以通过在子层模块中实现服务提供者来实现间接访问，父层模块可以随后使用该服务提供者。（更多细节请参见前面关于"使用 JDK 17 实现模块化服务"的讨论。）
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     App[应用] --> Foo[Foo 库]
     App --> Bar[Bar 库]
@@ -542,6 +547,7 @@ flowchart LR
 > ▲ 上图根据原文 Figure 3.5 标题和上下文推测绘制，原文为英文截图
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TD
     JPMS[JPMS 可靠配置] --> Detect[检测拆分包]
     Detect --> Reject[禁止在类路径上共存多个版本]
@@ -585,6 +591,7 @@ ModuleLayer layer = parent.defineModulesWithOneLoader(cf, scl);
 - **第 5 行**：使用解析后的配置创建一个新层，使用一个以系统类加载器为父加载器的单一类加载器。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart LR
     subgraph Dir1[目录 1]
         Lib1[库 版本 1]
@@ -604,6 +611,7 @@ flowchart LR
 > ▲ 上图根据原文 Figure 3.7 标题和上下文推测绘制，原文为英文截图
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TD
     subgraph 层组合
         V1B[house ver1.b<br/>第 1 层 + 基础实现]
@@ -672,6 +680,7 @@ module com.codekaram.provider {
 - `com.codekaram.brickhouse` 模块也隐式依赖于 `java.base` 模块，所有 Java 模块都是如此。
 
 ```mermaid
+%%{init: {'theme': 'dracula'}}%%
 flowchart TD
     javaBase[java.base]
     provider[com.codekaram.provider] --> brickhouse[com.codekaram.brickhouse]
@@ -829,7 +838,7 @@ OSGi 是一个成熟且广泛使用的框架，为 Java 应用提供模块化和
 - **版本化**：OSGi 为模块或 bundle 的多个版本提供内置支持，允许开发者同时部署和运行同一组件的不同版本。这是通过用版本限定模块并应用"使用约束"来确保每个模块存在安全的类命名空间来实现的。然而，处理 OSGi 中的版本化可能会给模块解析和最终用户带来不必要的复杂性。相比之下，Java 模块层原生不支持同一模块的多个版本，但你可以通过为每个版本创建独立的模块层来实现类似的功能。
 - **严格封装**：Java 模块层作为 JDK 中的一等公民，提供严格封装，当未经授权访问未导出的功能时（即使通过反射），也会发出错误消息。在 OSGi 中，未导出的功能可以使用类加载器"隐藏"，但除非设置了特殊的安全管理器，否则模块内部仍然可以通过反射访问。OSGi 受限于 JPMS 之前的 Java SE 特性，无法提供与 Java 模块层相同级别的严格封装。
 
-在 Java 应用中实现模块化和可扩展性时，开发者通常有两个主要选择：Java 模块层和 OSGi。请记住，在 Java 模块层和 OSGi 之间的选择并非总是非此即彼，而是可能取决于许多因素。这些因素包括项目的具体需求、现有的技术栈以及团队对这些技术的熟悉程度。此外，值得注意的是，Java 模块层和 OSGi 并不是在 Java 应用中实现模块化的唯一选择。根据您的具体需求和上下文，其他解决方案可能更合适。在做决定之前，彻底评估所有可用选项的优缺点非常重要。您的选择应基于项目的具体需求和限制，以确保获得最佳结果。
+在 Java 应用中实现模块化和可扩展性时，开发者通常有两个主要选择：Java 模块层和 OSGi。请记住，在 Java 模块层和 OSGi 之间的选择并非总是非此即彼，而是可能取决于许多因素。这些因素包括项目的具体需求、现有的技术栈以及团队对这些技术的熟悉程度。此外，Java 模块层和 OSGi 并不是在 Java 应用中实现模块化的唯一选择。根据您的具体需求和上下文，其他解决方案可能更合适。在做决定之前，彻底评估所有可用选项的优缺点非常重要。您的选择应基于项目的具体需求和限制，以确保获得最佳结果。
 
 一方面，如果您需要高级功能如多版本支持和动态组件模型，OSGi 可能是更好的选择。该技术非常适合需要灵活性和可扩展性的复杂应用。然而，与 Java 模块层相比，它可能更难学习和实现，因此对于刚接触模块化的开发者来说可能不是最佳选择。
 
