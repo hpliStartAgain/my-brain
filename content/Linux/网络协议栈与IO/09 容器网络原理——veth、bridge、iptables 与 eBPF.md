@@ -49,11 +49,16 @@ aliases: []
 # 创建一个命名空间：iproute2 会在 /var/run/netns 下建一个绑定挂载点
 ip netns add probe
 
-# 进去看：只有 lo，而且没有 IP、没有路由、没有 UP
+# 进去看：只有 lo，而且没被拉起来
 ip netns exec probe ip link show
 # 1: lo: <LOOPBACK> mtu 65536 qdisc noop state DOWN mode DEFAULT
 
-ip netns exec probe ip addr add 127.0.0.1/8 dev lo
+# 127.0.0.1/8 由内核在注册 loopback 设备时自动配置，不必手工 add
+# （手工 add 会返回 RTNETLINK answers: File exists）
+ip netns exec probe ip addr show lo | head -3
+# inet 127.0.0.1/8 scope host lo
+
+# 真正需要做的是把它拉起来 —— 127.0.0.0/8 的本地路由随 lo UP 出现
 ip netns exec probe ip link set lo up
 ip netns exec probe ping -c1 127.0.0.1
 ```

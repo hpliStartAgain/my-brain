@@ -68,6 +68,178 @@
 3. 对标准专栏执行零出链与孤岛治理：125 篇零出链文章补入主题相关的 `关联阅读` Callout，8 个专栏导览补充重点孤岛入口；按仓库 resolver 口径复扫，标准专栏零出链 0、完全孤岛 0。
 4. 更新 `AGENTS.md` 技术底座、四档篇幅口径、范文标杆、加粗/裸短链/资产断链硬约束；`content/index.md` 补充三篇领域总导览并同步 AIOps 新路径。
 
+## 2026-12-02
+
+### 新建专栏 `Linux/网络原理与转发`（13 篇 + 导览）
+
+老板的判断是 `Linux/网络协议栈与IO` 偏 socket 编程深度，缺一层"Linux 网络原理"——网桥、交换机、路由表这类概念散在各处、串不起来。补了这一列。
+
+**定位**：`网络协议栈与IO` 是 socket 与协议栈实现视角，`云原生/云网络数据面` 是 OVS 与云上视角，本列填中间那层——**设备、转发与内核子系统**。三列边界写进了导览，每篇开头也声明。
+
+| 篇 | 字数 | 核心问题 |
+| :--- | ---: | :--- |
+| 01 网络设备全景 | 15,343 | netdev 是什么；十一种设备的转发行为；看设备名判类型 |
+| 02 二层转发与网桥 | 13,242 | 转发/泛洪/丢弃三条判据；FDB 怎么学怎么老化；STP 为什么默认关 |
+| 03 VLAN | 15,457 | 802.1Q 插了 4 字节；PVID 不是成员资格；四种实现怎么选 |
+| 04 ARP 与邻居子系统 | 15,989 | 邻居表存的是下一跳不是目标；五态机；`arp_ignore` vs `arp_announce` |
+| 05 路由表与转发决策 | 13,333 | 条目每个字段；最长前缀匹配；`local` 表不等于 `lo` 设备；`rp_filter` |
+| 06 策略路由与多路由表 | 13,852 | `ip rule` 先选表再查目的；`fwmark` 是防火墙与路由的桥梁；什么时候不该用 |
+| 07 网络命名空间与 veth | 14,207 | netns 是一整套网络栈；veth 是一根管子；两个零件造四种拓扑 |
+| 08 netfilter 与 nftables | 15,489 | 五个钩子点是内核定的、表是软件抽象；`nat` 只对首包生效 |
+| 09 conntrack | 15,998 | 状态不是 TCP 状态；NAT 靠它活；表满先淘汰再丢包 |
+| 10 隧道与封装 | 15,968 | 都是加头减头；MTU 通用算式；tun/tap 既是 netdev 也是字符设备 |
+| 11 网卡特性与链路聚合 | 14,814 | offload 改变了"你抓到的包"；bond 七模式；ethtool 五个开关 |
+| 12 qdisc 与带宽控制 | 14,125 | qdisc 只管出口；三类结构；`ifb` 才是入向限速的正路 |
+| 13 抓包与故障定位 | 13,907 | 四个抓包点看到四种报文状态；抓不到的六种含义；四层递进排查 |
+
+**合计 195,724 字，14/14 `verify_batch.py` PASS，144 条双链零死链，构建 exit 0。**
+
+#### 本列的价值主要在辨析
+
+老板要的是"把概念串起来"，所以每篇都要求辨析至少一对易混概念，13 篇一共辨析了 **50 多对**。最重要的几组：
+
+- **网桥 vs 交换机**：功能几乎相同，差别全在实现位置（CPU 软中断 vs ASIC、可抓包 vs 镜像口）
+- **STP 防环 ≠ 高可用**：STP 在有环时主动阻塞一条路径，用带宽换无环
+- **PVID ≠ 端口 VLAN 成员资格**：PVID 是入口的默认归属，成员资格是双向通行许可
+- **邻居表存的是下一跳 ≠ 目标**：同子网才是目标，跨子网存的是网关
+- **`local` 表 ≠ `lo` 设备**：前者是表号 255 的路由表，后者是一个 netdev
+- **路由可达 ≠ 网络可达**：`ip route get` 成功后还有五道关
+- **钩子点（内核固定五个）≠ iptables 的表（软件抽象）**
+- **`FORWARD` 管转发，不管本机进出**：容器/K8s 环境最常见的误区
+- **conntrack 状态 ≠ TCP 状态**：`ESTABLISHED` 的含义是"见过双向报文"，UDP 也有
+- **隧道 ≠ 加密**：IPIP/GRE/VXLAN 都是明文
+- **bond 不能提升单流带宽**：`balance-rr` 逐包轮转反而会因乱序更差
+- **抓包点位置 ≠ 报文状态**：同一个包在四个点上形态完全不同
+
+#### 这一批 subagent 纠正了我 40 多处技术前提
+
+照例把最值得记的列出来（每条都推翻了一处流传说法或我的 brief）：
+
+1. **`lo` 不是"永远 UP"**：新建 netns 里它就是 DOWN，`127.0.0.0/8` 的本地路由要等它 up 才出现。`127.0.0.1/8` 由内核在注册 loopback 时自动配置，手工 `ip addr add` 会返回 `File exists`。
+2. **veth 的 state 不是 `UNKNOWN`**：现代 veth 驱动会依对端 `IFF_UP` 点亮载波，两端 up 时显示 `UP`；`UNKNOWN` 的典型是 `lo`、`wireguard`、`dummy`。
+3. **网桥同端口命中是丢弃不是泛洪**：`should_deliver` 的 `skb->dev != p->dev` 把回灌堵死，只有 `hairpin` 才允许反射。
+4. **`bridge fdb add ... blackhole` 不存在**：`blackhole` 是 `ip neigh` 的三层邻居状态，内核 FDB 标志枚举里没有它。
+5. **网桥的四个时间参数单位是 1/100 秒**：`forward_delay 1500` 才是 15 秒。
+6. **`arp_ignore=3` 不是"不回"**：3 是"对 `scope host` 地址不应答，仍应答 global 与 link"；完全不应答是 8。
+7. **VRRP 用虚拟 MAC**（`00-00-5E-00-01-<VRID>`），默认漂移不改变对端看到的 MAC，邻居表无需重学——这就是 VRRP 秒级切换的原因之一。
+8. **`ip rule` 查表失败会回退下一条规则**：表不存在/表内未命中/`throw` 都返回 `-EAGAIN` 继续扫描；"首次命中即定案"是错的。
+9. **空路由表不丢包**，同样是 `-EAGAIN` 回退。
+10. **本机出向选路早于 `LOCAL_OUT`**：`OUTPUT` 链打 `MARK` 对本机流量默认无效，nft 需要 `type route` 链，根本方案是 `SO_MARK`。
+11. **`IPPdropped` 这个计数器不存在**；netfilter 的主动丢弃不计入 IP MIB。
+12. **`nat` 表有四条链**（含 `INPUT`），不是三条。
+13. **一个进程在任一时刻只属于一个 netns**（`nsproxy`，线程组共享）；socket 在创建时绑定 `struct net`，不随 `setns()` 迁移。
+14. **`nf_conntrack_allow` 不存在**——没有这个 sysctl；表满的行为由 `nf_conntrack_max` + 抢先淘汰决定。
+15. **`nf_conntrack_max` 默认等于 buckets**（`max_factor=1`），不是"若干倍"。
+16. **表满不是直接丢**：先在附近 8 个桶里淘汰未 `ASSURED` 的已确认条目，扫完找不到才丢包，且日志限速打印。
+17. **`nf_conntrack_helper=0` 的说法已过时**：该开关 2022 年（6.1）被整体移除。
+18. **tun/tap 既是 netdev 又是字符设备**：同一对象的两个面。
+19. **`tos` 默认不继承**（00），这才是隧道上 DSCP 丢标记的根源；`ttl` 默认 `inherit`。
+20. **`gso` 关掉对 TCP 大包无效**：`sk_setup_caps()` 对 TCP 直接置位 `NETIF_F_GSO`，要恢复普通段必须关 `tso`。
+21. **`miimon` 默认是 0 不是 100**：只有 `802.3ad`/`tlb`/`alb` 被内核强制设为 100；`active-backup` 不配监控可能根本不会切换。
+22. **`ethtool -k` 的取值是 `on`/`off`/`on [fixed]`**，不是三态 `on/off/fixed`。
+23. **`tbf` 的 `burst` 必填**；`htb` 的 `burst` 有可信默认（按 `rate/HZ + mtu` 算）。
+24. **默认不是"每个网卡一个 qdisc"**：多队列网卡根是 `mq`，下面每硬件队列一个子 qdisc——这才是"在 `mq` 根上挂 `htb` 限不准"的原因。
+25. **`txqueuelen` 只被 `pfifo`/`bfifo` 读作默认 `limit`**，`fq_codel`/`fq` 完全不读它。
+26. **tc ingress 在抓包点之后**：`sch_handle_ingress()` 先投递副本再跑程序，所以 tc 丢的包 tcpdump 看得到；真正更早的是 XDP 与驱动。
+27. **`packets dropped by kernel` 不含驱动丢弃**：驱动那部分在 `dropped by interface` 一行。
+28. **GRO 不合并重复/乱序段**："GRO 吞掉重传"是错的。
+29. **`macvlan` 没有 VLAN 模式**：VLAN 标签来自下层的 vlan 设备。
+30. **`pcie_acs_override=` 是发行版补丁未进上游**（上一批 RDMA 列的结论，本批沿用）。
+
+#### 顺带修了既有专栏的一处事实错误
+
+`Linux/网络协议栈与IO/09 容器网络原理` 里有一段"新建 netns 后要 `ip addr add 127.0.0.1/8 dev lo` 再 `up`"——本列 01 与 07 两篇独立核实：这个地址由内核自动配，手工 add 会报 `File exists`；真正需要做的是把 `lo` 拉起来。已改为只 `ip link set lo up`，并补了一句说明。改后该篇仍 PASS。
+
+#### 两处工具链事故
+
+文件名里的 `/` 又一次被当成路径分隔符：`06 …——rule/table …` 与 `10 …——tun/tap …` 各自被截成了目录 + 文件。已改名为 `rule 与 table`、`tun 与 tap` 并同步修正引用它们的双链（05、01 各一处）。**这已经是第三次踩这个坑**（前两批是 `CI/CD for Infra`），后续写文件名时应一律避免斜杠。
+
+#### 验证
+
+- `verify_batch.py`：14 篇（13 正文 + 导览）全部 PASS
+- 双链：144 条，死链 0
+- `converge_tags.py --apply`：changed 0
+- `npm run build`（Astro）：exit 0
+
+## 2026-12-01
+
+### 按岗位 JD 定向新建五个专栏（35 篇 + 5 篇导览）
+
+老板给了「AI 算力集群 / Agent 平台工程」岗位的 JD，要求按它丰富仓库专栏。先做缺口分析，再定向新建五列。全列 40 篇，**40/40 全部 `verify_batch.py` PASS**，385 条双链零死链，`npm run build`（Astro）exit 0、1276 页。
+
+| 新专栏 | 篇 | 平均字数 | 对应 JD |
+| :--- | ---: | ---: | :--- |
+| `云原生/AI算力集群工程` | 10 | 15,285 | 职责 1-3（全生命周期、调度、可观测、稳定性）+ 加分 1（千卡治理） |
+| `云原生/RDMA与高性能网络` | 7 | 14,660 | 加分 2（RDMA/RoCE 组网与调优）+ 任职要求（高性能网络） |
+| `云原生/Operator工程实践` | 6 | 15,054 | 职责 4（Operator/Controller）+ 任职要求（Operator 开发经验） |
+| `LLM/Agent平台工程` | 6 | 16,090 | 职责 5（Agent 运行环境、编排、生命周期、权限、审计、API/SDK） |
+| `云原生/平台工程与IaC` | 6 | 15,631 | 职责 6（IaC/CI/CD/GitOps） |
+
+#### 一、缺口分析（为什么是这五列）
+
+仓库原有底子与 JD 的对应关系：
+
+| JD 要求 | 原有底子 | 缺口 |
+| :--- | :--- | :--- |
+| xPU 算力集群全生命周期 | 无（GPU 只在 LLM/Yarn/Spark 里顺带提） | **完全空白** |
+| 调度编排 | K8s 架构剖析 11、控制器调度器 05 | 缺 GPU 特有维度（Device Plugin、MIG、Gang、Volcano/Kueue） |
+| xPU 可观测 | 可观测 4 列、SRE 3 列 | 缺 DCGM/XID/ECC/慢节点 |
+| Operator/Controller/CLI/API | 控制器列 06、架构剖析 12（各 1 篇） | 缺生产级 Operator 工程 |
+| AI Agent 运行环境/沙箱 | **`Agent沙箱技术` 15 篇（强项）** | 缺任务编排、生命周期、API/SDK、审计 |
+| IaC/CI/CD/GitOps | 生产实践 05（1 篇） | 缺 Crossplane、渐进式交付、策略门禁 |
+| 高性能网络/RDMA | 全库仅 8 处零散提及 | **完全空白** |
+
+**五列都做了边界声明**，避免与既有专栏撞车：`Agent平台工程` 不重讲隔离原语（双链沙箱列 15 篇）、`Operator工程实践` 不重讲 Operator 模式（双链架构剖析 12）、`AI算力集群工程` 不重讲通用调度与通用可观测、`RDMA` 列不重讲 TCP 协议栈与 CNI。
+
+#### 二、`Agent平台工程` 里最有价值的一节：RL 训练环境 vs Agent 平台沙箱
+
+老板问「后面要做的是不是和沙箱的 RL 场景蛮像」。写成了第 01 篇的核心对照表——**两套东西技术同源，但产品约束几乎是反的**：
+
+| 维度 | RL 训练环境 | Agent 平台沙箱 |
+| :--- | :--- | :--- |
+| 生命周期 | 秒级到分钟，海量并发 | 会话级，可能几小时 |
+| 状态语义 | 要 fork/rollback | 要持久与可恢复 |
+| 确定性 | 必须可复现 | 不要求，但要求可审计 |
+| 失败处理 | 丢弃重来 | 保留现场做归因 |
+| 外部访问 | 常需完全断网 | 精细 egress 白名单 |
+| 计费口径 | 按 rollout 数 | 按租户/会话/GPU-hours |
+
+结论：**RL 沙箱追求「快、可回滚、够便宜」，Agent 平台追求「隔离强、可审计、能长期存活」**。可复用的是隔离原语、镜像分发、预热池、快照；不可复用的是生命周期模型与失败语义。
+
+#### 三、本批纠正的实质错误（subagent 按事实写并回报）
+
+写规范里的技术前提，被纠正了 **30+ 处**。挑影响最大的：
+
+1. **ring all-reduce 每卡搬运量趋于常数 2M**，不随卡数增长；随规模上升的是总通信量与占比（因为计算时间按 1/N 下降）。原文流行说法「通信时间随卡数线性增长」在单卡口径下不成立。
+2. **`NVLTX_BANDWIDTH`/`SM_THROUGHPUT` 不是 DCGM 字段**：实际是 `DCGM_FI_DEV_NVLINK_THROUGHPUT_BYTES_PER_SECOND` 与 `DCGM_FI_PROF_SM_UTIL_RATIO`；且 4.9.0 起 23 个字段改名、11 个换单位。
+3. **`spark.memory.pageSize` 不存在，是 `spark.buffer.pageSize`**；同类的还有 `Cache.Options.ByObject.Label/Field`（不是 `LabelSelector/FieldSelector`）、`DefaultNamespaces`（不是 `Namespaces`）。
+4. **GPU Operator 的 `UpgradeStrategy` 字段名不成立**：现行是对象式 `spec.driver.upgradePolicy`，且 `drain.enable` 默认 `false`，常规手段是先删 GPU Pod。
+5. **validator 不决定节点 Ready**：Ready 由 kubelet 决定，validator 决定 GPU 资源能否暴露。
+6. **`nvidia-smi -r` 官方明确不推荐生产环境使用**，且不保证生效。
+7. **`ibv_devinfo` 不输出 `port_rcv_errors` 这类计数器**：那些是 `/sys/class/infiniband/<dev>/ports/<n>/counters/` 下的 sysfs 文件。
+8. **RDMA 没有 `ib_mtu` 模块参数**：MTU 是端口协商值（256/512/1024/2048/4096 五档），RoCE 侧由 netdev MTU 推导。
+9. **`net.core.rmem_max`/`wmem_max` 对 RDMA 数据面无作用**：RoCEv2 的 UDP 封装在网卡硬件完成。
+10. **`nvidia-peermem` 与社区版 `nv_peer_mem` 互斥**；新内核 + 开源驱动可走 DMA-BUF，该模块并非必需；流传的 `pcie_acs_override=` 是发行版补丁、未进上游。
+11. **Terraform 的 `dynamodb_table` 锁已被标记弃用**：S3 原生 `use_lockfile` 成为推荐做法。
+12. **Volcano 的组件名不是 `vc-scheduler`/`vc-controller-manager`/`vc-webhook`**：那是镜像名，部署对象是 `volcano-scheduler`/`volcano-controllers`/`volcano-admission`。
+13. **Event 类型只有 `Normal` 与 `Warning` 两种**，没有第三种。
+14. **GC 控制器在 kube-controller-manager 里**，不在 API Server；`deletionTimestamp` 后真正被锁的是 `finalizers`（只许删不许加），不是 spec。
+15. **CRD 多版本的「存储版本必须 served」不是校验硬约束**（v1.31 只强制"恰好一个 storage"），且切 storage **不写回存量对象**。
+16. **CoreDNS 插件链顺序由编译期 `plugin.cfg` 决定**，不是 Corefile 书写顺序。
+17. **`kube-proxy` 只生成 Masq 后端的理由是控制权不是性能**；`IPVS` 的 DR/Tunnel 在它的实现里用不上。
+18. **`RateLimit-*` 头**：早期三件套已收敛为 `RateLimit` + `RateLimit-Policy`。
+
+#### 四、一处工具链事故与处理
+
+`06 CI/CD for Infra——流水线、策略门禁与合规` 这个文件名里的 `/` 被写入工具当成路径分隔符，产出了 `06 CI/` 目录 + 目录内的完整文章。已改名为 `06 CI-CD for Infra——…` 并同步修正了引用它的双链。全库复查未发现其他同类情况。
+
+#### 五、验证
+
+- `verify_batch.py`：五列 40 篇（35 正文 + 5 导览）全部 PASS。
+- 双链：385 条，死链 0。
+- `converge_tags.py --apply`：changed 0（新增的 `GPU`/`RDMA` 标签在两列完成后已达 MIN_COUNT，未被降级）。
+- `npm run build`：exit 0，索引 1276 页。
+- **注意**：仓库已在 11 月下旬从 Quartz 迁到 Astro，构建命令从 `node ./quartz/bootstrap-cli.mjs build` 改为 `npm run build`。
 
 ## 2026-11-19
 
