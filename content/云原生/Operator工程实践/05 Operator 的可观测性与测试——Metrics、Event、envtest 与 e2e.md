@@ -17,7 +17,7 @@ aliases: []
 ---
 
 > [!info] 本篇边界
-> 本篇只讲 Operator 自身作为服务的可观测与测试，不讲 Operator 模式是什么。CRD 与 Operator 的基本概念见 [[云原生/Kubernetes/Kubernetes架构深度剖析/12 CRD 与 Operator 模式：自定义控制器与扩展 K8s|CRD 与 Operator 模式]] 与 [[云原生/Kubernetes/kubernetes控制器和调度器/06 Operator 模式与自定义控制器|Operator 模式]]；Manager、Cache、Client 三个抽象的真实行为见 [[云原生/Operator工程实践/01 controller-runtime 深入——Manager、Cache 与 Client|controller-runtime 深入]]；幂等设计与 Condition 写法见 [[云原生/Operator工程实践/02 Reconcile 的幂等设计——状态机、条件与终态|幂等设计]]，finalizer 回收见 [[云原生/Operator工程实践/03 Finalizer 与 OwnerReference——级联删除与资源回收|Finalizer 与 OwnerReference]]，多版本转换见 [[云原生/Operator工程实践/04 CRD 多版本与 Conversion Webhook|CRD 多版本]]。指标数据模型与 PromQL 语法走 [[可观测/指标/00 专栏导览|指标工程]]，日志管道与采集走 [[可观测/日志/00 专栏导览|日志工程]]，跨进程链路走 [[可观测/链路追踪/03 OpenTelemetry 统一标准|OpenTelemetry]]。
+> 本篇只讲 Operator 自身作为服务的可观测与测试，不讲 Operator 模式是什么。CRD 与 Operator 的基本概念见 [[云原生/Kubernetes/Kubernetes架构深度剖析/12 CRD 与 Operator 模式：自定义控制器与扩展 K8s|CRD 与 Operator 模式]] 与 [[云原生/Kubernetes/kubernetes控制器和调度器/06 Operator 模式与自定义控制器|Operator 模式]]；Manager、Cache、Client 三个抽象的真实行为见 [[云原生/Operator工程实践/01 controller-runtime 深入——Manager、Cache 与 Client|controller-runtime 深入]]；幂等设计与 Condition 写法见 [[云原生/Operator工程实践/02 Reconcile 的幂等设计——状态机、条件与终态|幂等设计]]，finalizer 回收见 [[云原生/Operator工程实践/03 Finalizer 与 OwnerReference——级联删除与资源回收|Finalizer 与 OwnerReference]]，多版本转换见 [[云原生/Operator工程实践/04 CRD 多版本与 Conversion Webhook|CRD 多版本]]。指标数据模型与 PromQL 语法走 [[SRE/指标/00 专栏导览|指标工程]]，日志管道与采集走 [[SRE/日志/00 专栏导览|日志工程]]，跨进程链路走 [[SRE/链路追踪/03 OpenTelemetry 统一标准|OpenTelemetry]]。
 
 ---
 
