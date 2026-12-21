@@ -1,8 +1,8 @@
 ---
 title: "03 eBPF Profiling 内核级性能观测"
 date: 2026-10-10
-tags: [eBPF, perf, 内核, 可观测性]
-keywords: [Parca, Profiler, Pyroscope]
+tags: [eBPF, 内核, 可观测性]
+keywords: [Parca, Profiler, Pyroscope, perf]
 aliases: [eBPF 剖析, 内核级性能观测]
 ---
 
@@ -724,9 +724,9 @@ eBPF 的价值，可以用一句话概括：它把 Linux 内核变成了一个"�
 
 > [!info] 关联阅读
 > - [[SRE/Profiler/00 专栏导览|同专栏导览]]
-> - [[Linux/系统性能工程实战/00 专栏导览|系统性能工程实战]]
+> - [[Linux/性能工程/00 专栏导览|系统性能工程实战]]
 > - [[Java/JVM/00 专栏导览|JVM 专栏]]
-> - [[Linux/进程管理/00 专栏导览|Linux 进程管理]]
+> - [[Linux/进程与调度/00 专栏导览|Linux 进程管理]]
 
 ## 参考资料
 

@@ -23,15 +23,16 @@ const TRACKS: TrackDef[] = [
   {
     id: "linux",
     name: "Linux 内核与系统性能",
-    tagline: "从进程调度、虚拟内存、VFS、网络协议栈一路打通到系统级性能工程与 KVM",
+    tagline: "从进程调度、虚拟内存、VFS、网络协议栈一路打通到系统级性能工程、虚拟化与沙箱",
     accent: "#c96442",
     steps: [
-      { title: "进程管理与调度器", folderPath: "Linux/进程管理", stage: "先修筑基", desc: "task_struct、CFS/EEVDF 与上下文切换成本" },
-      { title: "虚拟内存与 Slab 分配器", folderPath: "Linux/内存管理", stage: "先修筑基", desc: "多级页表、缺页异常、Page Reclaim 与 OOM" },
-      { title: "文件系统与 Page Cache", folderPath: "Linux/文件系统", stage: "核心机理", desc: "VFS 抽象、脏页回写、Direct IO 与 ext4/xfs" },
-      { title: "网络协议栈与 epoll", folderPath: "Linux/网络协议栈与IO", stage: "核心机理", desc: "sk_buff、TCP 状态机、epoll 唤醒与零拷贝" },
-      { title: "系统性能工程实战", folderPath: "Linux/系统性能工程实战", stage: "生产实战", desc: "USE 方法论、火焰图剖析与生产瓶颈定位" },
-      { title: "KVM 虚拟化与性能工程", folderPath: "Linux/KVM虚拟化与性能工程", stage: "生产实战", desc: "VMX、EPT 二级页表、virtio 数据面与调优" },
+      { title: "进程与调度", folderPath: "Linux/进程与调度", stage: "先修筑基", desc: "task_struct、fork/exec、CFS/EEVDF、实时调度与内核同步" },
+      { title: "内存管理", folderPath: "Linux/内存管理", stage: "先修筑基", desc: "多级页表、缺页异常、Page Reclaim、OOM 与 cgroups 账本" },
+      { title: "文件系统与存储", folderPath: "Linux/文件系统与存储", stage: "核心机理", desc: "VFS 抽象、Page Cache 与脏页回写、ext4/xfs、块层与 NVMe" },
+      { title: "网络协议栈与套接字", folderPath: "Linux/网络协议栈与套接字", stage: "核心机理", desc: "sk_buff、TCP 状态机、epoll、零拷贝与 NAPI/XDP" },
+      { title: "网络转发与虚拟网络", folderPath: "Linux/网络转发与虚拟网络", stage: "核心机理", desc: "netdev、网桥、VLAN、路由、netfilter、隧道与 qdisc" },
+      { title: "性能工程", folderPath: "Linux/性能工程", stage: "生产实战", desc: "USE 方法论、perf/eBPF、fio 与全栈排查闭环" },
+      { title: "KVM 虚拟化与沙箱", folderPath: "Linux/KVM虚拟化与沙箱", stage: "生产实战", desc: "KVM/QEMU、vCPU/内存/IO 路径、热迁移与隔离约束" },
     ],
   },
   {

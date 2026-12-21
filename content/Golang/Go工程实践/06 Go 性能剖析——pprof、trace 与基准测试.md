@@ -1,8 +1,8 @@
 ---
 title: "Go 性能剖析——pprof、trace 与基准测试"
 date: 2026-03-04
-tags: [Golang, 性能优化, 火焰图]
-keywords: [Benchmark, CPU分析, pprof, Trace, 内存分析, 基准测试]
+tags: [Golang, 性能优化]
+keywords: [Benchmark, CPU分析, pprof, Trace, 内存分析, 基准测试, 火焰图]
 aliases: []
 ---
 

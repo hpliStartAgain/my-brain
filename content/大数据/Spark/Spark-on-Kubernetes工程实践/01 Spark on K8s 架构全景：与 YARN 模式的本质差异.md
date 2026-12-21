@@ -564,8 +564,8 @@ K8s 侧的原生组语义还在演进，Workload 一类 API 正在把"多 Pod �
 
 > [!info] 关联阅读
 > - [[大数据/Spark/Spark-on-Kubernetes工程实践/00 专栏导览|同专栏导览]]
-> - [[Linux/文件系统/00 专栏导览|Linux 文件系统]]
-> - [[Linux/网络协议栈与IO/00 专栏导览|Linux 网络协议栈]]
+> - [[Linux/文件系统与存储/00 专栏导览|Linux 文件系统]]
+> - [[Linux/网络协议栈与套接字/00 专栏导览|Linux 网络协议栈]]
 > - [[Java/JVM/00 专栏导览|JVM 专栏]]
 
 ## 参考资料

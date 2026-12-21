@@ -1,8 +1,8 @@
 ---
 title: "ByteBuf——引用计数、池化与零拷贝"
 date: 2026-11-19
-tags: [Java, Netty, 零拷贝, 内存管理]
-keywords: [ByteBuf, CompositeByteBuf, PooledByteBufAllocator, 内存池, 引用计数]
+tags: [Java, Netty, 内存管理]
+keywords: [ByteBuf, CompositeByteBuf, PooledByteBufAllocator, 内存池, 引用计数, 零拷贝]
 aliases: []
 ---
 

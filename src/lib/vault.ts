@@ -37,7 +37,7 @@ export interface VaultNote {
 }
 
 export interface VaultFolder {
-  /** Folder path relative to content/, e.g. "Linux/进程管理" */
+  /** Folder path relative to content/, e.g. "Linux/进程与调度" */
   folderPath: string
   /** URL slug for folder index page */
   slug: string

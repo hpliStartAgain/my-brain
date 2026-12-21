@@ -657,8 +657,8 @@ checkpoint 记录三样东西：输入源的 offset 范围、有状态算子的�
 
 > [!info] 关联阅读
 > - [[大数据/Spark/Spark-Structured-Streaming流处理深度解析/00 专栏导览|同专栏导览]]
-> - [[Linux/文件系统/00 专栏导览|Linux 文件系统]]
-> - [[Linux/网络协议栈与IO/00 专栏导览|Linux 网络协议栈]]
+> - [[Linux/文件系统与存储/00 专栏导览|Linux 文件系统]]
+> - [[Linux/网络协议栈与套接字/00 专栏导览|Linux 网络协议栈]]
 > - [[Java/JVM/00 专栏导览|JVM 专栏]]
 
 ## 参考资料

@@ -1,8 +1,8 @@
 ---
 title: "缓冲 I/O 与内存边界——bufio 的滑动窗口与截断机制"
 date: 2026-10-07
-tags: [Golang, IO, Page Cache, 系统调用]
-keywords: [标准库, bufio, 缓冲区, Scanner]
+tags: [Golang]
+keywords: [标准库, bufio, 缓冲区, Scanner, IO, Page Cache, 系统调用]
 aliases: []
 ---
 
@@ -407,7 +407,7 @@ processHeader(header)          // 未定义行为
 
 `bufio` 并非 Go 标准库中唯一的缓冲层。`bytes.Buffer` 是一块可增长的内存缓冲区，它实现了 `io.Reader` 和 `io.Writer`，适合"在内存中构建数据再一次性读取"的场景——但它不涉及系统调用，因此与 `bufio` 的"减少系统调用"定位完全不同。`strings.Reader` 和 `bytes.Reader` 则分别把 `string` 和 `[]byte` 包装成只读的 `io.Reader`，它们同样不涉及系统调用。
 
-在 [[Golang/Go网络编程与持久化/00 专栏导览|Go 网络编程与持久化]] 中，`net/http` 的服务端与客户端内部都大量使用 `bufio.Reader` 和 `bufio.Writer` 来解析 HTTP 协议帧——理解 `bufio` 的语义是理解 HTTP 服务器行为（譬如请求头缓冲区溢出、响应未 flush 导致连接挂起）的前提。而在 [[Linux/网络协议栈与IO/00 专栏导览|网络协议栈与 IO]] 中，内核态的 socket buffer（`sk_buff`）与 `bufio` 形成跨层对照：前者是内核为每个 socket 维护的收发缓冲，后者是应用进程为每次 I/O 维护的用户态缓冲，两者在各自的层面减少着各自层面的拷贝或调用开销。
+在 [[Golang/Go网络编程与持久化/00 专栏导览|Go 网络编程与持久化]] 中，`net/http` 的服务端与客户端内部都大量使用 `bufio.Reader` 和 `bufio.Writer` 来解析 HTTP 协议帧——理解 `bufio` 的语义是理解 HTTP 服务器行为（譬如请求头缓冲区溢出、响应未 flush 导致连接挂起）的前提。而在 [[Linux/网络协议栈与套接字/00 专栏导览|网络协议栈与 IO]] 中，内核态的 socket buffer（`sk_buff`）与 `bufio` 形成跨层对照：前者是内核为每个 socket 维护的收发缓冲，后者是应用进程为每次 I/O 维护的用户态缓冲，两者在各自的层面减少着各自层面的拷贝或调用开销。
 
 ### 5.4 并发安全性：一个经常被误解的话题
 

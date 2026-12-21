@@ -30,7 +30,7 @@ aliases: [容器镜像与rootfs, OverlayFS分层机制, UnionFS与容器镜像]
 
 一方面，进程调用 `chroot` 之后，整个操作系统的全局挂载点表（Mount Table）纹丝不动——如果在 `chroot` 内部重新执行挂载操作，宿主机全局文件系统会直接受到波及；另一方面，只要进程在进入 `chroot` 之前或运行过程中还持有一个指向沙箱外部某目录的文件描述符，恶意程序就能利用经典的「双重 `chroot`」手法把当前工作目录一路 `..` 爬出新根之外，轻松完成沙箱逃逸。
 
-正因为 `chroot` 只能改路径解析指针、却无法隔离挂载树本身，Linux 内核在 2002 年（Linux 2.4.19）推出了史上第一个 Namespace——`Mount Namespace`（标志位 `CLONE_NEWNS`），再搭配上真正能够搬移整棵挂载树的 `pivot_root` 系统调用，这才彻底补全了容器切根的安全与功能隔离保障（关于 Linux 虚拟文件系统 VFS、inode 与挂载表的内核详情，你可以结合 [[Linux/文件系统/00 专栏导览|Linux 文件系统]] 一起对照理解）。
+正因为 `chroot` 只能改路径解析指针、却无法隔离挂载树本身，Linux 内核在 2002 年（Linux 2.4.19）推出了史上第一个 Namespace——`Mount Namespace`（标志位 `CLONE_NEWNS`），再搭配上真正能够搬移整棵挂载树的 `pivot_root` 系统调用，这才彻底补全了容器切根的安全与功能隔离保障（关于 Linux 虚拟文件系统 VFS、inode 与挂载表的内核详情，你可以结合 [[Linux/文件系统与存储/00 专栏导览|Linux 文件系统]] 一起对照理解）。
 
 为了让你亲眼看清 `Mount Namespace` 与 `pivot_root` 到底比单纯的 `chroot` 多做了什么，我们直接在宿主机上不靠 Docker，用几条原生的 Linux 命令手工完成一次标准的容器「切根」流程：
 

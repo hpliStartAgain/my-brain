@@ -486,7 +486,7 @@ sequenceDiagram
 
 ## OVS 里的有状态防火墙与性能边界：conntrack 状态机、三大陷阱与分层定位
 
-在上一节的 `br-int` 流表和 `recirculation` 时序里，我们已经反复碰见了一个绕不过去的核心角色——连接跟踪 `conntrack`。它既是原生 `openvswitch` 安全组能够「只放行出方向、不用手动写回包规则」的秘密武器，也是 NAT 地址映射赖以生存的底座（Linux 通用 `conntrack` 机制也可以对照阅读 [[Linux/网络原理与转发/09 conntrack——连接跟踪、NAT 与表满|conntrack 连接跟踪]]）。
+在上一节的 `br-int` 流表和 `recirculation` 时序里，我们已经反复碰见了一个绕不过去的核心角色——连接跟踪 `conntrack`。它既是原生 `openvswitch` 安全组能够「只放行出方向、不用手动写回包规则」的秘密武器，也是 NAT 地址映射赖以生存的底座（Linux 通用 `conntrack` 机制也可以对照阅读 [[Linux/网络转发与虚拟网络/09 conntrack——连接跟踪、NAT 与表满|conntrack 连接跟踪]]）。
 
 在 OVS 流水线里，报文要被有状态规则识别，必须先走一遍 `ct()` 动作并带上正确的 `zone` 隔离编号。还记得第一篇里我们提过的两个租户同时使用重叠网段 `10.10.10.0/24` 吗？如果在 `conntrack` 表里不区分 `zone`，租户 A（`tag=1`）和租户 B（`tag=2`）发出的两条 `10.10.10.11 → 10.10.10.12` 连接就会在连接跟踪表里当场撞车，甚至造成跨租户串包。所以 Neutron 才会把本地 VLAN `tag`（`zone=1`、`zone=2`）写进 `REG6` 传给 `ct(zone=...)`，让不同租户拥有各自逻辑隔离的状态空间。我们直接用 `conntrack -L` 看两条真实共存的记录：
 

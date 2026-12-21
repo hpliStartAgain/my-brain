@@ -680,7 +680,7 @@ Pipeline 的设计也反映了 Netty 对"可组合性"的追求。每个 Handler
 
 > [!info] 关联阅读
 > - [[Java/Netty/00 专栏导览|同专栏导览]]
-> - [[Linux/网络协议栈与IO/00 专栏导览|Linux 网络协议栈]]
+> - [[Linux/网络协议栈与套接字/00 专栏导览|Linux 网络协议栈]]
 > - [[Java/JVM/00 专栏导览|JVM 专栏]]
 
 ## 参考资料

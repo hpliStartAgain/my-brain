@@ -1,8 +1,8 @@
 ---
 title: 13 perf
 date: 2026-05-10
-tags: [perf, SRE, 性能优化]
-keywords: [Profiling]
+tags: [SRE, 性能优化]
+keywords: [Profiling, perf]
 aliases:
   - perf
 ---

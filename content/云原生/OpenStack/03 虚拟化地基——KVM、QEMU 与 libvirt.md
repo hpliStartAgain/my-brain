@@ -20,7 +20,7 @@ aliases: [OpenStack虚拟化地基, Nova与libvirt XML, QEMU设备拼装与三�
 
 今天这篇文章正好从这里接棒，把 `nova-compute` 收到消息之后在宿主机上做的每一个动作掀开给你看。
 
-不过，在正式进入代码和 XML 之前，我必须先帮你把本篇和知识库里另一个姊妹专栏 [[Linux/KVM虚拟化与性能工程/00 专栏导览|Linux KVM 虚拟化与性能工程]] 的边界彻底划清楚。
+不过，在正式进入代码和 XML 之前，我必须先帮你把本篇和知识库里另一个姊妹专栏 [[Linux/KVM虚拟化与沙箱/00 专栏导览|Linux KVM 虚拟化与性能工程]] 的边界彻底划清楚。
 
 两个专栏都会频繁出现 KVM、QEMU、`libvirt`、NUMA 和 `virtio` 这些名词，如果不提前划清分工，你很容易觉得两处都在重复讲同一件事。
 
@@ -34,7 +34,7 @@ aliases: [OpenStack虚拟化地基, Nova与libvirt XML, QEMU设备拼装与三�
 
 看明白这张分工表之后，整篇文章的定位就非常清爽了。
 
-假如某一天你想深究「为什么 Intel VT-x 满足了 Popek 与 Goldberg 判据」「为什么 `vring` 批处理能显著降低中断开销」或者「为什么热迁移在 10 Gbps 网卡上迟迟不收敛」，请直接翻阅 [[Linux/KVM虚拟化与性能工程/00 专栏导览|Linux KVM 虚拟化与性能工程]] 里的对应专篇。
+假如某一天你想深究「为什么 Intel VT-x 满足了 Popek 与 Goldberg 判据」「为什么 `vring` 批处理能显著降低中断开销」或者「为什么热迁移在 10 Gbps 网卡上迟迟不收敛」，请直接翻阅 [[Linux/KVM虚拟化与沙箱/00 专栏导览|Linux KVM 虚拟化与性能工程]] 里的对应专篇。
 
 而今天我们聚焦的问题只有一个：**Nova 这位「管家」，是怎么靠 `libvirt` 这份标准合同，驱动 QEMU 和 KVM 这两位「工人」把云平台里的规格、镜像、云盘与多租户网卡落成真实进程的。**
 
@@ -73,7 +73,7 @@ ioctl(vcpu_fd, KVM_RUN, 0);                       // 3. 切入非根模式跑客
 
 模块化之后，某个外围子模块崩溃或重启不会轻易牵连正在跑的虚机管理；而 `virtlogd` 负责接管 QEMU 控制台和串口日志的文件描述符与滚动切割，避免了过去客户机疯狂刷屏输出时把日志写爆甚至拖死主守护进程的风险。
 
-排查现场时记得先看清 `systemctl` 里跑的是 `libvirtd` 还是 `virtqemud`（更多底层调用链对比可参见 [[Linux/KVM虚拟化与性能工程/01 一台虚拟机如何运行——KVM、QEMU 与 libvirt 的职责与调用关系|一台虚拟机如何运行]]）。
+排查现场时记得先看清 `systemctl` 里跑的是 `libvirtd` 还是 `virtqemud`（更多底层调用链对比可参见 [[Linux/KVM虚拟化与沙箱/01 一台虚拟机如何运行——KVM、QEMU 与 libvirt 的职责与调用关系|一台虚拟机如何运行]]）。
 
 同时别忘了，`nova-compute` 启动时还会先通过 `virsh nodeinfo` 和 `virsh capabilities` 探查宿主机到底有多少物理核、多少内存、分几个 NUMA 节点、支持哪些 CPU 指令集特性，再把这份能力账上报给 Placement，这也是调度器后续能算准「哪台机器装得下这台虚机」的原始依据。
 
@@ -229,7 +229,7 @@ live_migration_tunnelled = false
 
 第三处是 `<cputune>`、`<numatune>` 和 `<memoryBacking>`：这三个块正是 OpenStack `flavor extra_specs`（比如 `hw:cpu_policy=dedicated`、`hw:cpu_thread_policy=isolate`、`hw:numa_nodes=1`、`hw:mem_page_size=large`）和调度器算账后的物化结果。
 
-至于为什么要把 `vCPU` 和内存钉在同一个 NUMA 节点、为什么要关闭宿主机 THP（透明大页）改用显式 2 MB 大页池、以及 SMT 兄弟核为什么会互相拖累，这些宿主机内核层面的性能账已经在 [[Linux/KVM虚拟化与性能工程/02 vCPU 调度与超分——运行队列、Steal Time、绑核和资源竞争|vCPU 调度与超分]] 和 [[Linux/KVM虚拟化与性能工程/03 虚拟机内存——NUMA、HugePages、Balloon 与宿主机内存压力|虚拟机内存]] 里拆透了，这里不再重复。
+至于为什么要把 `vCPU` 和内存钉在同一个 NUMA 节点、为什么要关闭宿主机 THP（透明大页）改用显式 2 MB 大页池、以及 SMT 兄弟核为什么会互相拖累，这些宿主机内核层面的性能账已经在 [[Linux/KVM虚拟化与沙箱/02 vCPU 调度与超分——运行队列、Steal Time、绑核和资源竞争|vCPU 调度与超分]] 和 [[Linux/KVM虚拟化与沙箱/03 虚拟机内存——NUMA、HugePages、Balloon 与宿主机内存压力|虚拟机内存]] 里拆透了，这里不再重复。
 
 不过在 OpenStack 这侧，你必须看清 `nova-compute` 究竟是怎样把 `flavor extra_specs` 里的几行键值对翻译成 `<cputune>`、`<numatune>` 和 `<memoryBacking>` 三组严丝合缝的 XML 约束的。在底层源码里，`nova/virt/hardware.py` 先根据计算节点 `cpu_dedicated_set`、`cpu_shared_set` 与大页池余量算出拓扑解，随后交给 `LibvirtDriver` 生成三层锁定标签。
 
@@ -249,7 +249,7 @@ live_migration_tunnelled = false
 
 `host-model` 会挑一个尽量接近宿主机的命名 CPU 模型加特性旗标，兼容性略好；`custom`（配合上面 `nova.conf` 示例里的 `cpu_models = Cascadelake-Server`）则强制指定一个跨集群最老一代共有的基线模型，牺牲少量新指令换取全集群自由热迁移。
 
-关于 CPU 兼容性与热迁移脏页收敛的边界，你可以延伸阅读 [[Linux/KVM虚拟化与性能工程/05 热迁移性能——脏页速率、收敛、CPU 兼容性与中断时间|热迁移性能]]。
+关于 CPU 兼容性与热迁移脏页收敛的边界，你可以延伸阅读 [[Linux/KVM虚拟化与沙箱/05 热迁移性能——脏页速率、收敛、CPU 兼容性与中断时间|热迁移性能]]。
 
 把这三种 `<cpu mode='...'>` 模式背后的拼装机理再往深处拆一层，核心其实全在 `nova-compute` 读取 `nova.conf` 里的 `cpu_mode`、`cpu_models` 与 `cpu_model_extra_flags`，再结合 `libvirt` 经 `virsh capabilities` 探查到的宿主特征集，决定向客户机暴露哪些 `CPUID` 指令位。选错模式的代价平时完全看不出来，只有等到某天宿主机报故障告警、你急着批量热迁移腾空节点时，才会当场撞墙。
 
@@ -389,7 +389,7 @@ backing file: /var/lib/nova/instances/_base/3a8f1c9e44b2d0917e6a5c2b...
 
 如果某台重 IO 虚机没配 `virtio-scsi` 和独立 `iothread`，磁盘阻塞操作偶尔会把负责响应 VNC、QMP 和其他外设的 QEMU 主事件循环一并拖卡；而当你在线给虚机执行 `virsh attach-device --live` 或 Cinder 卸载卷（`detach`）时，一定要记住卸载磁盘依赖客户机操作系统配合释放 PCI/SCSI 设备，如果虚机内核正死锁或进程占着挂载点不放，卸载请求就会在 `libvirt` 层超时卡死。
 
-关于 `virtio` 共享环形队列 `vring` 与 `vhost` 内核态 IO 路径的微架构细节，你可以对照 [[Linux/KVM虚拟化与性能工程/04 virtio 与 vhost——虚拟磁盘、网卡的 IO 路径和队列|virtio 与 vhost]] 进一步深入。
+关于 `virtio` 共享环形队列 `vring` 与 `vhost` 内核态 IO 路径的微架构细节，你可以对照 [[Linux/KVM虚拟化与沙箱/04 virtio 与 vhost——虚拟磁盘、网卡的 IO 路径和队列|virtio 与 vhost]] 进一步深入。
 
 ## 网络设备拼装：Neutron VIF、`os-vif` 与 TAP、网桥、OVS 接线
 
@@ -670,7 +670,7 @@ flowchart TD
 
 这种案例往往在 `openstack server show` 和 `virsh dumpxml` 里都干净无瑕（`type='kvm'` 与 `virtio` 都正常），真正暴露真相的是宿主机层 `top` 里的 `%st`（Steal Time）飙升或 `vmstat` 里的 `si`/`so` 内存换入换出抖动。
 
-到了这一步，排查视角就顺理成章地交接回我们在开头划定的边界之外：打开 [[Linux/KVM虚拟化与性能工程/02 vCPU 调度与超分——运行队列、Steal Time、绑核和资源竞争|vCPU 调度与超分]] 或 [[Linux/KVM虚拟化与性能工程/03 虚拟机内存——NUMA、HugePages、Balloon 与宿主机内存压力|虚拟机内存]]，沿着运行队列竞争、超分比与噪声邻居继续深挖。
+到了这一步，排查视角就顺理成章地交接回我们在开头划定的边界之外：打开 [[Linux/KVM虚拟化与沙箱/02 vCPU 调度与超分——运行队列、Steal Time、绑核和资源竞争|vCPU 调度与超分]] 或 [[Linux/KVM虚拟化与沙箱/03 虚拟机内存——NUMA、HugePages、Balloon 与宿主机内存压力|虚拟机内存]]，沿着运行队列竞争、超分比与噪声邻居继续深挖。
 
 **三层排障地图能帮你迅速宣布每一层「无辜」，而一旦本地证据走到头，记得把目光投向图外的网络、存储与调度邻居。**
 

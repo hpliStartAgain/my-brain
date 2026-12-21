@@ -159,6 +159,59 @@ GC 年龄的处境类似。对象在新生代每熬过一次回收年龄加一�
 
 可以把 Mark Word 比作公寓门口的电子门牌：平时显示住户信息（哈希）与房龄（GC 年龄），有人要办入住（加锁）时就切换到「已占用」，实在要排队登记（膨胀）就把整本登记簿搬到物业办公室（ObjectMonitor），门牌上只留一个「请到物业办理」的编号。比喻到这里要收住：现实中门牌可以同时显示很多信息，而 Mark Word 一次只能容纳一种解释，这正是所有冲突的根源。
 
+### 2.6 用 JOL 观测对象布局与锁状态
+
+对象头与 Mark Word 的位段读起来抽象，JOL（Java Object Layout）可以把对象在内存中的真实排列、字段偏移和对象头取值直接打印出来，是验证前几节内容最直接的窗口。
+
+```java
+// Maven 依赖：org.openjdk.jol:jol-core
+import org.openjdk.jol.info.ClassLayout;
+import org.openjdk.jol.vm.VM;
+
+public class JOLDemo {
+    public static void main(String[] args) {
+        Object obj = new Object();
+        System.out.println(VM.current().details());
+        System.out.println(ClassLayout.parseInstance(obj).toPrintable());
+    }
+}
+```
+
+在 JDK 8~14 且偏向锁开启时，输出大致如下：
+
+```text
+# Running 64-bit HotSpot VM.
+# Using compressed oop with 3-bit shift.
+# Using compressed klass with 3-bit shift.
+# Objects are 8 bytes aligned.
+
+java.lang.Object object internals:
+OFF  SZ   TYPE DESCRIPTION               VALUE
+  0   8        (object header: mark)     0x0000000000000005 (biasable)
+  8   4        (object header: class)    0x00000480
+ 12   4        (object alignment padding)
+Instance size: 16 bytes
+Space losses: 0 bytes internal + 4 bytes external = 4 bytes lost
+```
+
+输出里有两个值得注意的细节：`new Object()` 在开启压缩指针时占 16 字节，由 8 字节 Mark Word、4 字节压缩类型指针和 4 字节对齐填充组成；Mark Word 最低 3 位是 `101`，对应「可偏向但尚未偏向」的历史状态。换成 JDK 15 及以上版本，偏向锁已经默认关闭，新对象的 Mark Word 不再带偏向位，低两位通常为 `01`；JDK 24 又调整了位段布局。因此不要把某个版本的输出当作常量，JOL 版本也要与 JDK 匹配。
+
+如果要观察加锁后的对象头，可以在同步块内再次打印：
+
+```java
+synchronized (obj) {
+    System.out.println(ClassLayout.parseInstance(obj).toPrintable());
+}
+```
+
+在仍使用栈上 Lock Record 的 JDK 21 及更早实现中，进入同步块后 Mark Word 低位通常变为 `00`（轻量级锁）；JDK 24 起轻量级锁改为线程私有 lock stack，对象头不再保存 Lock Record 指针，这套位段解释不再适用。观测前先确认 JDK 版本，是读 JOL 输出的第一步。
+
+JOL 的用途不限于验证锁状态，在三个工程场景里尤其常用：
+
+- 估算内存足迹：缓存容量规划不能靠「一个对象大概几十字节」的拍脑袋估算，JOL 给出精确的实例大小与字段偏移，乘上条目数才能算出长期存活对象的真实规模。
+- 诊断伪共享：`toPrintable()` 会打印每个字段的偏移量，两个高频写入的字段相距不足 64 字节，就存在落在同一缓存行的风险，可以用字段填充或 `@Contended` 处理。
+- 守护布局契约：字段重排、继承层次和压缩指针都会改变对象布局。在 CI 中保留一份关键对象的 JOL 布局快照，升级 JDK 或调整字段顺序时对比差异，可以提前发现性能回归。
+
 ## 第 3 章 偏向锁：只认一张熟脸
 
 ### 3.1 一个很强的假设
@@ -600,6 +653,16 @@ if (ids != null) {
 Integer 缓存、`Boolean.TRUE` 这类对象同样不适合当锁，原因相同：它们是共享的、全局可得的。任何「从常量池或缓存里取出来的对象」都不该充当锁。
 
 最后一类反例是语义误解：以为 `synchronized` 能解决「可见性以外的问题」。它不保证公平，所以不能拿它做顺序控制；它不保证跨对象的原子性，所以两个账户转账只锁一个账户是错的；它也不能替代 `volatile` 处理「一个写、多个读」的场景。把这些边界想清楚，比记住 Mark Word 的位段更有用。
+
+### 9.4 字符串对象的延伸边界：intern、去重与紧凑字符串
+
+字符串锁的根因是字符串对象可能被全局共享，这与其他「共享可得对象不能当锁」的反例同源。围绕字符串还有三个常被混淆的机制，它们与锁竞争和内存占用有关，但不改变字符串锁的风险：
+
+- `String.intern()` 把字符串放入全局常量池，相同内容返回同一引用。它能减少重复字符串的内存占用，但字符串池本身是全局表，高并发 intern 可能产生同步竞争。若目标只是节省内存，优先考虑 G1 的字符串去重，而不是在业务路径上手动 intern。
+- G1 字符串去重（`-XX:+UseStringDeduplication`）在 GC 标记阶段识别内容相同的字符串并共享底层 `byte[]`，不需要应用代码介入，也不引入新的锁竞争；代价是去重发生在 GC 时而非分配时，且依赖 G1。
+- 紧凑字符串（Compact Strings，JDK 9 的 JEP 254）把 `String` 的底层存储从 `char[]` 改为 `byte[]` 加 coder，Latin-1 字符每个只占 1 字节，纯 ASCII 字符串的内存占用可以减半。字符串通常是 Java 堆中占比很高的对象类型，紧凑化能降低分配速率与 GC 压力，但不会消除「用共享字符串当锁」的问题。
+
+这三项机制都从内存或分配侧改善字符串的成本，而不是让字符串成为更安全的锁对象。锁对象的选择仍应回到本章开头那条原则：私有、稳定、且不对常量池或缓存中共享的对象加锁。
 
 ## 第 10 章 收束
 

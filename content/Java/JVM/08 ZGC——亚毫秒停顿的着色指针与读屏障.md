@@ -1,8 +1,8 @@
 ---
 title: "ZGC——亚毫秒停顿的着色指针与读屏障"
 date: 2026-03-05
-tags: [GC, Java, JVM, NUMA]
-keywords: [Colored Pointer, JDK21, Load Barrier, ZGC, 亚毫秒, 分代ZGC, 并发转移, 着色指针, 读屏障, 自愈屏障, 多重映射]
+tags: [GC, Java, JVM]
+keywords: [Colored Pointer, JDK21, Load Barrier, ZGC, 亚毫秒, 分代ZGC, 并发转移, 着色指针, 读屏障, 自愈屏障, 多重映射, NUMA]
 aliases: []
 ---
 

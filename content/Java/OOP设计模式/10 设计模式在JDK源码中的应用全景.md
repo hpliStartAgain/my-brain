@@ -1,8 +1,8 @@
 ---
 title: "设计模式在JDK源码中的应用全景"
 date: 2026-11-19
-tags: [IO, Java, OOP, 并发编程, 设计模式]
-keywords: [java.io, FilterInputStream, available, Reader Writer 两棵树, Comparator, Runnable, Callable, Iterator, Spliterator, ThreadPoolExecutor, Executors 工厂方法, CompletableFuture, ThreadLocal, ThreadLocalRandom, Collections 包装, 虚拟线程]
+tags: [Java, OOP, 并发编程, 设计模式]
+keywords: [java.io, FilterInputStream, available, Reader Writer 两棵树, Comparator, Runnable, Callable, Iterator, Spliterator, ThreadPoolExecutor, Executors 工厂方法, CompletableFuture, ThreadLocal, ThreadLocalRandom, Collections 包装, 虚拟线程, IO]
 aliases: []
 ---
 

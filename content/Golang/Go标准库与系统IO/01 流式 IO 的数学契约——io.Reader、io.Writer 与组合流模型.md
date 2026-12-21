@@ -1,8 +1,8 @@
 ---
 title: "流式 I/O 的数学契约——io.Reader、io.Writer 与组合流模型"
 date: 2026-10-07
-tags: [Golang, IO, 系统调用]
-keywords: [EOF, ReaderFrom, TeeReader, WriterTo, io.Copy, io.Pipe, io.Reader, io.Writer, 短读, 组合子, 部分写, 流式契约, 装饰器模式]
+tags: [Golang]
+keywords: [EOF, ReaderFrom, TeeReader, WriterTo, io.Copy, io.Pipe, io.Reader, io.Writer, 短读, 组合子, 部分写, 流式契约, 装饰器模式, IO, 系统调用]
 aliases: []
 ---
 
@@ -496,7 +496,7 @@ processMessage(hdr, body)  // 此时 n == len(body)，完整处理
 
 由此可见，`io.Reader`/`io.Writer` 这两个看似平淡的接口，承载的远不止"读写字节"的物理动作——它们是一套形式化的契约、一个组合子的基座、一种把异构数据源统一为同一种流的工程哲学。理解这套契约的完整语义，才能在具体场景里因地制宜：什么时候用 `io.Copy` 就够了、什么时候必须手动循环、什么时候该加 `LimitReader` 兜底、什么时候该用 `io.Pipe` 做背压流控。没有放之四海皆准的做法，只有对契约的精确理解，才能让你在每种场景下做出合适的取舍——而这，正是流式 I/O 这堂数学契约课的真正落点。
 
-`io.Reader` 的契约并不是孤立存在的，它与 [[Golang/Go语言核心/00 专栏导览|Go 语言核心]] 专栏里讨论的 string/slice 数据语义、[[Golang/Go并发编程/00 专栏导览|Go 并发编程]] 里的 Goroutine 协作模型，以及 [[Linux/网络协议栈与IO/00 专栏导览|网络协议栈与 IO]] 专栏里的文件描述符、Page Cache 等系统事实紧密相连。在 [[Golang/Go标准库与系统IO/00 专栏导览|本专栏]] 的下一篇里，我们会走进 `bufio` 的世界，看看在 `io.Reader` 的朴素契约之上，一层用户态缓冲究竟能带来怎样的性能与 API 表达力的双重跃升。
+`io.Reader` 的契约并不是孤立存在的，它与 [[Golang/Go语言核心/00 专栏导览|Go 语言核心]] 专栏里讨论的 string/slice 数据语义、[[Golang/Go并发编程/00 专栏导览|Go 并发编程]] 里的 Goroutine 协作模型，以及 [[Linux/网络协议栈与套接字/00 专栏导览|网络协议栈与 IO]] 专栏里的文件描述符、Page Cache 等系统事实紧密相连。在 [[Golang/Go标准库与系统IO/00 专栏导览|本专栏]] 的下一篇里，我们会走进 `bufio` 的世界，看看在 `io.Reader` 的朴素契约之上，一层用户态缓冲究竟能带来怎样的性能与 API 表达力的双重跃升。
 
 ---
 

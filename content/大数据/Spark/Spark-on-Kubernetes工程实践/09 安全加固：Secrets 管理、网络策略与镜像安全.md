@@ -609,8 +609,8 @@ restricted 管的是 Pod 安全上下文这一层，网络、凭据、审计、�
 
 > [!info] 关联阅读
 > - [[大数据/Spark/Spark-on-Kubernetes工程实践/00 专栏导览|同专栏导览]]
-> - [[Linux/文件系统/00 专栏导览|Linux 文件系统]]
-> - [[Linux/网络协议栈与IO/00 专栏导览|Linux 网络协议栈]]
+> - [[Linux/文件系统与存储/00 专栏导览|Linux 文件系统]]
+> - [[Linux/网络协议栈与套接字/00 专栏导览|Linux 网络协议栈]]
 > - [[Java/JVM/00 专栏导览|JVM 专栏]]
 
 ## 参考资料
