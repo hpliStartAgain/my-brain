@@ -1,8 +1,8 @@
 ---
 title: "04 Watch 与 Lease——事件流与带时限的键"
 date: 2026-11-02
-tags: [etcd, Kubernetes, MVCC, 服务发现, 分布式锁, 中间件]
-keywords: [Lease, gRPC, Watch]
+tags: [etcd, Kubernetes, MVCC, 分布式锁, 中间件]
+keywords: [Lease, gRPC, Watch, 服务发现]
 aliases: []
 ---
 
@@ -291,7 +291,7 @@ sequenceDiagram
 
 etcd 用 `ErrCompacted` 表达「你要的历史已经不存在」，Kubernetes 在上层用 `410 Gone` 表达同一件事。官方文档对客户端的要求非常明确，识别 `410 Gone`，清空本地缓存，重新做 Get 或 List，从响应里带回来的 `resourceVersion` 重新开始 Watch。文档还给出了一个口径，Kubernetes 使用 etcd 3 时默认只保留最近 5 分钟的变更历史，这条口径来自 apiserver 默认每 5 分钟的一次压缩，而非 etcd 自身的默认，后者的自动压缩默认关闭。文档里另一句提醒容易被跳过，一个给定的 Kubernetes 服务端只保留有限时间的历史，所以客户端必须能容忍 410，而不能指望重试到成功。断线时长与压缩窗口的比值因此决定了恢复代价，这个比值应当被当成容量规划的一部分，而不是事故之后才发现的问题。
 
-为了缓解历史窗口太短的问题，Kubernetes 引入了 Bookmark 事件，一个只有 `metadata.resourceVersion` 的特殊事件，标记「在你要的这个版本之前的所有事件都已经发给你了」。把 Bookmark 与 etcd 的 progress notify 放在一起看，会发现它们是同一思路在两个层次上的实现，一个是空响应携带进度，一个是空事件携带进度。这一整章在 [[云原生/Kubernetes/kubernetes之API Server/05 List-Watch 机制与 Informer 框架|List-Watch 与 Informer]] 里有更完整的展开，本篇只关心它与 etcd 原语的接口处。
+为了缓解历史窗口太短的问题，Kubernetes 引入了 Bookmark 事件，一个只有 `metadata.resourceVersion` 的特殊事件，标记「在你要的这个版本之前的所有事件都已经发给你了」。把 Bookmark 与 etcd 的 progress notify 放在一起看，会发现它们是同一思路在两个层次上的实现，一个是空响应携带进度，一个是空事件携带进度。这一整章在 [[云原生/Kubernetes核心原理与架构/08 List-Watch 与 Informer 架构——Reflector、DeltaFIFO、Indexer 与控制器工作队列|List-Watch 与 Informer]] 里有更完整的展开，本篇只关心它与 etcd 原语的接口处。
 
 ---
 

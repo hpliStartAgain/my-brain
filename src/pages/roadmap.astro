@@ -97,12 +97,12 @@ const TRACKS: TrackDef[] = [
     tagline: "深入控制面对象设计、API Server、调度器以及底层容器与云网络数据面",
     accent: "#5c8c66",
     steps: [
-      { title: "Docker 容器与运行时", folderPath: "云原生/Docker", stage: "先修筑基", desc: "Namespace、Cgroups、OverlayFS 与容器安全边界" },
-      { title: "K8s 架构深度剖析", folderPath: "云原生/Kubernetes/Kubernetes架构深度剖析", stage: "先修筑基", desc: "声明式 API 哲学、etcd 状态流转与生产管控" },
-      { title: "K8s API Server 深度解析", folderPath: "云原生/Kubernetes/kubernetes之API Server", stage: "核心机理", desc: "认证鉴权、准入控制、Informer 与 List-Watch" },
-      { title: "K8s 控制器和调度器", folderPath: "云原生/Kubernetes/kubernetes控制器和调度器", stage: "核心机理", desc: "Reconcile 调谐循环、Predicates 与 Priorities" },
-      { title: "K8s 网络原理与 CNI 插件", folderPath: "云原生/Kubernetes/kubernetes网络原理与插件", stage: "生产实战", desc: "veth、Bridge、Overlay、Calico BGP 与 Cilium" },
-      { title: "云网络数据面与故障定位", folderPath: "云原生/云网络数据面与故障定位", stage: "生产实战", desc: "OVS 流表、Conntrack 丢包与跨宿主链路排查" },
+      { title: "容器运行时与镜像原理", folderPath: "云原生/容器运行时与镜像原理", stage: "先修筑基", desc: "Namespace、Cgroups v2、OverlayFS、containerd 与安全边界" },
+      { title: "Kubernetes 核心原理与架构", folderPath: "云原生/Kubernetes核心原理与架构", stage: "核心机理", desc: "声明式 API、API Server、控制器、CSI、CNI/Gateway 与调度器" },
+      { title: "Operator 与控制面扩展", folderPath: "云原生/Operator与控制面扩展", stage: "核心机理", desc: "CRD 多版本、controller-runtime、幂等状态机与 Finalizer" },
+      { title: "Istio 服务网格与 Ambient", folderPath: "云原生/服务网格", stage: "生产实战", desc: "xDS 控制面、Envoy Filter 链、零信任 mTLS 与 Ambient Mesh" },
+      { title: "云网络数据面与故障定位", folderPath: "云原生/云网络数据面与故障定位", stage: "生产实战", desc: "OVS 流表、Conntrack 丢包、抓包实验与 OVN 逻辑流" },
+      { title: "AI 算力集群工程", folderPath: "云原生/AI算力集群工程", stage: "生产实战", desc: "NVLink 拓扑、GPU 调度、Gang Scheduling 与断点续训" },
     ],
   },
   {

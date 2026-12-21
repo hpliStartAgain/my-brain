@@ -1,506 +1,716 @@
 ---
-title: "流量管理——VirtualService、DestinationRule与灰度发布"
-date: 2026-03-05
-tags: [Istio, 云原生, 服务网格]
-keywords: [DestinationRule, VirtualService, 故障注入, 流量管理, 灰度发布, 金丝雀]
-aliases: []
+title: "04 流量管理——VirtualService、DestinationRule与灰度发布"
+date: 2026-12-16
+tags: [云原生, 服务网格, Istio, 网络, 故障排查]
+keywords: [VirtualService, DestinationRule, RDS, CDS, EDS, 金丝雀发布, 流量镜像, 故障注入, Gateway API, istioctl]
+aliases: [Istio流量管理与灰度发布, VirtualService与DestinationRule]
 ---
 
-# 流量管理——VirtualService、DestinationRule与灰度发布
+# 04 流量管理——VirtualService、DestinationRule与灰度发布
 
 **摘要：**
 
-前三篇搭好了网格的骨架：控制面编译策略、数据面逐包执行。本篇进入这套机器最高频的使用场景——流量管理，回答"如何声明流量行为并让它安全落地"。文章先论证 Kubernetes Service 在路由语义上的天花板：L4 随机转发、副本数即流量比、无版本概念，这些不是缺陷而是它的抽象层次使然；然后拆解 Istio 流量管理的两块核心拼图——VirtualService 承载"路由与行为"、DestinationRule 承载"目标与策略"，两者经 host 名字松耦合绑定的设计深意；接着把灰度发布做成完整的工程闭环：按权重金丝雀、按 Header 精准路由、流量镜像与暗发布，配上步进式放量的操作序列与数据库兼容性的前置约束；随后讲清超时、重试、熔断、故障注入四类弹性行为的语义与相互作用；最后盘点常见误区与排障清单。读完全文你应当能回答两个问题：一次"放 5% 流量给新版本"的发布要怎么声明才不踩坑，以及发布出问题时流量行为应该到哪里核对。
+在控制面与 Envoy 数据面引擎全部跑通之后，服务网格真正交付给业务和发布工程师的第一张王牌就是声明式流量管理。本文沿着「Kubernetes Service 为何做不了精细灰度 → VirtualService 与 DestinationRule 为何拆成两个松耦合对象 → 金丝雀、Header 路由与暗发布镜像推演 → 超时、重试预算、故障注入与 Gateway API 接轨 → 规则不生效四步排查顺序」这条因果主线展开。我们先从 `kube-proxy` 的四层均匀转发机制入手，算清为什么「靠调整副本数凑流量比例」会在自动扩缩容、长连接复用与地域灾备场景下彻底失真；随后扒开 `VirtualService` 编译为 Envoy RDS 路由表、`DestinationRule` 编译为 CDS 集群与 EDS 端点子集的映射真相，厘清两者按变更频率和权限边界解耦的工程取舍，并拆解 `ServiceEntry`、`delegate` 委派、`tcp`/`tls` 路由块与 `REGISTRY_ONLY` 背后的 `BlackHoleCluster` 机制；接着用真实 YAML 推演权重金丝雀、`consistentHash` 一致性哈希会话绑定、追加 `-shadow` 头部且只发不收响应的异步流量镜像，以及「Istio 默认关闭路由超时却默认开启 2 次重试」引发的级联延迟、熔断联动与 Gateway API（GAMMA）标准化演进；最后给出 `istioctl analyze`、`proxy-status`、`proxy-config routes/clusters/endpoints` 与端口协议命名的四步排障序列，帮你彻底告别配置下发后流量纹丝不动的盲区。
 
----
+## 从 kube-proxy 说起：为什么 Kubernetes Service 扛不住精细灰度
 
-## 第 1 章 Service 的天花板：为什么需要新的路由语言
+今天我和你分享的主题是：Istio 究竟是如何通过 `VirtualService` 和 `DestinationRule` 这两个声明式对象，把微服务世界里的灰度发布、流量镜像和故障注入从「改业务代码与人肉运维」变成可编程基础设施的。
 
-### 1.1 K8s Service 只回答了一个问题
+在上一篇文章 [[云原生/服务网格/03 Envoy代理——线程模型、Filter链与连接管理|03 Envoy代理]] 中，我已经为你拆解了 Envoy 单主线程加多 Worker 事件循环、四级过滤管线以及熔断器和异常点检测的内部运行机理。
 
-先公平地评估 Kubernetes Service 能做什么。它回答的问题是"这个服务名背后的实例集合是谁"——稳定域名、负载均衡、端点摘除，三件事在 L4 层干净利落，[[06 Service底层实现——kube-proxy、iptables与IPVS|kube-proxy 的机制篇]] 也证明它把 L4 做得足够好。但灰度发布的时代问题恰好在它的语义之外：新版本要上线，流量按什么规则、以什么比例、在什么条件下流过去——Service 的配置模型里没有"版本"、没有"比例"、没有"条件"，它只有一个均匀转发到一个端点集合的抽象。连它唯一沾边的会话保持（sessionAffinity）也只支持 ClientIP 的 L4 级黏连，按内容、按用户的路由完全缺席。
+不过，Envoy 内部那一套精密的 `Listener`、`Router` 和 `Cluster` 数据结构，归根到底还是运行在数据面容器里的机器指令；对于每天都要上线新版本、做金丝雀发布和异常演练的业务团队来说，我们总不能每次调整 `5%` 的流量比例都去手写几百行 Envoy JSON 配置。
 
-| 发布需求 | K8s Service 的现实 |
-| :--- | :--- |
-| 新版本承接 5% 流量 | 无法按比例分流，只能调副本数比 |
-| 特定用户访问新版本 | 无请求级匹配能力，L4 不认识 Header |
-| 生产流量复制到测试版本 | 不存在此概念 |
-| 新版本异常时快速回切 | 只能改镜像或副本，回滚以分钟计 |
-| 跨集群统一灰度策略 | Service 不跨集群，策略无法全局声明 |
+要理解 Istio 流量管理 API 为什么长成今天这个样子，我们必须先退回到一个更基础的问题：Kubernetes 自己本来就已经提供了 `Service` 对象来做服务发现和负载均衡，为什么我们不能直接拿 `Service` 来做灰度发布呢？
 
-这张表里最经典的困境是**副本数即流量比**：10 个副本的 Deployment 想放 5% 流量给新版本，得部署一个 1 副本的新 Deployment，同时把旧版本缩到 19 副本——流量比与副本数死死绑定，想放 0.5% 就得把总副本数凑到 200 个。而且副本是随滚动更新漂移的，流量比随之漂移——用部署拓扑表达流量意图，就像用水泥浇筑来表达菜单：能做，但每改一次都要砸墙。
+我们在前面介绍过 [[云原生/Kubernetes核心原理与架构/16 Service、EndpointSlice 与 kube-proxy——从 iptables、IPVS 到 nftables 与 eBPF LB|Service 与 kube-proxy]] 的工作原理，其实答案就藏在 `kube-proxy` 的抽象层级里。
 
-### 1.2 反事实：没有路由语言的世界
+在标准的 Kubernetes 集群中，无论是基于 `iptables` 还是 `IPVS` 模式，一个 `Service` 所做的事情都非常纯粹：它为背后一组带有相同标签的 Pod 提供一个稳定的虚拟 VIP（ClusterIP）和集群内部域名，然后由节点上的 `kube-proxy` 监听 `EndpointSlice` 变化，把发往这个 VIP 的四层 TCP 或 UDP 数据包，近似均匀地轮询转发给背后所有就绪状态的 Pod IP。
 
-把这层缺失放大到组织尺度，能看到灰度发布的各个工序都在原始状态下运转。按用户分流靠业务代码：每个服务里长出"if 用户在灰度名单就走新逻辑"的分支，名单逻辑本身也要维护、也要发版，半年后没人说得清有多少处这样的开关散落在仓库里。镜像验证靠手工：在网关上配一份"复制转发"的特殊规则，改一次验证目标要登录一次网关，验证完还要记得删。快速回切靠重新部署：旧镜像重新拉起、健康检查通过、端点恢复，全程以分钟计，而故障在以秒计地扩散。这些原始形态并不是不可用，而是每一次执行都要人肉投入、每一次投入都是一次风险敞口。路由语言的本质是把这套流程从"运维操作序列"变成"声明式对象"——声明可以评审、可以版本化、可以自动化，这正是第 2 章两块拼图的意义所在。这些原始形态还有一个共同的隐性成本：**它们都不可审计**。名单逻辑散在代码里、网关规则活在配置文件里、回切动作依赖值班者手速——发布流程的每一次实际执行长什么样，没有任何一份记录能完整还原。声明式对象落到 Git 仓库后，"谁在什么时间把权重改成多少、经过谁评审"成为仓库历史的一部分，流程的可审计性随之而来——这一点在合规场景里往往比效率更重要。
+你看，站在四层网络转发的立场上，`Service` 做得非常干净利落；可一旦业务团队拿着真实发布的诉求找上门来，它立刻就会暴露出两个跨不过去的天花板。
 
-把这一章的判断浓缩成一句话：K8s Service 解决了"地址稳定"的问题，却没有解决"流量语义"的问题——前者让服务可被调用，后者让变更可被驾驭。服务数量少、变更频率低时，后一个问题可以靠人力扛；规模与频率上来之后，它就需要一门机器可执行的流量语言，以及一门能驾驭这门语言的发布工程。本章剩下的篇幅，就是把这门语言与这门工程讲清楚。
+第一个天花板，叫作「副本数即流量比例」。
 
-### 1.3 路由需要的语言能力
+假设你手里有一个名叫 `reviews` 的核心服务，`v1` 稳定版本当前在生产环境跑了 `10` 个 Pod 副本；现在你要上线 `v2` 新版本，而且老板要求为了控制爆炸半径，一开始只能放 `5%` 的线上流量去 `v2` 试探一下。
 
-把灰度发布的真实需求翻译成路由语言，至少需要四类表达能力：**匹配**（这次请求满足了什么条件——路径、Header、用户身份）、**分流**（满足条件的流量按什么比例去往哪里）、**目标描述**（"新版本"这个概念如何在实例层面定义）、**行为修饰**（超时多久、失败重试几次、是否镜像一份）。K8s Service 一类都没有，而 Istio 的答案分两个对象：VirtualService 承载匹配、分流与行为修饰，DestinationRule 承载目标描述。接下来两节分别解剖，然后再看两者如何咬合。
+如果只依赖 Kubernetes 原生的 `Service`（用一个只匹配 `app: reviews` 的标签把 `v1` 和 `v2` 两个 Deployment 挂在同一个 `Service` 下面），你很快就会发现一个非常荒谬的数学算式：要想让 `kube-proxy` 把恰好 `5%` 的连接转给 `v2`，你除了部署 `1` 个 `v2` 副本之外，还必须咬着牙把原本只要 `10` 个副本就够用的 `v1` 硬生生扩容到 `19` 个副本，让 `1 / (19 + 1)` 刚好等于 `5%`。
 
----
+这还不是最糟糕的。倘若下一次你们团队想要做更谨慎的 `1%` 甚至 `0.5%` 灰度试探，难道为了放这千分之五的流量，你要提前把老版本扩出整整 `199` 个空转浪费钱的 Pod 吗；更要命的是，一旦线上开启了 HPA 水平自动扩缩容，或者某个 `v1` Pod 因为 OOM 临时重启，总副本基数一变，原本凑好的流量比例立刻就会跟着原地漂移。
 
-## 第 2 章 两块拼图：VirtualService 与 DestinationRule
+第二个天花板，是四层转发展不开七层业务语义。
 
-### 2.1 VirtualService：一份"条件-动作"表
+在 `iptables` 或者 `IPVS` 内核模块眼里，一个网络数据包只有源 IP、源端口、目的 IP 和目的端口这四个数字，内核既不认识 HTTP 协议里的 `URI` 路径和请求方法，也看不懂请求头里的 `Cookie`、`User-Agent` 或者 `x-canary-user: beta` 灰度标记。即便是 `Service` 唯一提供的一点会话保持选项 `sessionAffinity: ClientIP`，它也只能死板地按客户端源 IP 做哈希黏连——在网关代理、NAT 出口或者同机房调用方集中的微服务环境里，成千上万个真实用户的请求全是从同一个入口网关 IP 发出来的，按源 IP 黏连只会把所有流量一股脑全砸到同一台后端 Pod 上。
 
-VirtualService 的心智模型是一张条件-动作表：请求进来，自上而下逐条匹配 `match` 条件，命中即执行 `route` 动作，都不命中则走兜底路由。一份典型的声明长这样：
+不仅如此，HTTP/2 与 gRPC 普及之后，四层连接复用进一步放大了 `kube-proxy` 的盲区：只要调用方与某个旧版本 Pod 建立起一条长驻 gRPC 连接，哪怕后续新版本的 Pod 已经扩容上线，只要这条 TCP 连接不断开，`iptables` 和 `IPVS` 就根本不会再有重新调度新请求的机会，所有流量依然顺着老连接死死灌进旧实例。而在跨可用区乃至多集群灾备场景下，原生 `Service` 也缺少精细的地域亲和优先级与权重故障转移语义，只能借助 `Topology Aware Routing` 做粗粒度的同区就近转发，一旦业务需要「主可用区承担 `90%`、备可用区承担 `10%`」或者按区域做比例摘流，单靠 `Service` 依然无从下手。
+
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart LR
+    subgraph L4["传统 K8s Service（L4 强绑定模式）"]
+        direction TB
+        C1["调用方请求"] --> KP["kube-proxy iptables / IPVS<br/>仅识别四层 IP 与端口"]
+        KP -->|"19/20 连接（受制于副本数）"| V1A["reviews-v1（被迫扩到 19 副本）"]
+        KP -->|"1/20 连接"| V2A["reviews-v2（1 副本）"]
+    end
+
+    subgraph L7["Istio 网格流量管理（L7 解耦模式）"]
+        direction TB
+        C2["调用方 Envoy Sidecar"] -->|"按 Header 匹配或 RDS 权重计算"| VS["VirtualService + DestinationRule"]
+        VS -->|"x-user: internal（100% 命中）"| V2B["reviews-v2（仅需 2 副本）"]
+        VS -->|"其余普通流量 95% / 5%"| V1B["reviews-v1（保持 10 副本不变）"]
+    end
+
+    classDef old fill:#44475a,stroke:#ffb86c,color:#f8f8f2
+    classDef mesh fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef target fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+
+    class C1,KP,V1A,V2A old
+    class C2,VS mesh
+    class V1B,V2B target
+```
+
+图 1 Kubernetes Service 四层副本耦合转发与 Istio 七层声明式解耦转发的机制对比
+
+如上图所示，在没有服务网格之前，为了绕过 `Service` 的这两道天花板，很多研发团队不得不把 `if user in canary_whitelist` 这类路由判断写死在每个微服务的业务代码或 SDK 里，或者每次发布前由运维人员登录边缘 Nginx 手工改配置再 `reload`。这种做法不仅让发布逻辑和业务代码纠缠在一起、每次切流究竟影响了谁根本无从追溯审计，而且一旦新版本出现故障，重新回退镜像往往要花上几分钟时间。
+
+于是，**把实例扩缩容的物理拓扑与请求匹配的流量路由规则彻底拆开，让团队能够像写声明式 API 一样按七层语义编排流量，这就是 Istio 流量管理存在的第一性动机。**
+
+顺着这个需求往下推演，一门合格的声明式流量语言至少必须同时表达清楚四件事：第一是按什么七层条件「匹配」请求，第二是匹配之后按什么比例「分流」到哪个目标，第三是如何把服务背后混在一起的 Pod 划分成具体的版本「目标子集」，第四是请求发出去后怎么施加超时、重试、熔断或镜像等「行为策略」。
+
+## 为什么拆成两个对象：VirtualService 与 DestinationRule 的编译边界
+
+很多工程师在刚接触 Istio 时，看到需要同时编写 `VirtualService` 和 `DestinationRule` 两份 YAML 才能完成一次灰度发布，都会本能地产生一个疑问：既然一次流量路由既要指定比例、又要声明后端版本和连接池，为什么 Istio 不把它们合并成一个统一的 `TrafficPolicy` 大对象，偏偏要拆成两张需要靠 `host` 名字隔空对齐的配置文件呢？
+
+要解开这个设计谜题，最好的方式不是背概念，而是直接把两份真实 YAML 摆到桌面上，用 `istioctl` 看一看 `istiod` 到底把它们分别编译成了 Envoy 里的哪两套数据结构。
+
+我们先看第一块拼图 `VirtualService`。
+
+你可以把 `VirtualService` 的核心心智模型理解为一张运行在七层代理上的「条件-动作路由表」：当客户端 Sidecar 或者入口网关收到一个发往目标服务的请求时，它会沿着 `http` 规则列表自上而下依次比对 `match` 条件，一旦命中第一条规则就立刻执行对应的 `route` 分流动作，不再继续往下看。比如下面这份控制 `reviews` 服务灰度的典型配置：
 
 ```yaml
-apiVersion: networking.istio.io/v1beta1
+apiVersion: networking.istio.io/v1
 kind: VirtualService
 metadata:
-  name: reviews
+  name: reviews-route
+  namespace: default
 spec:
-  hosts: [reviews]
+  hosts:
+  - reviews.default.svc.cluster.local
+  gateways:
+  - mesh
+  - bookinfo-gateway
   http:
-  - match:                      # 精准路由：内测用户全量进 v2
+  - name: internal-beta-users
+    match:
     - headers:
-        end-user: {exact: jason}
+        x-canary-user:
+          exact: beta
     route:
-    - destination: {host: reviews, subset: v2}
-  - route:                      # 兜底：其余流量 90/10 分流
-    - destination: {host: reviews, subset: v1, weight: 90}
-    - destination: {host: reviews, subset: v2, weight: 10}
+    - destination:
+        host: reviews.default.svc.cluster.local
+        subset: v2
+  - name: default-canary-split
+    route:
+    - destination:
+        host: reviews.default.svc.cluster.local
+        subset: v1
+      weight: 90
+    - destination:
+        host: reviews.default.svc.cluster.local
+        subset: v2
+      weight: 10
 ```
 
-五处细节值得逐个点名。其一，`hosts` 声明这份规则服务谁——可以是 Kubernetes Service 名，也可以是 Gateway 上的对外域名，一份规则两个用武之地；hosts 还支持通配前缀（如 `*.example.com`），在网关场景下为一批子域名声明统一路由。其二，`match` 的匹配维度覆盖面比多数人预期的宽，常用维度如下：
+读懂这段 YAML 时，有四处极容易被初学者忽略的关键机制。
 
-| 匹配维度 | 写法 | 典型用途 |
-| :--- | :--- | :--- |
-| uri | exact / prefix / regex | 路径级灰度、API 版本分流 |
-| method | GET / POST / ... | 读写分离路由 |
-| headers | exact / prefix / regex / 存在性 | 内测名单、租户标识、流量打标 |
-| queryParams | exact / regex | 回调、跳转类请求的条件路由 |
-| ignoreUriCase | 布尔 | 路径大小写容错 |
+第一处是 `hosts` 和 `gateways` 字段的生效边界。当你在 `hosts` 里写短名 `reviews` 时，`istiod` 会默认按当前 `VirtualService` 所在的命名空间将它补全为全限定域名 `reviews.default.svc.cluster.local`；可如果你在 `foo` 命名空间里写规则去路由 `bar` 命名空间的服务，写短名就会彻底匹配失灵，必须写出完整 FQDN。
 
-其三，`weight` 是 0 到 100 的整数，两个权重之和不要求刻意凑 100 但语义上是比例分配。其四，规则的顺序就是匹配的优先级——上面这份声明里，内测用户的规则必须排在兜底之前，否则永远轮不到，这是 YAML 列表顺序语义在流量治理里的直接体现。其五，除 http 外还有 `tcp` 与 `tls` 两类路由块，覆盖非 HTTP 流量，语义同构但匹配维度收窄（2.6 节展开）。
+更隐蔽的陷阱在 `gateways` 字段里：如果你完全不写 `gateways`，Istio 默认等价于 `gateways: [mesh]`，代表这条规则只对网格内部所有 Sidecar 代理生效；可一旦你为了对接南北向流量把 `bookinfo-gateway` 加进 `gateways` 列表、却忘了保留保留字 `mesh`，那么网格内部所有服务间调用就会立刻绕过这条 `VirtualService`。
 
-行为修饰也挂在同一层级：`timeout` 声明单次请求的超时（缺省 15 秒），`retries` 声明重试策略，`mirror` 声明镜像目标——它们与路由写在同一个 `http` 块里，属于"这条路由的行为"而非"全局配置"，这个作用域设计让不同路由可以有不同的弹性语义，第 4 章展开。
+在前面这段写法里同时写上 `mesh` 和 `bookinfo-gateway`，才能让入口网关和内部边车复用同一份路由声明（当然如果对内外流量的灰度比例要求不同，也可以分别拆成两条规则并按 `gateways` 条件隔开）。不过在真实落地时我更建议把入口外部规则和内部服务规则分开管理，因为入口网关还要承担路径重写（`rewrite`）、跨域校验以及对不可信外部请求头的清洗职责，把两套变化频率完全不同的规则强行揉在一处反而容易误伤。
 
-一份 VirtualService 从提交到生效的生命周期，是第 02 篇编译链路的具体化：提交时经校验 Webhook 拦截语法与引用错误；随后 istiod 监听到变更，重编译受影响代理的路由表；经 xDS 推送到边车，秒级生效——全程没有实例重启、没有连接中断。变更的成本被压缩到"一次配置提交"，这是灰度发布得以高频迭代的物质基础，也是路由规则必须像代码一样对待（评审、测试、灰度）的原因——变更太便宜的东西，出错也变得容易。
+第二处是 `http` 规则列表的「先命中先执行」顺序求值语义。在上面配置里，精确匹配 `x-canary-user: beta` 请求头的规则排在第一位，而没有写 `match` 的兜底 `90/10` 权重规则排在最后；倘若你一时手抖把兜底规则写在了最前面，后面所有精细匹配条件就会成为永远执行不到的死代码。
 
-### 2.2 DestinationRule：目标的定义书
-
-VirtualService 说"10% 去 v2"，但"v2"这个概念由谁定义？答案是 DestinationRule：subset 给实例集合贴上逻辑名字，trafficPolicy 给这些目标声明治理策略。
+第三处是 `VirtualService` 的「多协议与外部目的地」能力。除了功能最完整的 `http` 路由块，它还提供 `tls` 和 `tcp` 两类路由块：对于客户端自己发起端到端加密且不希望网关提前解密的透传场景，`tls` 块会借助 Envoy 的 `tls_inspector` 监听器过滤器在 TLS 握手 `ClientHello` 阶段嗅探 `sniHosts` 域名并完成转发；而对于 MySQL、Redis 这类既没有 HTTP 语义也没有 SNI 字段的纯四层协议，则交由 `tcp` 块根据目标 `port` 和网段做转发：
 
 ```yaml
-apiVersion: networking.istio.io/v1beta1
-kind: DestinationRule
-metadata:
-  name: reviews
-spec:
-  host: reviews
-  subsets:
-  - name: v1
-    labels: {version: v1}
-  - name: v2
-    labels: {version: v2}
-  trafficPolicy:
-    loadBalancer:
-      simple: LEAST_REQUEST
-    connectionPool:
-      tcp: {maxConnections: 100}
-    outlierDetection:
-      consecutive5xxErrors: 5
-      interval: 10s
-      baseEjectionTime: 30s
+  tls:
+  - match:
+    - port: 443
+      sniHosts:
+      - secure.partner.example.com
+    route:
+    - destination:
+        host: secure.partner.example.com
+        port:
+          number: 443
+  tcp:
+  - match:
+    - port: 3306
+    route:
+    - destination:
+        host: mysql-read.prod.svc.cluster.local
+        subset: replica
 ```
 
-`subsets` 是标签选择器——`labels: {version: v2}` 从 EndpointSlice 里筛出带该标签的实例。这个设计有一个必须刻在脑子里的推论：subset 的实体是 Pod 标签，标签打错，subset 就是空集——上一篇讲过的"无健康上游"（UH）故障，最常见根源就在这里。trafficPolicy 部分则在目标层面落实策略，字段清单与它们的物理落点一一对应：
-
-| trafficPolicy 字段 | 管什么 | Envoy 侧落点 |
-| :--- | :--- | :--- |
-| loadBalancer | 均衡策略与一致性哈希 | Cluster 的 LB 配置 |
-| connectionPool | 连接数、等待队列、空闲超时 | Cluster 的熔断与连接池 |
-| outlierDetection | 被动剔除的灵敏度 | Cluster 的异常点检测 |
-| tls | 目标侧的 TLS 模式 | Cluster 的传输层安全 |
-| portLevelSettings | 按端口覆盖以上策略 | 多端口目标的精细化 |
-
-第 03 篇讲过这些机制在 Envoy Cluster 上的语义——DestinationRule 就是这些 Cluster 字段的人类声明层（机制详见 [[03 Envoy代理——线程模型、Filter链与连接管理|Envoy 数据面篇]]），声明一个 DR 等于给一类目标统一配置"如何被对待"。DR 与 VirtualService 一样遵循声明式的生命周期——提交、校验、编译、经 xDS 下发，全程不触碰实例。两者还有一个容易忽视的差异值得点破：VirtualService 的变更直接影响"下一个请求去哪"，生效即有流量后果；DestinationRule 的多数字段（均衡策略、连接池参数）则要等新连接建立才完全体现，存量连接按旧参数走完。理解这层差异，才能解释为什么改了 DR 的参数、指标却没有立刻变化——不是没生效，是新参数在等新连接。DR 的作用域同样是命名空间级、可用 exportTo 调整——但与 VirtualService 不同，DR 的引用是"按名字全局解析"的：别的命名空间引用 subset 时，解析到的 DR 是目标服务命名空间里的那份。多团队共用一个服务时，DR 的归属权要提前约定——通常归服务提供方维护，调用方只消费 subset 名字，就像消费它的 API 一样。
-
-### 2.3 松耦合绑定的深意
-
-两个对象各管一段，靠 `host` 名字引用绑定——这个松耦合不是随手为之，值得把设计账算清楚。**耦合点最小化**：VirtualService 只需要知道"有个叫 v2 的子集"，不需要知道 v2 由什么标签构成、几个实例、什么负载均衡策略；反过来 DestinationRule 也不知道谁在引用自己。于是两边的变更节奏完全解耦——发布流程改 VirtualService（动路由），容量规划改 DestinationRule（动策略），互不踩脚。
-
-| 维度 | VirtualService | DestinationRule |
-| :--- | :--- | :--- |
-| 回答的问题 | 流量按什么规则走 | 目标是什么、如何对待它 |
-| 核心字段 | match、route、weight、timeout、retries、mirror | subsets、loadBalancer、connectionPool、outlierDetection |
-| 变更的典型节奏 | 跟随发布流程，频繁 | 跟随容量与治理基线，低频 |
-| 谁来改 | 业务团队 | 平台定基线，业务按需覆盖 |
-| 编译产物 | 路由表（RDS） | Cluster 定义（CDS）与端点（EDS） |
-
-松耦合的代价也要说破：**引用是弱校验的**——VirtualService 引用一个不存在的 subset，对象本身合法、Webhook 照样放行，故障要等流量到达时才显形（subset 解析为空集）。生产实践里通常用 CI 流程补强校验（发布前核对 subset 定义），这是声明式系统里"编译期检查不足、流程期补位"的典型案例。
-
-> [!note] 设计哲学：路由逻辑与目标属性为什么分开
-> 把"怎么分流"与"目标是什么"拆成两个对象，本质是把两类不同节奏的变更拆开。路由逻辑跟着发布走——每周每服务可能变更数次；目标属性跟着容量与治理基线走——每月都可能不动一次。合在一个对象里，要么变更互相牵连（改权重必须重提整份策略），要么权限互相越界（发布者拥有了改熔断参数的权力）。对象边界即权限边界，也即变更频率的边界——这条思路在 Kubernetes 的对象设计哲学里有更完整的论述。
-
-### 2.4 两个入口：Gateway 与 sidecar
-
-同一份 VirtualService 经常要服务两个入口：集群外的请求经 Gateway 进来，集群内的请求经 sidecar 转发。语义上两者共用路由规则（`hosts` 同时出现在 Gateway 的 server 声明与 VirtualService 里），差别在入口过滤器的位置——Gateway 是集群边缘独立的 Envoy 部署，sidecar 是每个 Pod 内嵌的代理。这个设计的实用推论是：网关侧与网格侧的路由策略可以保持一致，对外发布比例与对内灰度比例天然同步，不必在两套系统里维护两份各说各话的规则。南北向与东西向的分工（第 01 篇的结论）在这里有了工程细节的支撑。
-
-两个入口的职能侧重仍有差异，混用前值得分清：Gateway 面向外部世界，承担协议终结（TLS 卸载）、域名校验、外部限流这类"边界职能"；sidecar 面向内部服务，承担 mTLS、subset 分流、逐跳观测这类"内部职能"。把内部灰度规则抄到 Gateway 上对外放量，是常见但危险的操作——外部流量的不可控性远高于内部，对外放量策略应独立设计，而非对内策略的镜像。
-
-### 2.5 hosts 与服务发现：网格眼里的"目的地"
-
-`hosts` 字段的取值值得单独交代，因为它是 VirtualService 与现实世界对接的接口。集群内服务直接写短名（`reviews`），解析时按规则所在命名空间展开为 FQDN（`reviews.default.svc.cluster.local`）；跨命名空间引用要写全名，这是多命名空间团队最常见的引用错误来源。目的地也不限于 Kubernetes Service：ServiceEntry 对象可以把外部 API、第三方服务、虚拟机上的遗留系统"注册"进网格的服务目录：
+通过上面这段 `tls` 和 `tcp` 分支可以看出，虽然它们在概念上同样遵循「条件匹配加目标转发」，但因为没有拆开七层 HTTP 报文头，所以也就无法使用按 URI 分流、按 Header 灰度或者异步请求镜像这些高级特性。而如果你要治理集群外部的第三方支付 API 或独立数据库，只需要先通过 `ServiceEntry` 把外部域名注册进网格的服务目录，就能像集群内服务一样套用超时、重试和熔断策略：
 
 ```yaml
-apiVersion: networking.istio.io/v1beta1
+apiVersion: networking.istio.io/v1
 kind: ServiceEntry
 metadata:
   name: external-payment
+  namespace: prod
 spec:
-  hosts: [payment.partner.example.com]
+  hosts:
+  - payment.partner.example.com
   ports:
   - number: 443
     name: https
     protocol: HTTPS
   location: MESH_EXTERNAL
+  resolution: DNS
 ```
 
-注册之后，`payment.partner.example.com` 与集群内服务一样可被路由、可被 mTLS 管理（第 05 篇）、可被观测（第 06 篇）——外部依赖从"网络的盲区"变成"网格的公民"，调用外部服务的超时、重试与熔断也能用同一套语言声明。这是网格"服务目录"视野的声明入口——网格能治理的前提，是目的地先被它看见。
+注册完上面这份 `ServiceEntry` 之后，还有一个在零信任出站治理里非常关键的控制开关值得认识：Istio 的全局出站策略 `meshConfig.outboundTrafficPolicy.mode` 默认是 `ALLOW_ANY`（任何未注册的外部 IP 都能通过 Envoy 的 `PassthroughCluster` 透传出去）；一旦安全团队把它收紧成 `REGISTRY_ONLY`，Envoy 就会把所有未声明在 `Service` 或 `ServiceEntry` 里的未知外连全部导向 `BlackHoleCluster` 直接丢弃断连。
 
-这个"看见"的机制还有一个严格模式值得知道：网格的出站策略可以设为 REGISTRY_ONLY——凡不在服务目录里的目的地一律拒绝出站。它把"应用私自外联"（未申报的第三方调用、数据外发）从网络层堵死，是零信任出站治理的强抓手；代价是任何遗漏注册的合法依赖都会突然不通，开启前必须先以审计模式跑一段时间，盘点全量出站目的地。
+你可以随时进到任意业务 Pod 里查一下 `:15000/clusters`，看到这两个内置的虚拟集群名字时就明白了——开启 `REGISTRY_ONLY` 之前要先以审计模式把所有第三方外部域名登记成 `ServiceEntry`，否则任何遗漏的外部调用在开启瞬间都会撞进 `BlackHoleCluster` 报错失败。
 
-### 2.6 非 HTTP 流量的路由块
-
-http 块之外，VirtualService 还有 tls 与 tcp 两个路由块。tls 块按 SNI 与端口匹配——非终结的 TLS 流量（代理不拆证书）按域名转发，网关场景常见；tcp 块按端口、目的网段、来源网段匹配——数据库、消息队列这类 L4 流量的转发在此声明。一份最简的 tcp 声明长这样：
+第四处则是多团队共享大型网关域名时的拆分策略。在真实的平台架构里，几十个微服务往往共享同一个对外根域名 `api.example.com`，如果把几百条路径路由全塞进同一份 `VirtualService`，很容易引发跨团队互相踩坏配置的风险。为此 Istio 提供了 `delegate` 委派机制：平台团队在根 `VirtualService` 里绑定 `hosts` 和 `gateways`，然后按路径前缀把子路由权委派给各自业务命名空间里的子对象：
 
 ```yaml
-tcp:
-- match:
-  - port: 3306
-  route:
-  - destination: {host: mysql.prod.svc.cluster.local}
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: api-root
+  namespace: ingress-system
+spec:
+  hosts:
+  - api.example.com
+  gateways:
+  - public-gateway
+  http:
+  - match:
+    - uri:
+        prefix: /orders
+    delegate:
+      name: orders-routes
+      namespace: orders-ns
 ```
 
-语义与 http 块同构（条件-动作），但匹配维度与行为修饰明显收窄：没有 HTTP 语义，也就没有按路径分流、按 Header 灰度、按请求镜像——第 03 篇 4.5 节"L4 视野的能与不能"在这里再次应验。声明层的选择已经替你划好了边界：HTTP 享受全谱系治理，非 HTTP 享受安全与转发。
+注意看被委派的 `orders-routes` 子 `VirtualService` 在编写时必须刻意省去 `hosts` 和 `gateways` 字段，且其内部匹配的 URI 必须属于父级 `/orders` 前缀的合法子集；这样一来，订单团队可以高频独立更新自己的子路由表而绝不会越界修改根域名的其他业务路径，同时也彻底避开了并排创建多个同 `host` 顶层对象导致的规则合并冲突陷阱。
 
----
+现在，关键来了：当我们把最初那份 `reviews-route` `VirtualService` 提交进集群后，`istiod` 控制面在内存里究竟把它编译成了 Envoy 里的什么东西呢？
 
-## 第 3 章 灰度发布的完整工程：从声明到收尾
+我们直接找一台已经注入 Sidecar 的调用方 Pod（例如 `productpage-v1`），用 `istioctl proxy-config routes` 把它本地缓存里的真实 Envoy RDS（Route Discovery Service）路由快照拉出来看一眼：
 
-### 3.1 四种发布形态的谱系
+```bash
+$ istioctl proxy-config routes productpage-v1-6c8f7d9b4c-x7k2p -n default --name 9080 -o json
+```
 
-把"新版本如何接流量"的业界方案排开，网格语境下的四种形态各有明确的适用时刻。它们共同的对立面是第 01 篇描述过的原始状态——治理能力散落在部署拓扑与业务代码里；四者的差异在"流量切换的条件与风险承担方式"：
+在返回的 JSON 结构中，剔除掉周围的通用字段后，核心编译产物正是下面这组标准的 Envoy `RouteConfiguration` 数据结构：
 
-| 形态 | 机制 | 适用场景 | 主要风险 |
+```json
+{
+  "name": "9080",
+  "virtualHosts": [
+    {
+      "name": "reviews.default.svc.cluster.local:9080",
+      "domains": [
+        "reviews.default.svc.cluster.local",
+        "reviews",
+        "reviews.default.svc"
+      ],
+      "routes": [
+        {
+          "name": "internal-beta-users",
+          "match": {
+            "prefix": "/",
+            "headers": [
+              { "name": "x-canary-user", "exactMatch": "beta" }
+            ]
+          },
+          "route": {
+            "cluster": "outbound|9080|v2|reviews.default.svc.cluster.local"
+          }
+        },
+        {
+          "name": "default-canary-split",
+          "match": { "prefix": "/" },
+          "route": {
+            "weightedClusters": {
+              "clusters": [
+                { "name": "outbound|9080|v1|reviews.default.svc.cluster.local", "weight": 90 },
+                { "name": "outbound|9080|v2|reviews.default.svc.cluster.local", "weight": 10 }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  ]
+}
+```
+
+请盯紧上面这段 JSON 里的最后几行 `"cluster"` 字段：`VirtualService` 在 Envoy RDS 里压根不知道什么叫「带着 `version: v2` 标签的 Pod IP」，它仅仅是把分流动作翻译成了两串逻辑集群名字——`"outbound|9080|v1|reviews.default.svc.cluster.local"` 和 `"outbound|9080|v2|reviews.default.svc.cluster.local"`。
+
+那么，这两个逻辑集群的名字到底对应哪些真实的后端 Pod、连接过去时用什么负载均衡算法、连接池开多大、节点报错几次会被踢出去呢？这正是第二块拼图 **`DestinationRule`** 接棒的战场。
+
+我们来看与上面 `VirtualService` 配对的 `DestinationRule` 声明：
+
+```yaml
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: reviews-destination
+  namespace: default
+spec:
+  host: reviews.default.svc.cluster.local
+  trafficPolicy:
+    loadBalancer:
+      simple: LEAST_REQUEST
+    connectionPool:
+      tcp:
+        maxConnections: 200
+      http:
+        http2MaxRequests: 1000
+        maxRetries: 10
+    outlierDetection:
+      consecutive5xxErrors: 5
+      interval: 10s
+      baseEjectionTime: 30s
+  subsets:
+  - name: v1
+    labels:
+      version: v1
+  - name: v2
+    labels:
+      version: v2
+    trafficPolicy:
+      loadBalancer:
+        simple: ROUND_ROBIN
+```
+
+把这份配置交给 `istiod` 之后，控制面会立刻拿它去驱动 Envoy 的另外两套协议——**CDS（Cluster Discovery Service）** 和 **EDS（Endpoint Discovery Service）**。我们可以用 `istioctl proxy-config clusters` 直接核验这条编译链路在数据面上的落点：
+
+```bash
+$ istioctl proxy-config clusters productpage-v1-6c8f7d9b4c-x7k2p -n default --fqdn reviews.default.svc.cluster.local
+SERVICE FQDN                        PORT   SUBSET   DIRECTION   TYPE   DESTINATION RULE
+reviews.default.svc.cluster.local   9080   -        outbound    EDS    reviews-destination.default
+reviews.default.svc.cluster.local   9080   v1       outbound    EDS    reviews-destination.default
+reviews.default.svc.cluster.local   9080   v2       outbound    EDS    reviews-destination.default
+```
+
+从这行输出里，所有关系在一秒之内就会彻底豁然开朗：`istiod` 读到 `DestinationRule` 里的 `subsets` 列表后，会在 Envoy 的 CDS 集群定义里分别生成 `SUBSET` 为 `v1` 和 `v2` 的两个独立逻辑 Cluster（名字正好就是前面 RDS 路由表里引用的 `outbound|9080|v1|...` 和 `outbound|9080|v2|...`），同时把 `trafficPolicy` 里的 `LEAST_REQUEST` / `ROUND_ROBIN` 均衡策略、`circuit_breakers` 熔断连接池上限以及 `outlier_detection` 异常点检测参数写进各自的 Cluster 配置里；随后，`istiod` 再顺着 `subsets[].labels`（即 `version: v1` 和 `version: v2`），从 Kubernetes `EndpointSlice` 里把属于同一个 `reviews` Service 的 Pod IP 精准分拣进两份不同的 EDS 端点池。并且如果你名下的一个微服务同时对外暴露了 `9080` 业务端口和 `9090` 管理监控端口，还可以利用 `trafficPolicy.portLevelSettings` 为不同端口单独覆写连接池与负载均衡策略，防止为业务端口收紧的熔断阈值误伤管理监控接口。
+
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart TD
+    VS["VirtualService CRD<br/>match / route / weight / timeout / retries"] -->|"istiod 编译为 RDS"| RDS["Envoy RouteConfiguration<br/>路由表：决定请求去哪个逻辑 Cluster"]
+    DR["DestinationRule CRD<br/>subsets / loadBalancer / connectionPool / outlierDetection"] -->|"istiod 编译为 CDS"| CDS["Envoy Cluster 定义<br/>outbound|9080|v1|... & outbound|9080|v2|..."]
+    K8S["Kubernetes Service + EndpointSlice<br/>Pod 标签 version=v1 / version=v2"] -->|"istiod 按 subset labels 过滤为 EDS"| EDS["Envoy ClusterLoadAssignment<br/>v1 Pod IP 池与 v2 Pod IP 池"]
+    RDS -->|"按 cluster 名称松耦合引用"| CDS
+    CDS -->|"按 eds_cluster_config 绑定"| EDS
+
+    classDef crd fill:#44475a,stroke:#ffb86c,color:#f8f8f2
+    classDef xds fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef k8s fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+
+    class VS,DR crd
+    class RDS,CDS,EDS xds
+    class K8S k8s
+```
+
+图 2 istiod 将 VirtualService 与 DestinationRule 分别编译为 Envoy RDS、CDS 与 EDS 的映射关系
+
+从上图中不难看出，为什么 Istio 宁愿多维护一个 CRD，也不愿把它们合成一张大表。
+
+**把路由规则（VirtualService）和目标策略（DestinationRule）拆成两个靠 host 与 subset 名称松耦合关联的对象，本质上是按变更频率和权限边界对发布控制与容量基线进行解耦。**
+
+在真实的微服务研发组织里，这两份配置的生命周期和操盘手往往完全不同：`VirtualService` 跟着业务发版节奏走，一天之内可能因为金丝雀切流、临时摘流或 A/B 实验改上十几次，权限通常交给业务研发或发布流水线；而 `DestinationRule` 里定义的连接池上限、熔断护栏、异常点摘除灵敏度和上游 TLS 模式，属于保护服务不被打垮的容量与稳定性基线，往往几个月才由平台团队或核心服务负责人调整一次。
+
+如果强行把它们塞进同一个 YAML 对象里，每次发布流水线只是想把灰度权重从 `5%` 调成 `25%`，都不得不连带着把整套连接池和熔断阈值重新提交覆盖一遍，稍有不慎就会把平台基线改歪；反过来，从 RBAC 权限隔离的角度看，拆成两个对象之后，平台管理员只需要放心放开 `VirtualService` 的更新权限给 CI/CD 发布机器人，同时把 `DestinationRule` 的修改权限锁定在少数 SRE 手里，就能天然守住容量护栏。
+
+而且在数据面执行层，两者的生效时序也存在一层极其微妙的差异：`VirtualService` 编译出来的 RDS 路由表，在 Envoy 主线程通过我在上一篇文章讲过的 `ThreadLocal` 指针完成原子切换后，紧接着到达的下一个 HTTP 请求立刻就会按新权重走；而 `DestinationRule` 里的部分参数（比如 TCP 连接池大小、HTTP/2 空闲超时或 TLS 上下文变更）影响的是 `Cluster` 与上游 TCP 连接的建立，对于已经建立好且正在复用的存量上游长连接，新参数往往要等到旧连接空闲回收或新建连接时才体现出来。
+
+当然，这种松耦合设计也不是没有代价。它最大的工程代价在于「弱引用校验」：`VirtualService` 在通过 Kubernetes 校验 Webhook 提交时，Webhook 并不会阻拦你去引用一个根本不存在的 `subset: v3`；于是配置能够顺利下发，可一旦真有请求命中这条规则，由于 Envoy 找不到对应的健康端点池，客户端当场就会收到一个冰冷的 `503 UH`（No Healthy Upstream）报错，因此成熟的发布流水线往往会在提交前先跑一遍静态引用比对来兜住这个编译期缺口。
+
+此外，在多命名空间的大型集群里，如果团队混用了 `exportTo` 导出作用域限制，或者不同命名空间同时定义了指向同一个 `host` 的 `DestinationRule`，`istiod` 在解析时会优先查找调用方所在命名空间，其次才是目标服务所在命名空间以及全局根命名空间——一旦两个团队各写各的 `DestinationRule` 却没协调好 `subsets` 名称，同样会让跨命名空间调用落入空集群陷阱。因此，业界通行的治理规范是把服务的 `DestinationRule` 统一交由服务提供方所在命名空间维护，并通过 `exportTo: ["*"]` 或明确的命名空间白名单显式导出给调用方使用。
+
+为了让你一眼分清这两个核心对象的边界和分工，我把它们的关键维度整理成了下面这张对照表：
+
+| 对比维度 | VirtualService | DestinationRule |
+| :--- | :--- | :--- |
+| 核心职责 | 流量按什么条件匹配、分流去哪里、加什么路由韧性 | 目标服务由哪些子集实例组成、连接过去时如何保护上游 |
+| 关键配置字段 | `hosts`、`gateways`、`match`、`route`、`weight`、`timeout`、`retries`、`mirror`、`fault` | `host`、`subsets`、`trafficPolicy`（`loadBalancer`、`connectionPool`、`outlierDetection`、`tls`） |
+| Envoy xDS 编译产物 | RDS（`RouteConfiguration` 里的 `VirtualHost` 与 `Route`） | CDS（按 `subset` 拆分的 `Cluster`）并驱动 EDS 端点标签过滤 |
+| 典型变更节奏与归属 | 高频随发版变更，归业务发布流水线或 SRE 发布决策者 | 低频随容量规划调整，通常由服务提供方或平台团队维护 |
+| 常见配置失误与症状 | `match` 顺序写反导致精准规则失效；漏写 `mesh` 导致内网规则不生效 | `subset` 标签拼错导致 `503 UH`；连接池阈值设反引发 `503 UO` |
+
+## 灰度发布推演：权重金丝雀、Header 精准路由与暗发布镜像
+
+看清了 `VirtualService` 和 `DestinationRule` 在控制面与 Envoy 内部的编译真相之后，接下来我们就可以站到发布工程师的视角，把日常线上最高频的三种渐进式发布形态——权重金丝雀、Header 精准灰度（含会话一致 A/B 测试）以及暗发布流量镜像——逐一放进真实的配置推演里。
+
+先来看最常规的「权重金丝雀发布」（Canary Release）。
+
+很多团队做金丝雀时容易把「部署新版本」和「切换流量」混成一步，正确的生产工程序列应当严格切分成四个动作：
+
+第一步是「部署不接流」。交付流水线先把带着 `version: v2` 标签的新版 Deployment 部署进集群，同时确保 `DestinationRule` 里已经声明好 `v2` 这个 `subset`，但此时 `VirtualService` 依然保持 `v1: 100`（或者只给内部调试入口）。在这个状态下，`v2` Pod 已经跑完冷启动和就绪探针，但外部生产流量一滴也不会流进来。
+
+第二步是「低权重试探与步进放量」。发布人只需要修改 `VirtualService` 里那两个加起来等于 `100` 的整数权重，先放 `weight: 5` 给 `v2`，观察指标平稳后再依次推进到 `25`、`50` 直至 `100`：
+
+```yaml
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: reviews-route
+  namespace: default
+spec:
+  hosts:
+  - reviews.default.svc.cluster.local
+  http:
+  - route:
+    - destination:
+        host: reviews.default.svc.cluster.local
+        subset: v1
+      weight: 95
+    - destination:
+        host: reviews.default.svc.cluster.local
+        subset: v2
+      weight: 5
+```
+
+第三步是「秒级回滚与观察窗口判定」。假如在放量 `5%` 的十五分钟里，监控面板上 `reviews-v2` 的 `5xx` 错误率或 P99 延迟突然飙升，你根本不需要去回滚 Deployment 镜像或等老 Pod 重新拉起，只需要一条 `kubectl apply` 把 `v2` 的 `weight` 改回 `0`、`v1` 改回 `100`，`istiod` 在几百毫秒到两秒内把新 RDS 推给上游 Envoy，异常流量立刻彻底归零。而在真正决定是否迈向下一个权重台阶时，观察窗口的时长永远应该按「最慢信号的稳定周期」来取——错误率几分钟就能显形，JVM 缓存预热与连接池稳定通常要十几分钟，而涉及订单转化率的业务漏斗甚至需要数小时。
+
+第四步是「版本收敛清理」。当 `v2` 已经承载 `100%` 流量并稳定运行一个安全观察期后，再把旧的 `v1` Deployment 下线缩容，并清理掉 `DestinationRule` 和 `VirtualService` 里对 `v1` 的引用。
+
+这里有一个在真实长连接场景下极容易翻车的细节必须交代清楚：如果上游客户端与 `reviews` 之间走的是 HTTP/1.1 短连接或者 Envoy 已经识别出 HTTP/2 并按请求流（Stream）做七层路由，那么每次修改 `VirtualService` 的权重后，后续请求立刻按新权重分流；但如果某些底层组件（例如数据库代理或被 Envoy 识别为纯 TCP 的未命名端口）走的是长驻四层 TCP 连接，那么只要存量 TCP 连接没有断开重连，新权重就只对「新建连接」生效，存量长连接会继续咬死在老版本实例上。因此，对 gRPC 或长连接服务做灰度步进时，必须留意连接池最大存活时间（`maxConnectionDuration`）或上游服务端主动发送 `GOAWAY` 触发重连的周期，避免对着一条纹丝不动的监控曲线误判放量失败。
+
+当手工执行这套金丝雀序列的发布频率从「每周两次」上升到「每天几十次」时，人工盯盘和改权重本身就会成为新的瓶颈。社区因此演化出了像 Flagger 与 Argo Rollouts 这样的自动化渐进式交付控制器：平台团队把每个步进权重台阶、步进间隔以及对应 Prometheus 的错误率（例如 `istio_requests_total` 返回 `5xx` 占比）和 P99 延迟查询写进 `Canary` 或 `Rollout` CRD 里，控制器就会沿着控制循环每隔一分钟拉取一次监控指标并自动推进 `VirtualService` 权重，一旦任何指标越线就立刻把流量归零回退并触发告警。不过需要明确的是，自动化的边界在于「指标是否越限」，它并不懂得判断「订单转化率缓慢下滑但 HTTP 状态码依然是 `200`」的隐性业务缺陷，因此核心金融和交易链路在推进到大流量台阶时依然需要保留人工门禁确认。
+
+看完了面向普通用户的「按比例随机抽样」，再来看第二种同样高频、但安全感高得多的「Header 精准灰度与一致性哈希 A/B 测试」。
+
+当你的新版本改动涉及核心交易界面或者复杂计费逻辑时，哪怕只放 `1%` 随机流量出去，一旦有 Bug 还是会实打实地伤害到随机挑中的外部真实客户。更稳妥的做法，是先在 `VirtualService` 最顶部插入一条针对内部员工、测试账号或特定灰度租户 Header 的精准匹配规则：
+
+```yaml
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: reviews-route
+  namespace: default
+spec:
+  hosts:
+  - reviews.default.svc.cluster.local
+  http:
+  - match:
+    - headers:
+        x-tenant-tier:
+          exact: internal-qa
+    - queryParams:
+        canary:
+          exact: "true"
+    route:
+    - destination:
+        host: reviews.default.svc.cluster.local
+        subset: v2
+  - route:
+    - destination:
+        host: reviews.default.svc.cluster.local
+        subset: v1
+```
+
+需要留意上面 `match` 数组里的逻辑语法：同一个 `match` 列表项下的多个元素（`- headers: ...` 和 `- queryParams: ...` 是两个独立的 `-` 数组元素）之间是 OR（或）关系，表示只要携带了 `x-tenant-tier: internal-qa` 请求头，或者 URL 查询参数里带有 `canary=true`，就全量放进 `v2`；而如果你把 `headers` 和 `uri` 缩进写在同一个 `-` 列表元素内部，两者之间才会变成 AND（与）关系——同时满足两个条件才算命中。在评审涉及精准灰度的 PR 时，盯紧 YAML 里的这个短横线缩进，能帮你提前拦住大量规则越界放流事故。
+
+顺便把经常和精准灰度混为一谈的「A/B 测试」划一条清晰的工程界线：金丝雀发布追求的是「用最短时间验证新版本有没有比老版本更差」，只要没缺陷就尽快全量替换；而产品驱动的 A/B 测试追求的是「统计显著地比较两个版本谁的转化率更高」，它绝对不允许同一个用户在刷新页面时一会儿掉进 `v1`、一会儿跳进 `v2`。
+
+要保证同一用户在整个实验周期内稳稳固定在同一组，除了靠上层网关种下稳定的版本 Cookie 并用 `headers` 精准匹配外，还可以利用 `DestinationRule` 里基于 `RING_HASH`（或 `MAGLEV`）的一致性哈希负载均衡策略，按请求头里的用户标识或者 Cookie 把同一个用户稳稳哈希到同一组后端实例上：
+
+```yaml
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: reviews-ab-sticky
+  namespace: default
+spec:
+  host: reviews.default.svc.cluster.local
+  trafficPolicy:
+    loadBalancer:
+      consistentHash:
+        httpHeaderName: x-user-id
+        minimumRingSize: 1024
+```
+
+正如我们在上一篇文章讲 Envoy 负载均衡器时提到的，一致性哈希会在内存里构造一张包含成百上千个虚拟节点的哈希环（`minimumRingSize: 1024`），从而在某个节点扩缩容时把路由重排的波及范围缩到最小。如果你选用的不是调用方透传的 `httpHeaderName` 而是 `httpCookie`，Envoy 甚至能在首次请求没有携带该 Cookie 时自动为你签发一个带指定 `ttl` 过期时间的 `Set-Cookie` 响应头，帮前端零改动维持会话粘性；只是切记一点——实验一旦开始，哈希键的选取与实验组实例数量就不要轻易变动，否则哈希环重排会瞬间打乱所有对照实验的统计样本，同时如果该微服务后面依赖的是外置无状态缓存（例如 Redis），在跨版本会话共享期间还要确保缓存序列化的版本字段互相兼容。
+
+最后，如果遇到一种极端高风险的架构重构——比如把旧系统从 Python 重写成 Go，或者彻底更换底层分词与推荐算法引擎——研发团队连内部测试流量都不敢只用手工脚本验证，希望直接拿真实线上百万级生产请求去压测一遍新版本、同时又要保证绝对不能因为新版本崩溃或变慢影响到哪怕一个真实用户，那该怎么办呢？
+
+这就该第三种形态——暗发布流量镜像（Traffic Mirroring / Shadowing）出场了。
+
+我们先看一段标准的流量镜像 `VirtualService` 配置：
+
+```yaml
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: recommendations-mirror
+  namespace: default
+spec:
+  hosts:
+  - recommendations.default.svc.cluster.local
+  http:
+  - route:
+    - destination:
+        host: recommendations.default.svc.cluster.local
+        subset: v1
+      weight: 100
+    mirror:
+      host: recommendations.default.svc.cluster.local
+      subset: v2
+    mirrorPercentage:
+      value: 10.0
+```
+
+这段配置在底层 Envoy 数据面上是如何运行的呢？很多初学者的第一反应会以为 Envoy 是先请求 `v1`、再串行请求 `v2`，其实完全不是那样。
+
+当带有 `request_mirror_policies` 的 RDS 路由规则生效后，客户端 Envoy 在将主请求正常发往 `v1` 实例池的同时，会在内存里克隆出一份异步请求（Fire-and-Forget），按 `mirrorPercentage` 指定的 `10.0%` 采样比例，悄无声息地异步发往 `v2` 实例池。
+
+这里有两条至关重要的 Envoy 数据面实现细节：第一，Envoy 会主动把发往 `v2` 影子副本的请求里 `Host`（HTTP/1.1）或 `:authority`（HTTP/2）头部篡改加上一个 `-shadow` 后缀（例如把 `recommendations` 改成 `recommendations-shadow`），好让 `v2` 侧的访问日志和业务代码能一眼分辨这笔请求是「镜像影子流量」（需要注意的是，如果 `v2` 前端还有一层校验严格域名白名单的网关或应用框架，必须在配置里显式放行 `-shadow` 域名以免被直接 `400/404` 拒掉）；第二，Envoy 只管把影子请求发出去，**根本不会等待 v2 的处理结果，也不会把 v2 返回的 500 错误或超高延迟传回给主调用链**，无论 `v2` 在背后挂得多惨，主线上的真实用户拿到的永远只有 `v1` 的正常响应。
+
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart LR
+    U["调用方应用容器"] -->|"正常请求 Host: recommendations"| E["调用方 Envoy Sidecar"]
+    E -->|"主路径 100% 同步转发"| V1["recommendations-v1<br/>正常处理并返回响应"]
+    V1 -->|"200 OK 返回真实用户"| U
+    E -.->|"异步镜像复制 10%（Fire-and-Forget）<br/>Host 改写为 recommendations-shadow"| V2["recommendations-v2<br/>真实执行全部代码路径"]
+    V2 -.->|"响应结果与报错就地丢弃"| DROP["响应丢弃点（零用户影响）"]
+    V2 -.->|"危险：数据库写入 / 发短信 / 第三方扣款"| DB[("真实外部副作用库")]
+
+    classDef main fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+    classDef shadow fill:#44475a,stroke:#bd93f9,color:#f8f8f2
+    classDef warn fill:#44475a,stroke:#ff5555,color:#f8f8f2
+
+    class U,E,V1 main
+    class V2,DROP shadow
+    class DB warn
+```
+
+图 3 Istio 流量镜像（Mirroring）异步只发不收响应的数据流路径与副作用风险点
+
+从上图中不难看出，流量镜像的「零用户风险」只是对读链路响应而言的，在真实的生产环境里有两个足以引发严重事故的暗坑必须提前打上醒目的警戒线。
+
+> [!warning] 生产避坑：流量镜像的写副作用与数据库 Schema 兼容性边界
+> 第一，流量镜像复制的是 HTTP 请求本身，但 Envoy 无法替你屏蔽请求落到 `v2` 进程内部后产生的真实外部副作用。如果被镜像的接口是一个非幂等的写请求（例如「扣减库存」「创建订单」「发送通知短信」），那么同一笔请求在 `v1` 执行一次之后，还会在 `v2` 的影子世界里真刀真枪地再写一次库、再扣一次款。因此，生产环境中要么只对只读查询接口开镜像，要么确保 `v2` 连着隔离的影子库且代码能识别 `-shadow` 头部或压测染色标记屏蔽外部写调用。第二，无论哪种灰度发布，服务网格只管把字节流按规则发去 `v1` 或 `v2`，**网格完全管不了新旧版本之间的数据协议和数据库 Schema 兼容性**。在灰度共存期间，一切数据库字段变更都必须严格遵守扩张-收缩（Expand-Contract）两阶段惯例（先加新字段兼容双写，待全部旧版本退场后再收缩清理旧字段），绝不能把灰度发布当成纯粹的网络流量配置游戏。
+
+## 流量韧性与标准演进：超时重试、故障注入与 Gateway API 接轨
+
+解决完「流量怎么过去」的问题后，紧接着就来到「流量发过去之后要是遇到网络抖动、下游变慢甚至崩溃该怎么办」的流量韧性（Resilience）领域。
+
+在 `VirtualService` 的同一条 `http` 路由规则下，Istio 允许你把 `timeout`（超时）、`retries`（自动重试）和 `fault`（故障注入）直接声明在路由条目上。比如下面这份针对订单提交接口的完整弹性配置：
+
+```yaml
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: orders-resilience
+  namespace: prod
+spec:
+  hosts:
+  - orders.prod.svc.cluster.local
+  http:
+  - match:
+    - uri:
+        prefix: /api/orders
+    fault:
+      delay:
+        percentage:
+          value: 5.0
+        fixedDelay: 2s
+      abort:
+        percentage:
+          value: 1.0
+        httpStatus: 503
+    route:
+    - destination:
+        host: orders.prod.svc.cluster.local
+        subset: v1
+    timeout: 3s
+    retries:
+      attempts: 2
+      perTryTimeout: 1s
+      retryOn: connect-failure,refused-stream,reset,503
+```
+
+别看这份 YAML 只有二十多行，里面却藏着三个让无数线上系统半夜雪崩的默认行为细节，我们必须一条一条抠出来算清。
+
+第一条必须刻在脑子里的事实，是 Istio 对默认超时的真实行为与 Envoy 原生默认值的反差：在原生的 Envoy 内部，如果不显式配置路由超时，Envoy 默认给每条 HTTP 路由设了 `15 秒` 超时；可到了 Istio 这里，`istiod` 在把 `VirtualService` 编译成 RDS 时，只要发现你没有在 YAML 里写 `timeout` 字段，它会故意把 Envoy 路由的 `timeout` 设成 `0s`——也就是**彻底禁用路由级超时限制，除非底层 TCP 断开否则无限等待**。
+
+为什么要这样设计呢？因为 Istio 社区认为不同业务的正常处理耗时差异极大，贸然套用固定 `15 秒` 可能会莫名其妙掐断大文件下载或报表导出接口；可反过来讲，如果业务团队上线微服务时偷懒不写 `timeout`，一旦某个下游数据库死锁不回包，上游 Envoy 就会傻傻挂着连接一直等下去，把 Worker 内存和上游连接池迅速吃光。因此，在生产环境为所有关键 HTTP 路由显式声明 `timeout` 是不可妥协的铁律。
+
+第二条更隐蔽的默认行为在重试上：**与默认关闭超时截然相反，Istio 默认给每一条 HTTP 路由自动开启了 attempts: 2 的集群级重试策略**（默认 `retryOn` 包含 `connect-failure,refused-stream,unavailable,cancelled` 以及可重试状态码）。
+
+也就是说，即便你的 `VirtualService` 里压根没有写 `retries` 段落，只要遇到建连失败或者上游节点拒流，调用方 Envoy 默认就会自动替你重试最多 `2` 次（总共发出 `3` 次请求）。对于查询接口这能提高成功率，可如果你的系统是一个禁止重复扣款的支付核心写接口，或者应用层 SDK（例如 gRPC Client 或 Resilience4j）自己也配了一套 `2` 次重试，两边叠乘起来，一次下游卡顿就会在微秒级放大成 `(1 + 2) * (1 + 2) = 9` 倍的流量洪峰直接把本就脆弱的下游彻底打死——对非幂等写接口显式声明 `attempts: 0` 关闭重试，或者把网格与 SDK 的职责彻底切分（网络连接抖动重试与超时交给网格统一管，而业务异常降级 Fallback、幂等键设计与业务级舱壁隔离留在应用代码里），才是上线前的正确姿势。
+
+第三条核心法则，是整条调用链的「超时与 `perTryTimeout` 逐层预算推演」。
+
+在上面这段 `orders-resilience` 配置里，总超时 `timeout: 3s` 是客户能等待的绝对天花板，而 `retries` 下面的 `attempts: 2` 和 `perTryTimeout: 1s` 则切分了每次尝试的时间预算：第一次请求最多等 `1s`，超时没回包立刻掐断并进入第一次重试；如果还是 `503` 或超时再发起第二次重试；无论中间经历多少次指数退避间隔（Envoy 每次重试默认至少等待 `25ms` 起步的随机退避抖动），只要总时间时钟撞上 `3s`，Envoy 就会立刻终止全部尝试并给调用方返回 `504 UT`。
+
+我们不妨把这条账放到一条真实的三层调用链 `A → B → C` 里算一算：假设最末端的 `C` 服务正常耗时 `200 ms`，留出 `300 ms` 抖动余量，我们把 `C` 的路由超时设成 `500 ms`（且最底层一般不再重试或仅针对 `connect-failure` 极快失败）；那么中间层 `B` 调用 `C` 时，需要给 `C` 留出至少 1 次重试的空间，因此 `B` 可以设置 `perTryTimeout: 600 ms`、`attempts: 1`、`timeout: 1.4s`（留出重试退避与网络余量）；相应地，入口层 `A` 的用户耐心上限如果是 `2s`，那 `A` 对 `B` 就可以设成 `timeout: 1.8s`、`attempts: 0`（或单次快速失败）。每一层的总预算都严格覆盖下层的最坏等待时间，绝不会出现「上游刚到 `1s` 主动 `DC` 断开连接并触发上游再重试，结果下游还在辛苦跑着 `3s` 慢查询」的资源空耗奇观。
+
+同时别忘了我们在 [[云原生/服务网格/03 Envoy代理——线程模型、Filter链与连接管理|03 Envoy代理]] 中提过的进程级重试闸门：`retryOn` 选定了「哪些错误信号值得重试」（例如 `connect-failure`、`reset`、`503` 合理，但 `429` 限流响应和 `400` 客户端错误绝不应重试，以免在下游限流时反而加倍冲击限流器），而 `DestinationRule` 里的 `maxRetries`（或动态 `retry_budget`）则划定了同一时刻允许并发处于重试飞行状态中的最大请求数量，防止极端全站抖动期间重试流量塞满代理内存。尤其是在面对 `503` 报错时，一定要配合访问日志里的标志位看清成因：如果是某个个别 Pod 故障吐出 `503` 后被异常点检测剔除，重试可以优雅把请求改道发往其他健康副本完成自愈；可如果整个集群已经因为满负荷排队返回 `503 UO`（Upstream Overflow）熔断溢出，盲目重试只会火上浇油把等待队列越堆越高。除此之外，Envoy 还提供了一对极好用的调试和协同头部：`x-envoy-retry-on` 允许测试人员在单次请求上临时开启指定重试条件，而 Envoy 每次向外发出重试请求时会自动带上并递增 `x-envoy-attempt-count` 请求头，让下游服务一眼看清这笔请求是不是已经被重试过第 `2` 次、第 `3` 次，方便后端接口在日志记录或降级策略里做区别对待。
+
+接着看配置顶部的 `fault` 故障注入块，它解决的是一个非常现实的混沌工程难题：我们配好了 `timeout: 3s` 和 `retries`，但怎么在不真的拔掉生产服务器网线的前提下，证明这套超时和熔断配置真的能按预期救命呢？
+
+看清 Envoy HTTP Filter 链的执行顺序，你就能立刻明白故障注入为什么极其安全：`istiod` 会把 `fault` 配置编译成挂载在 `http_connection_manager` 里的 `envoy.filters.http.fault` 过滤器，而且它的站位**排在 `router` 路由器之前**。
+
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+sequenceDiagram
+    participant APP as "调用方应用 A"
+    participant FAULT as "客户端 Envoy<br/>HTTP Fault Filter"
+    participant RTR as "客户端 Envoy<br/>Router & Retry 状态机"
+    participant UP as "上游服务 B（真实后端）"
+
+    APP->>FAULT: "1. 发起 POST /api/orders"
+    Note over FAULT: "命中 5% fixedDelay: 2s<br/>在本地事件循环异步定时器挂起 2 秒"
+    FAULT->>RTR: "2. 若未触发 abort，放行至 Router"
+    Note over FAULT,RTR: "若命中 1% abort: 503，直接在本地短路回包<br/>请求根本不离开本 Pod，不消耗真实上游资源"
+    FAULT-->>APP: "3. 本地注入直接返回 503 FI（Fault Injected）"
+    Note over APP,UP: "（若故障注入挂在 B 侧入站或测试 A 的重试策略）"
+    APP->>RTR: "4. 触发 A 侧重试预算 perTryTimeout: 1s"
+    RTR->>UP: "5. 正常请求按权重转发真实上游"
+```
+
+图 4 Envoy HTTP Fault Filter 在 Router 之前拦截请求执行延迟与短路中断的控制流时序
+
+如上图所示，因为 `fault` 过滤器站在 `router` 前面，当你按 `1%` 比例注入 `abort: 503` 时，被选中的这 `1%` 请求压根就不会去连接真正的上游后端 Pod，而是由 Envoy 直接在本地就地生成带 `FI`（Fault Injected）响应标志的 `503` 返回回去，连上游的一丝 CPU 都不会多消耗；同时需要留意的是，因为 `fault` 在客户端本机执行时是在 `router` 之前触发的，如果你把它同时和 `retries` 写在同一份客户端 `VirtualService` 路由上，你会发现本机 `abort` 返回的 `503` 根本不会触发同一个代理自己重试。想要真正检验上游调用方在面对 `2s` 慢响应或 `503` 故障时的重试和超时切换能力，要么把故障注入配在被调用方的入站或中间跳路由上，要么配合 `headers` 精准匹配仅对带着 `x-chaos-test: true` 标记的演练流量注入延迟，从而安全地在生产集群里持续做混沌验证。
+
+讲到这里，我们必须把目光抬高一层，看一看 Istio 流量管理 API 正在经历的标准化大合流：Kubernetes Gateway API 与 GAMMA 倡议。
+
+过去很多架构师在选择服务网格时都有一个顾虑：虽然 `VirtualService` 和 `DestinationRule` 极其好用，但它们毕竟是 `networking.istio.io` 旗下的 Istio 专属 CRD 方言，一旦将来团队想在边缘入口层换用 Envoy Gateway、Cilium 或其他实现，整套路由 YAML 就得推倒重写。
+
+为了解决这套碎片化问题，Kubernetes SIG-Network 推出了定位为 Ingress 接班人的 **Gateway API**（具体演进脉络也可对照 [[云原生/Kubernetes核心原理与架构/17 集群 DNS、Ingress 与 Gateway API——服务发现与南北向流量模型演进|集群 DNS、Ingress 与 Gateway API]]），把面向基础设施的 `GatewayClass`、面向平台运维监听与证书的 `Gateway` 和面向应用开发的 `HTTPRoute` 按角色拆开，并且进一步发起了面向网格内部东西向流量的 **GAMMA（Gateway API for Mesh Management and Administration）** 倡议。
+
+Istio 已经全面支持 Gateway API 作为一级流量配置语言。看看下面这段遵循 GAMMA 规范的 `HTTPRoute`，你立刻就能感受到它和 `VirtualService` 之间的演进血脉：
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: reviews-mesh-canary
+  namespace: default
+spec:
+  parentRefs:
+  - group: ""
+    kind: Service
+    name: reviews
+    port: 9080
+  rules:
+  - matches:
+    - headers:
+      - name: x-canary-user
+        value: beta
+    backendRefs:
+    - name: reviews-v2
+      port: 9080
+  - backendRefs:
+    - name: reviews-v1
+      port: 9080
+      weight: 90
+    - name: reviews-v2
+      port: 9080
+      weight: 10
+```
+
+对比一下我们前面写过的 `VirtualService`，这里最精妙的改动在 `parentRefs`：如果是做南北向入口网关路由，`parentRefs` 指向的是 `kind: Gateway`；而在做网格内部的东西向金丝雀路由时，`parentRefs` 直接指向了标准的 Kubernetes `kind: Service`（即 `reviews`）。而且在分流目标上，Gateway API 不再强制依赖额外的 `DestinationRule` `subsets` 去筛标签，而是鼓励直接把 `reviews-v1` 和 `reviews-v2` 拆成两个独立的 Service，直接在 `backendRefs` 里填权重（当然，Istio 的底层控制面在收到这份 `HTTPRoute` 时，依然是把它编译成完全相同的 Envoy RDS 路由表）。
+
+不仅如此，Gateway API 还把过去在 Istio 里容易踩中越权风险的跨命名空间引用做成了显式契约：当 `ingress-ns` 命名空间里的 `HTTPRoute` 想要把流量转发给 `orders-ns` 命名空间里的 `orders-v2` Service 时，必须在目标命名空间额外创建一条 `ReferenceGrant` 对象明确放行授权，否则控制面会直接拒绝跨命名空间指向，这比单纯依赖 `exportTo` 在多租户安全边界上严谨得多。
+
+不过，在真实的技术选型里我们也要认清两者的能力边界：截至目前，Gateway API 的强项在于南北向入口路由与基础的东西向权重分流、Header 匹配和跨实现可移植性；但在熔断连接池、异常点检测（`outlierDetection`）、一致性哈希与地域亲和负载均衡（`localityLbSetting`）等深度数据面治理能力上，Istio 原生的 `DestinationRule` 依然不可替代（即便在采用 GAMMA `HTTPRoute` 的集群里，很多团队目前仍会为 `reviews-v1` Service 额外挂接一份 `DestinationRule` 来补齐熔断和异常点参数）。因此，最务实的生产路线是「南北向边缘网关优先采用标准 Gateway API 获得多厂商可移植性，东西向网格内部继续利用 `VirtualService`（或逐步向 GAMMA `HTTPRoute` 过渡）搭配 `DestinationRule` 承担深水区连接池与熔断治理」。
+
+## 规则配完却不生效？四步排查顺序与常见生产陷阱
+
+懂了全部原理和配置写法之后，最后一步就是把这些机制拧成一把一线排障时的手术刀。
+
+在微服务上线服务网格后，研发群里每周最常冒出来的一句提问就是：我刚 `kubectl apply` 了一份 `VirtualService` 要把 `10%` 流量切去 `v2`，为什么 `apply` 也成功了，可流量要么 `100%` 还在老版本上纹丝不动，要么一调就报 `503` 或 `404`？
+
+千万不要一上来就盲目重启控制面或者删掉重建 Pod。顺着我们在 [[云原生/服务网格/02 Istio架构——控制面与数据面的职责分离|02 Istio架构]]、[[云原生/服务网格/03 Envoy代理——线程模型、Filter链与连接管理|03 Envoy代理]] 和本篇建立起来的「YAML 声明 → `istiod` 编译 → xDS 推送 → Envoy RDS/CDS/EDS 快照执行」整条链路，你只需要严格按下面这四个固定步骤自顶向下核对，九成以上的问题都能在三分钟内精准定域。
+
+第一步，先用 `istioctl analyze` 和 `istioctl proxy-status` 核对规则有没有过校验、有没有推出去。
+
+很多配置不生效问题根本还没走到 Envoy 那一步，就已经在控制面或者命名空间作用域这一关静默出局了：
+
+```bash
+$ istioctl analyze -n default
+Warning [IST0101] (VirtualService default/reviews-route) Referenced host not found: "reviews-typo"
+Error   [IST0108] (VirtualService default/reviews-route) Unknown gateway default/bookinfo-gateway
+
+$ istioctl proxy-status
+NAME                                    CLUSTER        CDS        LDS        EDS        RDS        ISTIOD
+productpage-v1-6c8f7d9b4c-x7k2p.default Kubernetes     SYNCED     SYNCED     SYNCED     SYNCED     istiod-7b9d8c4f5-k2x8m
+```
+
+先看 `istioctl analyze`：它就像一个静态语法与跨对象语义检查器，能够瞬间揪出你把 `host` 拼错、引用了不存在的 `subset`、漏了 `Gateway` 或者两个 `VirtualService` 互相抢占域名的问题；紧接着看 `proxy-status`，如果发起调用的那台客户端 Pod（`productpage-v1`）后面 `RDS` 或 `CDS` 列显示的不是 `SYNCED` 而是 `STALE`，说明 `istiod` 推了配置但 Envoy 校验拒绝了（NACK）或者推送队列拥塞，得去查 `istiod` 日志里具体的配置报错。
+
+第二步，如果 `proxy-status` 一片绿油油全是 `SYNCED`，立刻执行 `istioctl proxy-config routes` 钻进调用方 Envoy 内存里的 RDS 路由表，亲眼确认规则到底在不在里面、顺序对不对。
+
+注意一个非常容易踩的排障姿势：排查东西向流量时，**一定要查调用方（Client Pod）的 `proxy-config`，而不是被调用方（`reviews` Pod）的 `proxy-config`**，因为做权重切流、Header 匹配和重试决策的是站在请求出发点的客户端 Envoy。
+
+```bash
+$ istioctl proxy-config routes productpage-v1-6c8f7d9b4c-x7k2p -n default --name 9080 -o json | grep -A 18 "reviews.default.svc.cluster.local"
+```
+
+把这段 RDS JSON 拉出来之后，重点盯三件事：首先看 `virtualHosts` 的 `domains` 里有没有出现你的服务域名（如果没有，十有八九是 `VirtualService` 的 `gateways` 列表写了入口网关却漏写了 `mesh`，或者被 `exportTo: ["."]` 限制在了别的命名空间，又或者是前级入口网关改写了 `Host` 头导致对不上 `domains`）；其次看 `routes` 数组里规则的上下排列顺序（确认你的精准 `match` 没有被排在前面的宽泛前缀规则吞掉）；最后看目标 `cluster` 名字里有没有带出你期望的 `subset`（比如 `outbound|9080|v2|...`）。
+
+第三步，如果 RDS 路由表里的 `weightedClusters` 完美无缺，但一发请求就报错 `503 Service Unavailable`，那就立刻用 `istioctl proxy-config clusters` 和 `endpoints` 往下再剥一层，查清楚 CDS 集群和 EDS 后端端点到底是不是空的：
+
+```bash
+$ istioctl proxy-config endpoints productpage-v1-6c8f7d9b4c-x7k2p -n default --cluster "outbound|9080|v2|reviews.default.svc.cluster.local"
+ENDPOINT            STATUS      OUTLIER CHECK     CLUSTER
+```
+
+看到上面这行只有表头、底下连一个 IP 地址都没有的空空如也输出了吗？这就是线上最经典的「`subset` 匹配成空集」事故现场。
+
+只要你的 RDS 路由把流量指到了 `outbound|9080|v2|...`，而 EDS 端点列表里一个健康 IP 也没有，Envoy 当场就会在日志里吐出 `503 UH`（No Healthy Upstream）。这时候回到 Kubernetes 里执行 `kubectl get pod -l app=reviews --show-labels`，十有八九你会发现运维把新 Deployment Pod 上的标签打成了 `version: 2.0` 或者漏打 `version` 标签，结果跟 `DestinationRule` 里写的 `labels: {version: v2}` 对不上号；如果这里能看到 IP，但 `OUTLIER CHECK` 显示 `FAILED`，则说明后端节点是真的在吐 `5xx` 被异常点检测弹射隔离了。
+
+第四步，如果连 `routes` 里压根找不到 `9080` 这个 HTTP 路由表（`istioctl proxy-config routes` 根本没有 `reviews` 对应的条目），那就十有八九撞上了 Istio 最隐蔽的「端口协议命名失效陷阱」——**HTTP 规则被退化成了纯 L4 TCP 透传**。
+
+在 Kubernetes Service 的 `spec.ports` 定义里，Istio 控制面判断一条端口究竟该生成支持 L7 `VirtualService` 的 `http_connection_manager` 过滤链，还是只能走纯四层 `tcp_proxy` 过滤链，主要依据两个信号：要么端口 `name` 显式写成 `http` 或以 `http-` / `grpc-` 开头（例如 `name: http-web`），要么在 Kubernetes v1.20 及以上版本中明确填写 `appProtocol: http`（或依赖协议嗅探）。一旦某个服务把端口名随便取成了 `name: web` 或 `name: service-port` 又没配 `appProtocol`，`istiod` 为了安全起见就会直接把整个端口降级成 L4 `tcp_proxy`，你可以通过对比 `proxy-config listeners` 一秒揪出这个隐藏元凶：
+
+```bash
+$ istioctl proxy-config listeners productpage-v1-6c8f7d9b4c-x7k2p -n default --port 9080
+ADDRESS     PORT MATCH                                                               TYPE
+10.96.88.12 9080 ALL                                                                 TCP
+```
+
+只要看到 `reviews` Service ClusterIP 对应的监听器 `TYPE` 列赫然写着 `TCP` 而不是 `HTTP`，就说明无论你的 `VirtualService` `http` 块写得多么完美，Envoy 在四层拆都没拆包就已经直接把 TCP 字节流转走了，当然一辈子都不会触发任何 HTTP 权重、Header 匹配或故障注入。同样地，如果访问日志里出现向 `BlackHoleCluster` 转发失败，则往往说明外部域名还没在 `ServiceEntry` 中登记却开启了 `REGISTRY_ONLY` 严格出站模式。
+
+还有一个在入口网关串联 CDN 或传统 Nginx 时极易碰到的衍生陷阱，叫作「`Host` 头改写导致的虚拟主机失配」：假如你把一条 `VirtualService` 绑定在 `api.example.com` 域名上，可前置的边缘 Nginx 转发请求时把 `Host` 头改成了内部网关 Service 的内网地址 `istio-ingressgateway.istio-system.svc.cluster.local`，那么请求抵达 Istio Gateway 时，Envoy 在 RDS `virtualHosts[].domains` 列表里压根找不到这个内网域名，当场就会吐出一个莫名其妙的 `404 NR`。遇到这类边界 404 时，只需要抓一条入口 Envoy 的访问日志核对 `%REQ(:AUTHORITY)%` 字段，就能一秒确认是不是上游代理动了 `Host` 请求头。
+
+为了让你在值班排障时能快速对照下刀，我把这四步排查法之外最容易踩坑的常见症状与根因汇总进了下面这张排查矩阵：
+
+| 异常现象与标志 | 根因定位层 | 典型错误写法 | 一秒验证与修复方法 |
 | :--- | :--- | :--- | :--- |
-| 按权重金丝雀 | weight 比例分流 | 常规发布的默认路径 | 新版本缺陷按比例波及真实用户 |
-| 按 Header 精准路由 | match 条件路由 | 内测、特定租户、员工先行 | 规则残留导致流量长期偏斜 |
-| A/B 测试 | 按 Header/Cookie 分组对照 | 产品决策驱动的并行实验 | 分组不均导致结论失真 |
-| 暗发布与镜像 | mirror 复制流量，响应丢弃 | 真实流量验证而不影响用户 | 副作用重复执行（发邮件、扣款） |
+| 规则全不生效且无报错 | `gateways` 或 `exportTo` 作用域 | 配了 `gateways: [my-gw]` 却漏掉 `mesh`；跨命名空间写短名 | 查 `istioctl proxy-config routes` 是否缺失目标域名，补全 `mesh` 与 FQDN |
+| `routes` 里压根无该服务 HTTP 规则 | 端口协议识别退化 | `Service` 端口 `name: web` 且未填 `appProtocol: http` | 查 `proxy-config listeners` 确认类型是否为 `TCP`，改名为 `http-web` 或配 `appProtocol` |
+| 精确 Header 规则永远走不到 | `VirtualService` 列表顺序 | 把无 `match` 的兜底路由写在了列表第一条 | 调整 `http` 数组顺序，把具体 `match` 放在最前面、兜底放最后 |
+| 请求直接返回 `503 UH` | `DestinationRule` `subset` 匹配为空 | `DR` 写 `version: v2` 而 Pod 标签写 `ver: v2` 或无健康实例 | 查 `proxy-config endpoints --cluster` 是否为空或被 `outlier` 剔除 |
+| 请求返回 `404 NR` | RDS 路由匹配缺失 | Gateway `hosts` 与 `VirtualService` `hosts` 不一致或前缀路径写漏 | 用 `proxy-config routes` 核对 `virtualHosts[].domains` 与 `prefix` 路径 |
+| 下游抖动引起流量雪崩 | 重试叠乘与未设超时 | 未配 `timeout` 导致无限死等，且保留了 Istio 默认 `2` 次重试与应用 SDK 重试叠乘 | 为核心接口显式配 `timeout`，非幂等写接口设 `retries.attempts: 0` |
 
-滚动发布与蓝绿发布是 Service 层面的传统形态，与上表不是同一抽象层——滚动发布管"实例怎么换"，网格管"流量怎么分"，实践中常常组合：滚动更新保证新旧实例共存，VirtualService 控制新旧实例各承接多少。**部署与分流解耦**，正是网格对发布工程最大的结构改善。
+## 总结
 
-### 3.2 一次金丝雀的完整序列
+在今天这篇文章中，我为你详细讲解了 Istio 流量管理如何跨越 Kubernetes Service 的四层局限，把灰度发布、流量镜像、韧性保护与排查方法论全部收敛进声明式模型里。
 
-以"reviews 服务 v2 上线"为例走完整个序列。**第一步：部署不接流**。v2 以新 Deployment 部署（带 version: v2 标签），DestinationRule 里已声明 v2 subset——此时 weight 为 0（或不引用），实例就绪但零流量。**第二步：放试探流量**。weight 调到 1，观察指标：错误率、P99 延迟、资源水位，[[06 可观测性——分布式追踪、指标与访问日志|第 06 篇的网格指标]] 在这里就是验收仪表盘。**第三步：步进放量**。1% → 5% → 25% → 50%，每个台阶停留一个观察窗口（常规业务一个窗口十几分钟到数小时），窗口内指标越限即回切——把 weight 调回 0 只是一次配置变更，秒级生效，不需要动任何实例。****第四步：收尾**。v2 到 100% 并稳定一个观察期后，下线 v1 的 Deployment，VirtualService 里的 v1 路由项择机清理。把四步的责任与时限排进一张表：
+回顾全篇的推演脉络，我们先算清了 `kube-proxy` 四层转发在「副本数强绑定流量比例」与「缺乏七层请求语义」上的结构性瓶颈；随后深入控制面编译现场，用 `istioctl proxy-config` 实证了 `VirtualService` 编译为 Envoy RDS 路由表、`DestinationRule` 编译为 CDS 集群与 EDS 端点池的映射关系，并点明了两者按变更频率和权限边界松耦合解耦的工程深意，以及 `ServiceEntry` 和 `REGISTRY_ONLY` 背后的 `BlackHoleCluster` 机制；接着在实战层面推演了权重金丝雀四步序列、Header 精准匹配、`consistentHash` A/B 分流以及追加 `-shadow` 头部且异步丢弃响应的暗发布镜像，并剖析了「Istio 默认关闭路由超时却默认开启 2 次重试」的时间预算推演、故障注入拦截位置与 Gateway API（GAMMA）标准化演进路径；最后把端口命名退化为 TCP、`subset` 空集引发 `503 UH` 以及漏写 `mesh` 等高频故障，浓缩成了可按图索骥的四步 `istioctl` 排查序列。
 
-| 步骤 | 动作 | 责任角色 | 时限参考 |
-| :--- | :--- | :--- | :--- |
-| 部署不接流 | 发布 v2 Deployment 与 subset | 交付流水线 | 自动，分钟级 |
-| 试探流量 | weight 调至 1 | 发布决策者 | 即时 |
-| 步进放量 | 逐级调权重、盯窗口 | 发布决策者与值班 | 每台阶一个观察窗口 |
-| 收尾 | v1 下线、规则清理 | 平台团队例行 | 稳定期后，天级 |
-
-第三步里一次典型的权重调整只改一个数字：
-
-```yaml
-http:
-- route:
-  - destination: {host: reviews, subset: v1, weight: 95}   # 90 → 95：放量即改数
-  - destination: {host: reviews, subset: v2, weight: 5}    # 10 → 5：如回切则归零
-```
-
-```mermaid
-%%{init: {'theme': 'dracula'}}%%
-flowchart TD
-    U["用户请求"] --> GW["入口 / sidecar"]
-    GW --> VS["VirtualService 路由求值"]
-    VS -->|"match 命中内测 Header"| V2A["subset v2（全量）"]
-    VS -->|"兜底规则 按权重"| V1["subset v1<br/>weight 90"]
-    VS --> V2B["subset v2<br/>weight 10"]
-    V1 --> E1["v1 实例池"]
-    V2A --> E2["v2 实例池"]
-    V2B --> E2
-
-    classDef src fill:#f1fa8c,stroke:#282a36,color:#282a36
-    classDef route fill:#bd93f9,stroke:#282a36,color:#282a36
-    classDef pool fill:#50fa7b,stroke:#282a36,color:#282a36
-    class U,GW,VS src
-    class V2A,V1,V2B route
-    class E1,E2 pool
-```
-
-序列里最值得强调的是**回滚的性质**：传统发布的回滚是"把镜像换回去"（分钟到十分钟级），网格的回滚是"把权重改回去"（秒级，且不碰实例）。回滚成本的数量级下降，直接改变了发布的风险模型——敢于放量的人多了，敢于快速试探的组织文化才立得起来。这个序列里还有一条隐性的角色分工：部署实例是交付系统的事（CI/CD 流水线），控制流量比例是发布决策者的事（SRE 或值班负责人），两者通过"标签与 subset 的约定"解耦——交付节奏与放量节奏从此可以各自独立地快。
-
-步进节奏里还有一个常被问起的问题：**观察窗口多长才够**。窗口的长度由三类信号的稳定周期决定：错误率类信号（分钟级即可显形）、性能类信号（要看缓存预热与连接池收敛，十几分钟起步）、业务类信号（订单漏斗、转化率，往往以小时计）。窗口的取法是"最慢信号的稳定周期"，而不是"最快的"——被最快的信号骗着放量，等业务信号显形时已经 25% 了。窗口内还要控制变量：观察期不叠加其他变更、不看错的指标口径、对照组用 v1 的实时指标而不是历史均值。
-
-### 3.3 精准路由与暗发布
-
-按 Header 精准路由是金丝雀的姊妹形态，适用场景各有分工。**内测先行**：员工或白名单用户的流量全量指向 v2，在真实负载下验证功能，问题影响面被圈定在知情人范围内。**租户级灰度**：多租户 SaaS 按租户标识分批开放新版本——把"按客户分批"从业务代码里的 if-else 挪进了基础设施声明，业务代码保持无感。**A/B 对照**：按 Cookie 或用户 ID 哈希分组，两组各自固定版本，对照指标才有统计意义——这里的一致性哈希正是第 03 篇 RING_HASH 策略的用武之地。A/B 与金丝雀的目的差异值得点透：金丝雀验证"新版本是否更差"（工程验收，越快结束越好），A/B 回答"哪个版本更好"（产品决策，需要足够的样本量与观察时长）。工程验收的对照组是历史基线，产品实验的对照组是并行版本——把金丝雀的观察窗口拉长到"统计显著"是常见的时间浪费，把 A/B 的分组做成随请求漂移则是常见的结论污染。分组的稳定性由哈希键保证，键的选择要满足"同一用户始终落入同组"——用户 ID 优于 Cookie，Cookie 优于源 IP，稳定性递减。
-
-哈希键一旦选定就不要轻易更换——更换键等于重新洗牌，所有"同组"关系一夜重建，对照实验与会话保持同时作废。
-
-镜像（mirror）则是风险最低的"接流量"方式：生产流量复制一份发往 v2，v2 的响应被丢弃，用户看到的永远是 v1 的应答。镜像的流量路径值得看一眼，它与正常分流有本质区别：
-
-```mermaid
-%%{init: {'theme': 'dracula'}}%%
-flowchart TD
-    U["用户请求"] --> P["sidecar 路由求值"]
-    P -->|"主路由 route"| V1["v1 实例池"]
-    V1 -->|"正常响应"| U
-    P -.->|"mirror 复制"| V2["v2 实例池"]
-    V2 -.->|"响应丢弃"| X["丢弃点"]
-    V2 -.->|"副作用真实发生"| SIDE["数据库 / 第三方"]
-
-    classDef main fill:#50fa7b,stroke:#282a36,color:#282a36
-    classDef mirror fill:#bd93f9,stroke:#282a36,color:#282a36
-    class U,P,V1 main
-    class V2,X,SIDE mirror
-```
-
-主实线是用户看到的世界，虚线是镜像的影子世界——影子里的响应被丢弃，但影子里的每一个环节都是真实执行的。它适合"新版本要先见过真实流量才敢上线"的场景——性能压测、异常路径验证、新旧版本行为对比。但影子世界的副作用陷阱必须严肃对待：**副作用会真实发生**。镜像的写请求会在 v2 侧触发真实的数据库写入、真实的邮件发送、真实的第三方调用——生产与镜像两侧各执行一次。副作用幂等且可丢弃的请求才适合镜像；不具备这个前提的业务，要么在应用层做流量标记与副作用隔离，要么放弃镜像改用低权重金丝雀。镜像比例可用 mirrorPercentage 控制（如只镜像 10% 的流量），进一步压低下游压力。观测层面，镜像流量的指标与日志落在 v2 侧且带独立口径，新旧版本的行为对比就在两侧的指标差里——这也是影子世界存在的真正价值：让 v2 在"零用户风险"的条件下积累真实的性能与错误画像。
-
-> [!warning] 生产避坑：灰度的前提是兼容，网格管不了兼容
-> 灰度期间新旧版本并存，一切流量语义都建立在**两版互操作兼容**的假设上：API 契约向后兼容、消息格式新旧互认、数据库 schema 双写兼容。网格能保证"流量按你说的比例去"，不能保证"旧数据进了新代码不出事"。数据库层面的工程惯例是扩张-收缩（Expand-Contract）：先加列双写（扩张），两版都稳定后再删旧列（收缩），每个阶段都保持两版代码都能正确运行。把灰度发布理解成纯流量工程，是这类事故的第一根因。
-
-### 3.4 发布形态的选择题
-
-把选择逻辑收拢成五个前置问题，答案基本决定了形态组合：
-
-1. **变更的风险等级**：普通迭代还是高风险重构（协议升级、存储引擎更换）？风险越高，验证密度越高；
-2. **流量是否可标识**：有没有稳定的用户或租户标识可供 match？没有就只能走权重；
-3. **副作用是否可控**：镜像的前提，写请求的幂等性决定暗发布是否可用；
-4. **回滚的真实成本**：不只看流量回切（秒级），还要看数据与状态是否可回退；
-5. **发布频率**：日发布量决定要不要上自动化金丝雀。
-
-**默认走权重金丝雀**（最普适、可步进、可秒回）；**内测与租户分批走精准路由**（需要可控的流量标识）；**产品实验走 A/B**（需要分组一致性与统计口径）；**高风险重构走暗发布**（副作用可控的前提下）。四者可以组合——常见的高风险发布组合是"镜像验证一周，员工内测三天，1% 金丝雀起步，步进到全量"，每一步都有明确的通过标准与回退动作。没有放之四海皆准的发布策略，只有与风险等级匹配的验证密度。
-
-灰度工程还有一个上游环节值得交代：**契约测试前置**。步进放量前先在 CI 里跑新旧版本的契约测试（消费者驱动的契约、OpenAPI diff 比对），把破坏兼容性的变更挡在部署之前——网格能秒级回切流量，但把不兼容变更拦在部署之前，比事后回切便宜一个数量级。发布工程的金字塔是：契约测试守底层，镜像与内测守中间，金丝雀守顶层——网格承接的是顶层的流量编排，底层环节的缺位会让顶层承接不了的风险漏进生产。
-
-### 3.5 自动化金丝雀：把序列交给机器
-
-3.2 节的手工序列在发布频率上来后会遭遇人力瓶颈——每个台阶盯指标、判断、改权重，一天发布十次就是一百次人工判断。社区因此长出了自动化层：Flagger 与 Argo Rollouts 是两个代表实现，它们把"步进放量 + 指标分析 + 自动回切"做成了自动循环——声明每个台阶的流量比例与观察窗口，接入 Prometheus 的指标查询作为通过标准，窗口结束自动评估、通过则进下一台阶、不达标自动回切并告警。网格提供"可编程的流量"，这两类工具证明"可编程的流量值得交给程序"。
-
-自动化的边界也要说清：机器擅长判断"指标是否越限"，不擅长判断"指标是否异常但未越限"、更不擅长判断"业务上该不该继续"——自动化金丝雀的通过标准要保守设置，且关键发布的最终放量决策保留人工确认。自动化把人从重复判断里解放出来，但决策的最终责任仍在人，这与第 02 篇控制面的设计哲学一脉相承。
-
-把 Flagger 式工具接入时，有四类参数值得认真对待，它们决定了自动化的性格：**步进序列**（每级放量的比例曲线，激进与保守都在这里定调）、**指标查询**（接 Prometheus 的哪些查询、以什么口径聚合）、**阈值**（每项指标的失败判定线，宁严勿松）、**回退动作**（只回切流量，还是连部署一起回滚）。四类参数写完，发布的人格就定下来了——同一套工具，可以是激进的先行者，也可以是保守的守门人。
-
-把 Flagger 式的自动循环画出来，它与 3.2 节手工序列的对应关系一目了然：
-
-```mermaid
-%%{init: {'theme': 'dracula'}}%%
-flowchart TD
-    A["发布 v2 新版本"] --> B["初始权重 5%"]
-    B --> C["观察窗口计时"]
-    C --> D{"拉取指标评估<br/>错误率 / P99 / 业务指标"}
-    D -->|"全部达标"| E["权重步进<br/>5% → 25% → 50%"]
-    E --> F{"已达 100%？"}
-    F -->|"否"| C
-    F -->|"是"| G["发布完成<br/>v1 下线"]
-    D -->|"任一越限"| H["自动回切权重 0<br/>告警通知"]
-
-    classDef step fill:#50fa7b,stroke:#282a36,color:#282a36
-    classDef judge fill:#bd93f9,stroke:#282a36,color:#282a36
-    class A,B,C,E,G,H step
-    class D,F judge
-```
-
-循环里的每个节点都对应人工序列的一步——机器接管的不是新的治理逻辑，而是既有序列的执行权。
-
----
-
-## 第 4 章 弹性行为：超时、重试、熔断与故障注入
-
-灰度发布解决"流量怎么过去"，弹性行为解决"过去了之后怎么对待"——四类行为的共同点是与业务语义无关、纯为网络与容量设计，因此天然适合下沉到网格层统一声明。本章按"声明在哪、语义是什么、与谁联动"的顺序讲清它们。
-
-### 4.1 超时与重试：同一条路由上的行为
-
-超时与重试都挂在 VirtualService 的路由层级，这个作用域选择有讲究——**不同路由不同弹性策略**：支付路由 3 秒超时零重试，查询路由 10 秒超时重试 2 次，各自声明互不牵连。超时的缺省值是 15 秒，但对深链路系统这不是"安全默认"而是"隐性地雷"：每跳 15 秒、链路 5 层，最坏情况上游要等 75 秒——超时策略必须显式声明并全链路对齐，逐层递减（下游超时 + 余量 < 上游超时），否则重试与超时会在链路上互相放大。
-
-超时与重试的声明长在同一处，一份实际的配置如下：
-
-```yaml
-http:
-- match:
-  - uri: {prefix: /api/orders}
-  route:
-  - destination: {host: orders, subset: v1}
-  timeout: 3s                    # 总耐心：3 秒
-  retries:
-    attempts: 2                  # 最多重试 2 次（总共至多 3 次尝试）
-    perTryTimeout: 1s            # 单次尝试最多 1 秒
-    retryOn: connect-failure,reset,503
-```
-
-字段组合里有三处细节：`attempts` 控制重试次数（缺省 2）；`perTryTimeout` 控制单次尝试的耐心——若不设置，单次尝试的超时会从总超时里摊派，深链路下同样有放大效应；`retryOn` 控制什么信号才重试（4.4 节给名单）。最要紧的一条认知是：**重试不是越多越稳**。重试会放大流量（第 01 篇的乘法推演），而放大流量恰好发生在下游最脆弱的时刻——重试配置必须与熔断上限联动，Envoy 的 `max_retries`（并发重试数上限）就是这堵墙，重试风暴撞上去会被快速失败而不是继续堆积。应用语义层面还有一条底线：**只有幂等操作才值得重试**，非幂等请求的重试要在应用层做幂等键设计，代理层无从代劳。
-
-### 4.2 与 SDK 弹性方案的职责重叠
-
-从 Hystrix、Resilience4j 一路走过来的团队常问：代理层有了超时重试熔断，SDK 里的还要不要？诚实的答案是两层各管半场，而不是互相替代，迁移的合理路径分三步：
-
-1. **冻结增量**：新服务不再接入 SDK 弹性组件，弹性需求一律走网格声明；
-2. **对齐存量语义**：把 SDK 里散落的超时、重试参数翻译成网格配置，网络层的重复实现逐个下线；
-3. **保留业务层**：降级 fallback、幂等设计、业务舱壁留在应用——这些网格永远替代不了。
-
-| 关注点 | 归网格层（代理） | 归应用层（SDK/代码） |
-| :--- | :--- | :--- |
-| 连接失败、超时、5xx 的重试 | 网络统一基线 | 不重复实现 |
-| 业务异常的降级响应 | 不可见 | fallback 逻辑 |
-| 舱壁隔离（按业务分组限并发） | 只有资源级上限 | 业务语义的分组 |
-| 幂等与业务事务 | 无从代劳 | 幂等键设计 |
-| 降级后的返回内容 | 无从代劳 | 本地缓存兜底 |
-
-合理的分层是：网络弹性下沉到网格（全网统一基线），业务降级留在应用（只有应用知道自己降级后返回什么）。两边都配重试时尤其要小心——代理重试一次加 SDK 重试两次等于三次，乘法要按两层的乘积算，这是迁移期最容易爆的雷。
-
-### 4.3 故障注入：把混沌工程做成声明
-
-故障注入（Fault Injection）让代理按比例对请求"使坏"：注入延迟（`delay`，如 5 秒延迟施加于 10% 请求）或注入错误（`abort`，如 503 施加于 10% 请求）。它的价值在两个层面。工程层面，这是混沌工程（Chaos Engineering）的声明式实现——上游服务对下游变慢、变坏的反应（超时配置是否合理、熔断是否触发、重试是否放大）可以用一条 YAML 反复验证，不必真的搞坏下游。组织层面，它把韧性验证从"事故日才检验"变成"随时可演练"——每次发布流程里捎带一轮低比例故障注入，弹性行为的正确性就成了持续验证的对象。
-
-使用边界也要划清：注入只作用于声明它的路由，比例要控制在与验证目的匹配的最低值，且注入期间必须盯着下游真正的健康指标，别把注入引发的级联误判为真实故障。故障注入是手术刀，不是日常开关。把它纳入常规节奏的团队通常会立一个轻量剧本：
-
-1. 每次大版本发布前，对下游依赖注入 100 毫秒延迟，验证上游超时与重试配置如预期工作；
-2. 每月对一条非关键路由注入 1% 的 503，验证熔断与异常点检测的联动；
-3. 每季度对一条完整链路做一次"延迟加错误"组合注入，演练值班响应；
-4. 每次演练后回收两项产出：配置修正项与演练报告——**没有产出的演练只是表演**。
-
-### 4.4 retryOn：重试的准入名单
-
-`retryOn` 决定"什么失败才值得重来"，它的取值是一张明确的信号名单，常用项如下：
-
-| 信号 | 含义 | 重试是否合理 |
-| :--- | :--- | :--- |
-| connect-failure | 建连失败 | 合理，网络瞬时问题的主流形态 |
-| refused-stream | 上游主动拒流（常为过载） | 谨慎，可能是上游保护机制 |
-| 503 | 服务不可用 | 合理但要看 flag——UO 触顶时重试等于火上浇油 |
-| 429 | 限流响应 | 默认不重试，重试等于冲击限流器 |
-| gateway-error | 5xx 网关类错误 | 合理，覆盖 502/503/504 |
-| reset | 连接被重置 | 合理，但伴随数据写入时要先问幂等 |
-
-名单的存在传递了一个重要语义：重试是选择性为特定失败模式设计的，不是失败的万能解药。把 retryOn 配成"全部重试"（如 retriable-all-status-codes 类的宽泛配置）通常适得其反——把 400 这类客户端错误也重试一遍，除了放大流量没有收益。名单之外还有两个交互式头部值得认识：x-envoy-retry-on 允许调用方在单次请求上临时声明重试条件（调试利器），x-envoy-attempt-count 则把当前尝试次数透传给下游——下游据此可以看到"这个请求已经重试过几次"，为多层重试的去重与协调提供原料。
-
-并发维度还有一道"重试预算"闸门：Envoy 的 `max_retries` 限制的是同一时刻处于重试中的请求总量（per-worker，第 03 篇的定语再次生效）。这个设计把重试风暴的数学从"无界放大"改写成"有界放大"——下游故障时，重试流量最多填满预算，超出的重试请求直接失败。预算的取值要与下游容量挂钩：预算过大形同虚设，过小则正常恢复期的重试需求也得不到满足，一般取并发请求量的一小段比例起步，压测校准。
-
-与弹性行为伴生的一项实用技术是流量打标：路由命中时给请求注入内部 Header（如 x-version-tag），后续链路与日志、追踪都会带上这个标记。打标的用途超出发布本身——审计追溯（这次灰度的请求都经过了谁）、问题定位（异常请求出自哪个版本）、成本核算（新版本的资源消耗画像），都以这一枚标记为锚点。打标是无状态路由通往可审计工程的黏合剂。
-
-### 4.5 一条链路的超时推演
-
-把"逐层递减"原则算成具体的数。一条 A→B→C 的调用链，C 处理正常请求需要 200 毫秒，为下游抖动留 300 毫秒余量，C 的超时设 500 毫秒；B 调 C 需要给 C 的重试留空间——C 重试 1 次最坏 2×500 毫秒加网络余量，B 的超时设 1.2 秒且 perTryTimeout 600 毫秒；A 的用户侧体验目标 2 秒，A 的超时设 1.5 秒、重试 1 次。逐层验算最坏耗时：C 层最坏 500 毫秒（超时截断），B 层最坏 1.2 秒，A 层最坏 1.5 秒——每一层都在上一层的有界等待之内，整条链路的等待是有界的，且这个界是设计出来的，不是碰出来的。反过来，若 B 与 C 都用缺省 15 秒，C 的一次抖动就能让 B 层的并发请求挂满 15 秒，连接池与线程资源同步告急——超时的本质不是"等多久"的问题，是"资源被占多久"的问题。
-
-推演方法沉淀成三条要点，便于复制到自己的链路：
-
-1. 从最底层开始定界——最底层按"正常耗时加抖动余量"定超时，这一层没有重试；
-2. 逐层向上，"下层最坏总耗时加重试空间"即为该层的超时下界，用户侧体验目标构成上界；
-3. 每一层的 perTryTimeout 小于该层总超时，且重试次数与超时的乘积不超过上一层预算。
-
----
-
-## 第 5 章 边界与反例：规则为什么不生效
-
-### 5.1 "VirtualService 不生效"的定位序列
-
-最高频的工单场景，值得给一条固定的定位序列：
-
-1. **确认规则被编译**：istioctl proxy-config routes 看目标代理的路由表里有没有这条规则——没有则查作用域（命名空间、exportTo、hosts 匹配）与 istiod 同步状态（proxy-status，机制见 [[02 Istio架构——控制面与数据面的职责分离|Istio 架构篇]]）；
-2. **确认顺序**：宽泛的 match 是否排在具体的 match 之前、兜底规则是否误排首位——第 2.1 节的顺序语义在这里最常翻车；
-3. **确认 subset 非空**：proxy-config endpoints 看 subset 对应端点集合——空集说明 Pod 标签与 subset 选择器对不上；
-4. **确认入口匹配**：流量走的是 Gateway 还是 sidecar，hosts 声明是否覆盖该入口，Gateway 的 server 是否声明了该 host。
-
-四步走完，九成的不生效问题见分晓；剩下的一成在数据面内部，第 03 篇的决策树接手。以第三步为例，proxy-config endpoints 的输出里，subset 编码在集群名的第三段，一眼可辨：
-
-```text
-outbound|9080|v1|reviews.default.svc.cluster.local ... HEALTHY
-outbound|9080|v2|reviews.default.svc.cluster.local ... (空集即标签错配)
-```
-
-### 5.2 常见误区清单
-
-| 误区 | 症状 | 正解 |
-| :--- | :--- | :--- |
-| subset 引用了不存在/无匹配的标签 | UH，无健康上游 | 发布前核对标签与选择器 |
-| match 顺序错误 | 规则"部分生效"或永不生效 | 具体规则在前，兜底在最后 |
-| 两层重试叠乘 | 下游故障时流量放大数倍 | 网格与应用只留一层重试，另一层显式关闭 |
-| 镜像了有副作用的写请求 | 邮件双发、库存双扣 | 镜像仅用于副作用可控的请求 |
-| 超时未逐层对齐 | 深链路下重试风暴 | 下游超时加余量小于上游超时 |
-| 灰度期间会话丢失 | 精准路由下用户会话漂移 | 一致性哈希或状态外置 |
-| weight 写成小数或超界 | 提交被拒 | weight 为 0-100 整数 |
-| 跨命名空间写短名 | 规则匹配不到服务 | hosts 写全限定名 |
-| 多个 VirtualService 绑同一 host | 规则合并语义不清 | 一个 host 一份主规则，其余用 delegate |
-| 忘了 Gateway 侧的 hosts 声明 | 网关 404 | Gateway server 与 VS 的 hosts 对齐 |
-
-清单背后的共性根因值得点破：把 VirtualService 当普通配置文件、忘了它是顺序敏感的流量程序。它的每一行都参与一次"自上而下、先命中先执行"的求值，写它的人要有写代码的心智——测试、评审、灰度验证一样都不能少。
-
-### 5.3 有状态与长连接的灰度约束
-
-两类场景的灰度要单独对待。WebSocket 与 gRPC 长连接：路由规则对新连接生效，存量连接不会自动迁移——按权重分流在长连接上要等连接自然重连才体现，灰度节奏要以"重连周期"为单位规划，服务端 GOAWAY 排水（第 03 篇）是主动迁移的推手。实际操作里通常把"权重台阶"与"连接重建事件"绑定：发布触发重连、重连即按新权重分布，观察窗口要覆盖足够次数的重连周期才算数。
-
-**有状态应用**：实例持有会话或分片数据时，任意分流都可能把请求派到"没有该会话"的实例上——一致性哈希保证亲和，但实例增减仍会重排区间；有状态服务的灰度要先解决状态迁移或状态外置，流量比例只是这个前提下的小事。网格的流量语言再精细，也改变不了"有状态是另一门工程"的事实。
-
-### 5.4 exportTo 与多集群的可见性
-
-规则在更大拓扑里的可见性由 `exportTo` 控制：缺省导出到当前命名空间与整个网格（`.` 与 `*` 的语义组合），显式收窄后规则只对指定命名空间可见。它与第 02 篇的 Sidecar 作用域是一对配合——Sidecar 管代理"看得见哪些服务"，exportTo 管规则"允许被哪些命名空间使用"，两者共同决定大规模网格里配置的传播半径。多集群场景再添一层：hosts 的解析按集群本地服务目录进行，同名服务在不同集群里可以是不同的部署——跨集群灰度本质上是"每个集群独立的金丝雀序列加统一的全局配额"，工具层的联合编排（多集群 GitOps）在此几乎是必需品。
-
-### 5.5 路由与安全的交界
-
-路由与安全是两套独立但咬合的体系，交界处的两件事值得预告。其一，subset 与授权策略可以叠加：AuthorizationPolicy 可以按身份（服务账号、命名空间）限制谁能访问某个 subset——"v2 只允许内测服务访问"这类规则在安全层声明，与路由层的分流正交组合。其二，**mTLS 与路由互不感知**：路由决策在 Envoy 的七层完成，mTLS 在传输层完成，两者互不干扰——这一解耦是特性不是缺陷——但这意味着路由规则本身不含信任语义，"谁能调用 v2"是下一章的议题，不在本章的任何字段里。
-
-> [!info] 核心概念：流量管理的能力边界
-> 一句话划界：网格管理"请求如何被路由与对待"，不管理"实例如何被创建与更新"。前者是 VirtualService/DestinationRule 的辖区，后者仍归 Deployment/HPA 的控制器逻辑。发布工程 = 部署策略（旧世界）+ 流量策略（新世界），两者的协同点在 Pod 标签与版本命名——这一环设计好了，其余都是声明问题。
-
-### 5.6 与 Gateway API 的关系
-
-谈流量管理的边界，绕不开 Kubernetes 社区的 Gateway API。它是 Ingress 的后继规范，用 Role-orientied 的对象模型（GatewayClass、Gateway、HTTPRoute）把入口治理标准化，其中 HTTPRoute 的匹配与分流语义与 VirtualService 高度相似。两者不是竞争而是层次关系：Gateway API 是跨实现的标准规范（Istio、Envoy Gateway、各家网关都可实现），VirtualService 是 Istio 自有的全功能方言——表达能力更全（ tcp/tls 路由、故障注入、与网格深度联动），但绑定 Istio。Istio 同时支持两者，且社区在推动 Gateway API 覆盖网格内流量（GAMMA 倡议）。务实的选型是：入口层优先用 Gateway API 获得可移植性，网格内的精细治理留在 Istio 方言；两者长期会走向合流，但迁移节奏不必激进。判断自己是否需要关心这件事的标准很简单：如果你的流量策略只在 Istio 内使用且运转良好，方言就是最高效的表达；如果策略要在多个实现之间复用，标准才是那个值得支付的翻译成本。
-
----
-
-## 第 6 章 小结：流量即声明
-
-本篇的边界清单也值得在收官时重申一遍：网格管流量语义，不管实例生灭；管网络失败，不管业务降级；管流量的比例与去向，不管新旧版本的兼容性——每一条边界的另一侧都有对应的工程实践（部署系统、应用层弹性、Expand-Contract），两边的配合点在 Pod 标签、版本命名与发布流程的约定上。流量管理是把"发布"从运维动作升格为工程学科的那块基石，但它只承担学科里"流量"的那一半。
-
-收拢本篇：Kubernetes Service 的路由语义停在 L4 均匀转发，灰度发布需要的"条件-比例-目标-行为"四类表达能力由 Istio 的两个对象补齐——VirtualService 用条件-动作表承载路由与行为，DestinationRule 用 subset 与 trafficPolicy 定义目标与策略，两者经 host 名字松耦合绑定，变更节奏互不牵连。发布工程在网格里落成四种形态的谱系：权重金丝雀做默认路径、精准路由做圈定放量、A/B 做产品对照、镜像做无感验证，回滚从"换镜像"降级为"改权重"，成本的数量级下降重塑了发布的风险模型。弹性行为在同一层级声明：超时逐层对齐、重试配额与熔断联动、故障注入把混沌工程变成一行 YAML。
-
-把三篇的视角叠起来看一个闭环：istiod 把 VirtualService 编译成 Envoy 的路由表与集群（第 02 篇），Envoy 的过滤链与负载均衡器逐包执行（第 03 篇），而人类只面对两份声明式的 YAML（本篇）——从意图到执行的整条链路，每一层都有清晰的职责与验证手段。这条链路还有一个组织层面的红利：路由声明放进 Git 仓库后，发布的每一次流量变更都有了评审记录与回滚点——流量治理从此进入了与代码相同的工程化轨道。
-
-收官前给一张本篇机制速查表：
-
-| 需求 | 声明位置 | 关键字段 |
-| :--- | :--- | :--- |
-| 按比例灰度 | VirtualService | http.route[].weight |
-| 按条件精准路由 | VirtualService | http.match（顺序敏感） |
-| 版本子集定义 | DestinationRule | subsets.labels |
-| 均衡与一致性哈希 | DestinationRule | trafficPolicy.loadBalancer |
-| 超时与重试 | VirtualService | timeout、retries（attempts/perTryTimeout/retryOn） |
-| 流量镜像 | VirtualService | mirror、mirrorPercentage |
-| 故障注入 | VirtualService | fault.delay / fault.abort |
-| 外部服务纳管 | ServiceEntry | hosts、ports、location |
-| 可见性控制 | exportTo | `.` 当前命名空间、`*` 全网格 |
-
-流量管好了，下一个问题是安全：这些在服务间自由流动的流量，如何保证不被窃听、不被冒充、不被越权访问——下一篇 [[05 安全——mTLS、认证与授权策略]] 进入网格的信任体系。
-
----
+流量既然已经能够按我们的意图精准切分、保护和演练，下一个悬而未决的核心命题就落在了安全防线上：当这些服务间请求穿过成千上万只 Sidecar 在集群里自由穿行时，我们凭什么确定对端 Pod 真的是它声称的那个服务、链路上的数据有没有被窃听篡改、以及它到底有没有权限调用这个敏感接口？在下一篇文章 [[云原生/服务网格/05 安全——mTLS、认证与授权策略|05 安全——mTLS、认证与授权策略]] 中，我们就一起深入服务网格的零信任安全体系。
 
 ## 参考资料
 
-1. Istio 官方文档：流量管理概念（VirtualService、DestinationRule、Gateway）. https://istio.io/latest/docs/concepts/traffic-management/
-2. Istio 官方文档：VirtualService 与 DestinationRule API 参考. https://istio.io/latest/docs/reference/config/networking/
-3. Istio 官方博客：Canary Deployment using Istio（灰度实践）.
-4. Martin Fowler. Canary Release / Feature Toggles. martinfowler.com（发布形态的概念谱系）.
-5. Envoy 官方文档：重试与超时语义. https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/http/http_retries
-6. Istio 官方文档：Fault Injection 任务页.
-7. Flagger 与 Argo Rollouts 项目文档（自动化金丝雀实现）.
-8. Kubernetes SIG-Network. Gateway API 规范. https://gateway-api.sigs.k8s.io/
-
----
-
-> [!note] 思考题
-> 1. 3.2 节的金丝雀序列里，回滚只是"把权重改回 0"。请推演：如果新版本已经写入了新格式的数据（如消息队列里的新 schema 消息），权重归零后旧版本消费这些消息会发生什么？回滚的真正边界在哪里？
-> 2. 4.1 节要求"下游超时加余量小于上游超时"。请为一条四层调用链（A→B→C→D）设计完整的超时与重试矩阵：每层的超时、重试次数、perTryTimeout，并验证最坏情况下 A 的总等待时间是有界的。
-> 3. 镜像把真实流量复制到新版本但丢弃响应。请设计一个"镜像侧副作用隔离"方案：应用需要哪些改造（流量标记、存储隔离、第三方调用打桩），这些改造成本与直接低权重金丝雀相比是否值得？
-
-
+1. Istio Official Documentation, *Traffic Management Concepts (VirtualService, DestinationRule, ServiceEntry)*: https://istio.io/latest/docs/concepts/traffic-management/
+2. Istio Official Reference, *VirtualService & DestinationRule API Specification (networking.istio.io/v1)*: https://istio.io/latest/docs/reference/config/networking/
+3. Istio Official Tasks, *Traffic Shifting, Mirroring, Timeouts & Fault Injection*: https://istio.io/latest/docs/tasks/traffic-management/
+4. Envoy Official Documentation, *HTTP Routing, Request Mirroring, Retries & Fault Injection Filter*: https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/router_filter
+5. Kubernetes SIG-Network, *Gateway API & GAMMA Initiative (Service Mesh)*: https://gateway-api.sigs.k8s.io/mesh/gamma/
+6. Istio Official Documentation, *Protocol Selection & Service Port Naming*: https://istio.io/latest/docs/ops/configuration/traffic-management/protocol-selection/
+7. Istio Source Code, `pilot/pkg/networking/core/route/` & `pilot/pkg/networking/core/cluster/`: https://github.com/istio/istio

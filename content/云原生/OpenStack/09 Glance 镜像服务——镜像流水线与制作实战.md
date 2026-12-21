@@ -1,507 +1,531 @@
 ---
 title: "09 Glance 镜像服务——镜像流水线与制作实战"
-date: 2026-09-04
-tags: [OpenStack, 虚拟化]
-keywords: [Glance, 镜像, cloud-init]
-aliases: []
+date: 2026-12-16
+tags: [OpenStack, 虚拟化, 存储引擎, 安全, 运维]
+keywords: [Glance, 镜像服务, glance_store, qcow2, raw, metadefs, cloud-init, libguestfs, virt-sysprep, NoCloud]
+aliases: [Glance镜像服务, 云镜像制作流水线]
 ---
 
 # 09 Glance 镜像服务——镜像流水线与制作实战
 
 **摘要：**
 
-如果说 Nova 是 OpenStack 的发动机、Neutron 是血管系统，那么 Glance 就像一座中央血库——实例的每一次开机，本质上都是"从血库里取一份血样，复制成一条新生命"。本文从镜像质量如何决定云平台的用户体验讲起，梳理 Glance 从 Nova 内嵌模块到独立服务的演进史与它的自我定位（只管仓储与元数据，不管制作），拆解 glance-api 的架构演进、存储后端的选择、镜像状态机与格式体系，然后进入本篇的重头戏：从零制作一个 Ubuntu 云镜像的完整流水线，包括 cloud-init 的安装与配置、virt-customize/virt-sysprep 的离线定制、从现有实例快照转镜像的注意事项，再深入 cloud-init 的数据源机制与三大经典故障。最后落到运维视角，谈镜像缓存预热、压缩去重、生命周期管理与故障速查。读完你应当能回答两个问题：为什么一个"看起来只是存文件"的服务值得单独一篇，以及一个合格的云镜像到底是怎么被制造出来的。
+上一篇文章我们看清了虚拟机数据盘如何通过 Cinder 和 Ceph RBD 实现独立持久化，但虚拟机从零拉起时使用的第一份「出厂底盘」究竟由谁保管、又该怎么制造，就是今天要彻底解决的问题。很多线上故障看似出在 Nova 或 Neutron——比如开机慢达几分钟、SSH 密钥注不进去、磁盘退化为慢速 IDE——最终翻到底层往往都指向镜像本身。本文先厘清 Glance「只做仓储登记契约、不管镜像制作」的边界及其在 Queens 移除 `glance-registry` 后的统一架构，纠正 Glance v2 使用次版本发现而非 Nova 微版本请求头的细节；随后对比 `file`、Ceph RBD、Swift 与 S3 后端选型，拆解上传状态机、`raw` 与 `qcow2` 的 `backing file` 陷阱，剖析 `properties`、`metadefs` 如何驱动 `ImagePropertiesFilter` 调度；接着给出从官方基线、`libguestfs` 离线定制、`virt-sysprep` 去个性化到 `NoCloud` 本地闭环的完整流水线；最后深入 `cloud-init` 四阶段与三大经典故障、Nova `_base` 缓存预热、Barbican 签名信任链及全链路故障速查。
 
----
+## 为什么镜像服务单独成章：出厂契约、登记处边界与 glance-api 一体化
 
-## 第 1 章 镜像为什么值得单独一篇
+今天我和你分享的主题是：OpenStack 镜像服务 Glance 的架构机制、镜像存储与格式边界，以及一套能够落进 CI 流水线的云镜像制作与 `cloud-init` 排障实战。
 
-### 1.1 用户体验的天花板，往往在镜像里
+在 [[云原生/OpenStack/08 Cinder 块存储——卷生命周期与 Ceph RBD 后端|08 Cinder 块存储]] 里，我们已经讲到 Nova 和 Cinder 在批量创建系统盘时，都需要先去 Glance 里取一份基础镜像；很多刚接触 OpenStack 的工程师容易产生一个错觉，觉得 Glance 不就是「传几个磁盘文件存起来」的轻量级文件服务器吗，真的值得单独拿一整篇文章来深剖吗？
 
-先从一个值班室里的常见场景说起。用户投诉：实例开机要五分钟，控制台里盯着滚动条干着急；或者实例起来了，SSH 却连不上，密码注入也没生效；再或者实例跑起来性能比物理机差出一大截，CPU 与磁盘都查不出瓶颈。这三类投诉，新手运维的第一反应通常是查 Nova、查 Neutron、查宿主机负载，但排查到最后，相当比例的根因会落在同一个地方——**镜像本身**。
+我们先来看值班室里非常常见的三张报障工单：第一张投诉「新开的虚机光开机进系统就要五分钟」；第二张投诉「机器状态明明是 `ACTIVE`，但 SSH 连不上、主机名还是旧的、注入的密码也没生效」；第三张投诉「同样的 CPU 和内存规格，新镜像跑出来的磁盘 IO 只有老镜像的三分之一」。
 
-开机慢，可能是镜像里没有预装 virtio 驱动，QEMU 退化到 IDE 模拟的慢速磁盘；初始化失败，可能是镜像里的 cloud-init 版本太老，解析不了新版本元数据服务的响应；性能差，可能是镜像文件系统里堆满了发行版默认的调试日志服务，或者磁盘格式选了未对齐的 raw。换句话说，镜像决定了实例的"出厂状态"，而云平台给用户的体验，很大程度上就是这份出厂状态的体验。IaaS 层把计算、网络、存储都做对了，最后一公里却毁在一份粗糙的镜像上，这是很多私有云团队都交过学费的教训。
+面对这三张单子，新手的第一反应往往是在 Nova、Neutron 和宿主机负载里一通猛查，结果折腾了半天，最终揪出来的真凶全都躺在同一个地方——镜像本身：开机慢是因为没有限定 `cloud-init` 数据源白名单导致超时干等，连不上是因为 `cloud-init` 渲染器版本错配或者 `sshd` 禁掉了认证，IO 差是因为少了 `virtio` 驱动或元数据属性让 libvirt 退化成了古老的 IDE 模拟控制器。
 
-更麻烦的是镜像问题的**归因路径天然很长**。镜像的缺陷要等到实例启动后才显形，而启动链路上还隔着调度、libvirt、网络注入等环节，用户看到的症状（连不上、开机慢）与根因（镜像缺驱动）之间隔着好几层。笔者见过太多这样的排障：团队在 Nova 与 Neutron 里翻了两天日志，最后发现新版本镜像少打了一个 properties。镜像作为"所有实例的共同祖先"，它的一个缺陷会被复制到所有后代身上——这也是为什么镜像的变更管理值得按代码发布的标准来要求，而不是当成"传个文件"的小事。
+更麻烦的地方在于镜像问题的归因路径天然很长。镜像缺陷在上传入库的那一秒完全不报错，要一直等到某个租户用它拉起虚拟机之后才会爆发；而且它作为所有派生实例的共同祖先，一份粗糙镜像里的瑕疵会被精准复制给成千上万台后代机器。
 
-不妨把云镜像类比成食品工业里的预制菜：用户拿到手只需要"加热"（开机），但加热快不快、味道好不好，全看预制菜在中央厨房里的配方与工艺。Glance 管的是冷链仓储与出入库登记，而"中央厨房"——镜像的制作流水线——是每一朵云的运营者自己要建的能力。这篇专栏之所以值得为镜像单独留出一篇，正是因为这条流水线上的每个环节（格式、驱动、初始化代理、清理工艺）都有工程含量，而且踩坑的成本由整个平台的用户分摊。
+你可以把云镜像想象成现代连锁餐饮里的预制菜：顾客（租户）拿到手只需要点火加热（开机启动），但加热快不快、口味稳不稳定，全看中央厨房里的配方与品控；**Glance 在整套体系里的真实定位，其实只是那座冷链仓储和出入库登记处，它绝不负责「做菜」。**
 
-### 1.2 Glance 的定位：仓储与登记处，不是厨房
+你没办法调用任何一条 Glance API 去「生成」一份 Ubuntu 或 Rocky Linux 镜像，镜像制作（装包、配驱动、打补丁、去个性化清理）全部发生在 Glance 视野之外的工具链（Packer、KVM、`libguestfs`）里，成品验收合格后再「入库」交给 Glance 登记。
 
-Glance 的自我定位需要说得很准确：它是镜像的仓储与元数据服务（Image Service），负责镜像的存储、检索、分发与生命周期登记，**但不负责制作镜像**。你没法用 Glance 的 API "生成"一个 Ubuntu 镜像，就像你没法用仓库管理系统的入库单做出一盘菜。制作镜像的工艺（装系统、配驱动、做清理）发生在 Glance 视野之外，由镜像制作者用 Packer、virt-manager、libguestfs 等工具完成，成品再"入库"到 Glance。
+既然功能边界如此克制，Glance 为什么依然稳居 OpenStack 最核心的基础服务之一呢？答案在于两个字——契约。在分布式系统里，只要一份资产会被 Nova、Cinder、Ironic 等多个消费方同时读取，如果缺少唯一的事实来源（Single Source of Truth），每个节点很快就会各自留存一份互相冲突的副本；Glance 的真正价值就是替整朵云守住这份入库契约，明确登记「谁上传的、什么格式、最小需要多大磁盘和内存、带不带 `qemu-guest-agent`、允许哪个项目使用」。
 
-这个边界划分初看让人意外——一个功能这么"薄"的服务，为什么值得在 OpenStack 里占据一个核心项目的位置？答案在于**镜像在云里的角色是契约**。用户发起创建实例的请求时，Nova 拿到的只是一个镜像 ID，它必须无条件信任这个 ID 背后的东西：格式正确、驱动齐全、初始化代理就位、元数据属性真实。Glance 存在的意义，就是把这份契约登记在册——谁上传的、什么格式、多大、有哪些属性、能不能给谁用——让 Nova、Cinder、Ceph 这些下游服务可以放心地按契约办事。没有这份登记处，镜像就是散落在各处的文件，云平台就退化成了"手动拷贝磁盘镜像的虚拟化集群"。
+回看历史，Glance 的独立时间甚至比 Neutron 和 Cinder 都要早：2010 年刚开源时镜像功能短暂寄居在 Nova 内部，到 2011 年初的 Bexar 版本就率先独立出来。更有意思的是它后来经历过一次少见的「分久必合」：早期 Glance 拆成了 `glance-api`（对外接请求）和 `glance-registry`（专门读写数据库元数据）两个进程，设计者原本希望把数据库层深藏进内网实现安全隔离与独立扩容，但线上几乎所有集群都是把两个进程部署在同一台控制节点上同生共死，拆分的收益从未兑现反而徒增运维成本；于是社区在 Pike 版本（2017 年）弃用并在 Queens 版本（2018 年）彻底移除了 `glance-registry`，回收成了今天的单一 `glance-api` 架构。
 
-契约这个类比还可以再推一步：契约要有**签署人与修订记录**。Glance 为每个镜像登记的所有者、创建时间、最小资源要求，就是契约的签署栏；镜像的可见性与共享机制，就是契约的授权范围。你在 `openstack image show` 里看到的那一屏输出，本质上是一份合同的全文——学会用"读合同"的眼光看镜像元数据，很多配置问题（min_disk 与 flavor 不匹配、可见性没放开、属性缺失）在打开镜像详情的那一刻就该被看出来，而不是等到实例创建失败。
+这里还要顺手纠正一个老资料里很容易写错的 API 细节：很多文章习惯类比 Nova 和 Cinder，声称 Glance 也靠请求头 `OpenStack-image-api-version` 做微版本（microversion）协商；**其实 Glance v2 并没有采用 Nova 那套微版本请求头机制，而是通过 `/versions` 端点暴露向后兼容的次版本（例如 `v2.0` 一路演进到 `v2.16+`）进行能力发现。**判断你的集群能不能用某个新镜像特性（比如多后端导入插件），应该去查 `/versions` 返回的次版本列表与服务端配置开关，而不是猜 OpenStack 的发行代号。
 
-### 1.3 反事实推演：没有 Glance 会怎样
-
-不妨做个反事实推演：假如没有 Glance，镜像管理会是什么形态？其一，每个计算节点各自维护一份镜像目录，运维用脚本同步，版本漂移与"节点 A 能启动、节点 B 报格式错误"会成为日常；其二，镜像的元数据（操作系统类型、最低磁盘要求、是否带 guest agent）没有统一登记处，Nova 调度时无从判断"这个镜像适不适合这台宿主机"，错配全靠用户自己承担；其三，镜像的共享与权限没有载体，跨项目、跨租户的分发退化成管理员手工拷贝。这三条加起来，就是 2010 年之前大量私有云的真实写照。
-
-这三条还可以再往深处追一层：它们指向的是同一个缺失——镜像缺少"单一事实来源"（Single Source of Truth）。分布式系统里，任何一份被多方消费的数据，如果没有一个权威登记处，就会在每个消费方那里长出自己的副本与自己的真相，然后开始互相矛盾。镜像不过是这个规律在基础设施层的又一次重演：Glance 之于镜像，正如镜像仓库（Registry）之于容器、制品库之于软件包——形态不同，角色是同一个。
-
-而 Glance 的出现把这些职责收拢成一个服务，代价则是一层间接性：所有镜像流量都要经过它（或至少经过它的元数据校验），存储后端的选型与容量规划成了绕不开的课题。这笔账怎么算，取决于规模——三五个节点的实验环境，一个共享 NFS 目录加手工管理未必更差；但只要上了多租户、多集群的规模，一个统一的镜像登记处就是必需品。
-
-### 1.4 镜像在组件链路中的位置
-
-把 Glance 放回 OpenStack 的全景里看，它是少数几个"被所有计算路径依赖"的服务。实例从镜像启动（Nova 读它），根卷从镜像创建（Cinder 读它），实例的临时快照最终落回镜像库（Nova 写它），甚至裸机 provisioning（Ironic）部署物理机时读的也是它。这条依赖链意味着：Glance 的可用性等级必须按"平台级公共依赖"来规划——它短暂不可用，影响的不是某个功能，而是所有新实例的创建与所有卷的初始化。
-
-不过这里有一个值得细看的缓解因素：Glance 的不可用并不等于存量实例的不可用。已经启动的实例，其磁盘内容早已落在本地盘或卷上，与 Glance 再无关系；镜像只在"从无到有创建"的那一刻被消费。这与 Neutron 的模式（agent 挂掉症状延迟爆发，见 [[云原生/OpenStack/06 Neutron 架构——ML2、OVS 与网络命名空间|06 Neutron 架构]] 第 2 章）异曲同工——公共依赖故障的症状，总是被"存量不受影响"的假象推迟暴露，等用户投诉时，往往已经积累了一批失败请求。所以镜像服务的监控告警（第 6 章）不能依赖用户反馈，要主动探测。
-
----
-
-## 第 2 章 Glance 架构——API、存储后端与状态机
-
-### 2.1 从 Nova 内嵌到 glance-api 一体化
-
-Glance 的历史比大多数组件都要"资深"。2010 年 7 月 OpenStack 由 NASA 与 Rackspace 联合宣布时，镜像管理功能还内嵌在 Nova 之中；到 2011 年初的 Bexar 版本，Glance 已经作为独立服务登场——比 Neutron（2012）、Cinder（2012）的独立都要早，可见"镜像需要一个统一的家"是社区很早就达成的共识。
-
-早期的 Glance 由两个进程组成：glance-api 对外提供 REST API，glance-registry 专职读写镜像的元数据数据库。这个拆分在今天看来有些费解，但在当年有它的道理——设计者设想 API 层与元数据层可以独立扩展、独立加固，registry 甚至可以配置成只信任内网直连，为"API 层暴露公网、元数据层深藏内网"的安全形态留了口子。不过实践中 registry 几乎总是与 api 同机部署、同生共死，拆分的收益从未兑现，反而让每个部署都多维护一个进程、多配一条内部通信。社区在 Pike 版本（2017 年）正式宣布弃用 glance-registry，Queens 版本（2018 年）将其彻底移除，两个进程合并回一个 glance-api。这段"分久必合"的演进值得记一笔，因为它是 OpenStack 历史上少有的"承认过度设计并回收"的案例——抽象层的存在必须有真实的扩展需求背书，否则它只是纯粹的运维负担。
-
-今天的 Glance 部署形态非常简单：一个 glance-api 进程（可多实例水平扩展），一个元数据数据库（MariaDB），一个或多个存储后端，外加与 Keystone 的鉴权集成。API 层面，Glance 采用与 Nova 类似的版本协商机制——URL 里的 v2 是大版本，请求头里的 `OpenStack-image-api-version` 承载微版本，客户端与服务端按需协商能力。对运维的实际含义是：判断"这个部署能不能用某个新镜像特性"，查的是 API 微版本与配置项，而不是 OpenStack 大版本号——大版本只决定代码基线，特性开关散落在配置与微版本里。全景如下：
+我们把今天这套一体化后的 Glance 架构画成一张数据面与控制面分离的示意图。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
-graph TB
-    USER["用户 / Nova / Cinder"] -->|REST API| API["glance-api<br/>（可多实例）"]
-    KEYSTONE["Keystone"] <-->|鉴权| API
-    API -->|元数据读写| DB[("MariaDB<br/>镜像元数据")]
-    API -->|镜像数据读写| STORE
-
-    subgraph STORE["存储后端（可多选）"]
-        FILE["file<br/>本地/共享文件系统"]
-        RBD["Ceph RBD"]
-        SWIFT["Swift"]
-        S3["S3 兼容存储"]
+flowchart TB
+    CLIENT["租户 / Nova / Cinder / Ironic"] -->|"REST API v2"| API["glance-api (可多实例水平扩展)<br/>内部集成 glance_store 驱动层"]
+    KS["Keystone"] <-->|"Token 鉴权"| API
+    API -->|"控制面：元数据 / 状态 / properties"| DB[("MariaDB<br/>images / image_properties / image_members")]
+    API -->|"数据面：字节流上传下载"| STORES
+    subgraph STORES["glance_store 多后端存储（支持 --store 指定）"]
+        F["file<br/>本地 / NFS 共享目录"]
+        R["Ceph RBD<br/>images 池 (可直克隆)"]
+        SW["Swift<br/>对象存储"]
+        S3["S3 兼容存储<br/>外部对象网关"]
     end
 
     classDef api fill:#44475a,stroke:#8be9fd,color:#f8f8f2
-    classDef infra fill:#44475a,stroke:#ffb86c,color:#f8f8f2
+    classDef ctrl fill:#44475a,stroke:#ffb86c,color:#f8f8f2
     classDef store fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+
     class API api
-    class DB,KEYSTONE infra
-    class FILE,RBD,SWIFT,S3 store
+    class KS,DB ctrl
+    class F,R,SW,S3 store
 ```
 
-这张图里最值得注意的一点是：镜像的"数据"与"元数据"走的是两条完全不同的路。元数据（格式、状态、属性）进数据库，走 API 的控制路径；镜像本体（动辄几个 GB 的磁盘文件）直接在后端存储与 API 之间搬运，走数据路径。排障时要时刻分清你面对的是哪条路——"镜像列表能看到但下载失败"是数据路径的问题，"镜像列表里根本没有这条记录"才是元数据路径的问题。
+图 1 移除 `glance-registry` 后的统一 `glance-api` 架构与元数据/字节流双路径分离
 
-### 2.2 存储后端：file、Ceph RBD、Swift 与 S3
+如上图所示，排障 Glance 时最先要分清的就是图里的两条路径：上面进 MariaDB 的是控制面元数据路径（镜像名称、状态机、属性、成员关系），下面进 `glance_store` 的是动辄数 GB 的数据面字节流路径。看到「镜像列表正常刷出来，但创建虚机或下载镜像时报错卡死」，问题十有八九在数据路径与存储后端；看到「连镜像记录都搜不到」，才需要回头查数据库或权限可见性。
 
-Glance 的存储层是插件式设计，一个部署可以同时配置多种后端，创建镜像时用 `--store` 参数指定。主流选项的对比如下：
+同时别忘了 Glance 的可用性定位：它属于被 Nova、Cinder、Ironic 全线依赖的公共服务，不过跟 Neutron Agent 一样带有「故障延迟暴露」的麻痹性——Glance 短暂宕机时，所有已经运行起来的存量虚拟机完全不受影响，只有新创建实例和从镜像初始化卷才会报错失败，所以监控体系绝对不能等用户报障，必须配置主动上传/下载探针。
 
-| 后端 | 存储形态 | 优势 | 代价与注意点 |
-| :--- | :--- | :--- | :--- |
-| file | 本地目录或共享文件系统 | 零依赖、最简单 | 单机容量受限；多实例共享需 NFS 等共享存储，否则各节点镜像不一致 |
-| Ceph RBD | 分布式块存储的池 | 与 Cinder 共用集群，实例可直接克隆（copy-on-write），秒级开机 | 依赖 Ceph；镜像必须是 raw 格式才能分层克隆 |
-| Swift | 对象存储 | 容量弹性好、多副本、天然适合大文件 | 多一跳网络传输；需要 Swift 集群的运维能力 |
-| S3 兼容 | 对象存储 | 便于对接既有对象存储设施 | 网关类后端，功能与稳定性弱于原生后端 |
+## 存储后端、状态机与格式账本：raw 零拷贝、qcow2 陷阱与上传流水线
 
-选型的核心权衡在**"与下游的亲密度"**。file 后端最简单，但 Nova 每次启动实例都要从 Glance 节点拉全量镜像，镜像越大、节点越多，这个集中式拷贝就越成为瓶颈；Ceph RBD 后端则让镜像与实例卷同处一个池，Nova 可以用分层克隆（clone）直接从镜像派生卷，把"拷贝几个 GB"变成"创建一个克隆对象"，这是生产环境大规模部署的事实标准组合（与 [[云原生/OpenStack/08 Cinder 块存储——卷生命周期与 Ceph RBD 后端|08 Cinder 块存储]] 中的卷后端是同一套 Ceph）。Swift 后端介于两者之间，适合已经有 Swift 集群、又不想让镜像挤占块存储池的场景。
+理解了双路径分离，接下来我们直接切入 Glance 最影响性能与成本的三个决策点：存储后端怎么选、上传状态机怎么流转，以及 `disk_format` 到底藏着哪些坑。
 
-这张表里最有信息量的一行是 RBD：它把"镜像"与"实例盘"的边界从拷贝变成了引用——传统流程里镜像要被复制成实例的磁盘，RBD 流程里实例盘只是镜像的一个克隆视图，物理数据在写时才分裂。这一字之差（拷贝变引用），就是秒级开机与分钟级开机的差距，也是生产部署倾向 RBD 后端最有分量的理由。
+Glance 通过 `glance_store` 库实现了高度可插拔的存储后端，现代版本还支持在同一套集群里同时挂接多个后端并在上传时通过 `--store` 显式指定。我把生产里最常见的四种后端整理在了下面这张横向对比表里。
 
-还有一个容易被忽略的架构细节：Glance 支持把一个镜像的多个存储位置（location）记录在元数据里，下游可以直接从位置读取。这个能力（`show_multiple_locations`）能减少中转，但等于把存储后端的访问凭据暴露给了有权限读镜像的租户，社区因此默认关闭它——性能优化与安全边界之间的这笔账，Glance 替你做了保守的选择，除非你明确知道自己在做什么，否则不要打开。
+| 后端类型 | 存储载体形态 | 多实例一致性条件 | 与下游 Nova/Cinder 亲密度 | 典型优势与主要代价 |
+| :--- | :--- | :--- | :--- | :--- |
+| `file` | 本地目录或共享文件系统 | 单机受限，多副本必须挂 NFS 等共享盘 | 低（每次需经 API 拷贝全量字节） | 部署零依赖、排障简单，但扩展性和单点带宽差 |
+| `Ceph RBD` | 分布式块存储 `images` 池 | 天然强一致分布式共享 | 极高（`raw` 格式下支持 COW 分层零拷贝秒级克隆） | 规模化私有云事实标准，前提是具备 Ceph 运维能力 |
+| `Swift` | 自建对象存储集群 | 天然多副本最终一致 | 中（需经 HTTP 中转或拉取） | 容量弹性好、适合归档大镜像，需独立运维 Swift 集群 |
+| `S3` | 外部 S3 兼容对象网关 | 依赖外部对象存储 | 中低（多一跳网关协议翻译） | 便于复用既有对象设施，特性与一致性略弱于原生后端 |
 
-后端选型还有一条与团队现状相关的隐性维度：**你已有的运维能力**。选 Ceph RBD 的前提是团队有 Ceph 集群的运维能力（或与 Cinder 共享同一套集群的治理约定）；选 Swift 的前提是 Swift 集群有人管；file 后端看似零依赖，实则把容量规划与单点风险留给了 Glance 节点自己。存储选型从来不是纯技术打分，而是"这个后端的运维账单由谁、用什么能力来付"的问题——这与 [[云原生/OpenStack/08 Cinder 块存储——卷生命周期与 Ceph RBD 后端|08 Cinder 块存储]] 中卷后端的选型逻辑完全同构，两处决策最好放在同一张资源规划表里做。
+从上面这张表里不难看出，存储后端选型最核心的杠杆其实叫做「与下游计算/卷服务的亲密度」。用 `file` 后端时，镜像从头到尾都是一次实打实的跨网络全量字节拷贝；而换成 Ceph RBD 后端并配合 `raw` 格式镜像时，「拷贝」直接蜕变成了「引用」——Nova 和 Cinder 可以在 Ceph 内部对着 `images` 池里的母镜像直接创建一层 COW 克隆（详见 [[云原生/OpenStack/08 Cinder 块存储——卷生命周期与 Ceph RBD 后端|08 Cinder 块存储]]），把动辄几分钟的开机拷贝压到了秒级。
 
-### 2.3 多后端并存与迁移的现实
+当然，为了打通这条 Ceph RBD 零拷贝捷径，我们在 `glance-api.conf` 里通常会看到一个安全与性能之间颇具争议的配置组合：
 
-多后端支持还有一个工程上的现实意义：**存储迁移不必停摆**。Glance 允许同一个部署里新旧后端并存，运维可以新镜像走新后端、存量镜像按计划逐个搬迁，而不是一次性的大爆炸切换。搬迁的路径也现成：`glance image-download` 把镜像字节拉下来，`glance image-create`（或 `openstack image create`）指向新后端重新上传，元数据属性原样带上即可。整个过程对下游是透明的——镜像 ID 可以保持不变（用元数据更新 location 的方式），Nova 与用户的脚本无感知。
+```ini
+# /etc/glance/glance-api.conf（多后端 + Ceph RBD 示例）
+[DEFAULT]
+enabled_backends = ceph:rbd,file_store:file
+show_image_direct_url = true
+show_multiple_locations = false
 
-不过要给这份便利泼一盆冷水：迁移的难点从来不在 Glance 这一层，而在**下游的隐性耦合**。走 file 后端多年的环境里，Nova 的 _base 缓存（第 6 章详述）里躺着旧镜像的本地副本，迁移后这些缓存与 Glance 的对应关系要靠缓存管理器自然收敛；直接读后端路径的运维脚本（绕过 API 拿文件的那种，几乎每个老环境都有几个）会静默失效；备份策略如果按后端目录结构设计，也要跟着改。存储层的迁移，清单的一半永远在存储层之外，这是所有"可插拔"架构共同的迁移税。
+[glance_store]
+default_backend = ceph
 
-### 2.4 镜像状态机：一次上传的完整旅程
+[ceph]
+rbd_store_pool = images
+rbd_store_user = glance
+rbd_store_ceph_conf = /etc/ceph/ceph.conf
+rbd_store_chunk_size = 8
+```
 
-Glance 里的每个镜像都有一台明确的状态机，它是理解上传类故障的钥匙：
+请特别留意上面两行布尔值开关：`show_image_direct_url` 和 `show_multiple_locations`。打开 `show_image_direct_url = true` 是为了向受信任的内部服务（Nova/Cinder）暴露 Ceph `rbd://cluster-id/pool/image/snap` 直连定位信息，从而跳过 `glance-api` 中转直接执行分层克隆；但 `show_multiple_locations = true`（允许外部修改或查看多存储路径）在历史上曾引发著名的安全公告 OSSN-0065——一旦直接暴露给不受信任的租户，恶意用户可能借此构造或探测底层存储 URI 甚至绕过配额校验。
+
+我们不妨把「走 HTTP 全量拉取」和「走 Ceph RBD CoW Clone 秒级直连」这两条路径的资源账本直接摊开算一遍。假设一张生产黄金镜像大小 `40 GiB`，如果你没有打通 RBD 直连克隆，每一次并发启动 50 台虚拟机，Nova 都要向 `glance-api` 发起 HTTP 下载，控制节点不仅要先从存储池读出并经 TCP 吐出海量字节（即便计算节点有本地 `_base` 缓存，首次落盘或跨节点并发扩容也极其惨烈），还要在计算节点写入 Ceph `vms` 池时叠加三副本写放大（单份 `40 GiB` 落成 `120 GiB` 物理写入），整批机器光等系统盘准备就需要数分钟乃至十几分钟。
+
+相反，打通 Ceph RBD CoW Clone 之后，Nova 从 Glance 元数据里直接拿到一条形如 `rbd://<fsid>/images/<image-id>/snap` 的 URI，确认自身和 Glance 连在同一个 Ceph 集群后，根本不从 `glance-api` 读半个字节的镜像数据，而是直接调用 Ceph API 对着 `images` 池的只读快照派生一层极轻量的 COW 子克隆进 `vms` 池。此时每台虚拟机的系统盘创建耗时立刻从分钟级坍缩到不足 1 秒，物理存储增量在写入新业务数据前几乎为零。
+
+**不过这条秒级克隆捷径并不是把 `show_image_direct_url = true` 随手一开就能自动生效的，它必须同时满足五道硬性前提。**
+
+第一，Glance 侧启用 `show_image_direct_url = true`（跨区或 Cinder 零拷贝回传场景有时还会开启 `show_multiple_locations = true`）；第二，镜像自身的 `disk_format` 必须是 `raw`（如果是 `qcow2`，即便已经躺在 Ceph `images` 池里，Nova 依然无法直接分层克隆，必须退回全量下载并在计算节点转码）；第三，`glance_store` 写入 RBD 镜像时使用的是 format 2 且包含 layering 特性并成功创建了受保护的 `@snap` 快照；第四，Nova 计算节点 `[libvirt]` 必须配置 `images_type = rbd` 且与 Cinder 共用具备 `images` 池 `rbd-read-only` 权限的 `client.cinder` 用户；第五，Glance、Nova 和 Cinder 必须连接同一个 Ceph `fsid` 集群，跨集群之间不存在零拷贝分层克隆。
+
+同时，在决定是否开启 `show_multiple_locations = true` 时，务必看清 OSSN-0065 背后真正致命的攻击面。开启 `show_image_direct_url` 时 API 只读返回单一 `direct_url`，而开启 `show_multiple_locations` 会额外开放 `locations` 列表的查询甚至写入入口。如果某套环境开了 `show_multiple_locations = true` 却没有用 RBAC `policy.yaml` 把 `get_image_location`、`set_image_location` 和 `delete_image_location` 锁死在 `role:admin` 或内部服务账号手里，恶意租户就可能先建一个空镜像，再调用 `set_image_location` 把它的 `location` 篡改成另一家租户私有镜像或某个 Cinder 卷对应的 `rbd://` URI——紧接着用自己这张假镜像开机，就能越权读走他人敏感数据，甚至删除镜像时诱使 Glance 尝试擦除别人正在使用的底层 RBD 对象。
+
+因此，在真实生产环境里最稳妥的边界实践是：面向租户的公网 API 端点坚决关闭 `show_multiple_locations`（若确需给内部 Nova/Cinder 加速则隔离出独立的 internal `glance-api` 端点或严格收紧 `policy.yaml`），并仅在受控内网放行直连克隆。至于 `rbd_store_chunk_size = 8`（单位 MiB，即 `8 MiB` 块大小），则是 Glance 默认针对大文件顺序读写的经验参数，跟 Cinder 偏随机 IO 的 `4 MiB` 默认分块形成了恰到好处的互补。
+
+说完怎么秒级克隆，紧接着就必须直面这条捷径在镜像淘汰阶段留下的著名暗雷——镜像删除前的 `rbd flatten` 依赖解绑陷阱。
+
+很多运维同学在清理两年前的老旧公共镜像时，都撞见过一条让人措手不及的报错：执行 `openstack image delete <old-image-id>` 后，接口直接拒绝返回 `409 Conflict`，或者 `glance-api.log` 抛出 `rbd snap unprotect failed: image has snapshots or clones` / `Device or resource busy`。原因很简单：因为当年走的是 COW 分层克隆，`vms` 池里几百台正在跑业务的系统盘以及 `volumes` 池里的一大批 Cinder 启动卷，全都在运行时直连引用着这张母镜像的 `@snap` 快照，Ceph 为了防止子卷读到悬空数据块，会死死锁住这张母快照不许删除。
+
+```bash
+# 删除旧母镜像失败后，先盘点究竟有哪些活跃子卷/系统盘依赖这张母快照
+$ rbd children images/b81c44a0-2f11-4d99-a1b2-998877665544@snap
+vms/8d1f4c09-6e2b-4d77-9a10-2b3c4d5e6f70_disk
+vms/3f0a12b4-7c8d-4e99-a123-445566778899_disk
+volumes/volume-9f2c8e1a-4b3d-4c11-9a22-112233445566
+
+# 确认仅需彻底下架且业务允许 IO 开销后，分批低峰执行拍平解绑（切勿百台并发！）
+$ rbd flatten volumes/volume-9f2c8e1a-4b3d-4c11-9a22-112233445566
+```
+
+面对 `rbd children` 吐出来的几十上百行子卷清单，正确的工程处置分两种情境。第一种情境是「我只是想阻止新虚机再用这张老镜像，并没有合规要求必须立刻抹掉底层字节」：这时根本没必要冒风险去拍平子卷，直接执行 `openstack image set --deactivate <id>` 或改为 `private` 隐藏即可（部分较新版本的 Glance 与 Ceph 配合还支持把有子依赖的镜像移入 RBD `trash` 延迟队列，等最后一个子卷将来随实例自然消亡后再自动物理回收）。
+
+第二种情境才是「合规销毁或存储池下线，必须物理删除母镜像」：此时你确实需要对列出来的每一块存活子卷执行 `rbd flatten` 把依赖数据拷回子卷自身、斩断对 `@snap` 的引用。但必须算清这笔 IO 与容量账——**`rbd flatten` 是一次实打实的全量对象拷贝操作，而不是轻量级元数据解绑**。假设 50 台虚拟机各自还依赖着母镜像里的 `15 GiB` 共享系统块，如果你写个 `for` 循环同时并发执行 50 个 `rbd flatten`，瞬间就会在 Ceph 池里砸出 `750 GiB` 全量读取和叠加三副本后的 `2.25 TiB` 物理写入风暴，同时物理已用容量也会因为失去 COW 去重红利而一次性暴涨，把线上正常业务的磁盘延迟直接打飞。因此，确需 `flatten` 时务必排入夜间低峰期、每次仅串行推进 1–3 个子卷并实时盯住 `ceph status` 的恢复与业务延迟曲线。
+
+说完配置，再来看多后端并存带来的一个工程便利与现实阻力：你可以把新镜像指向新后端、存量老镜像按计划慢慢迁移，不用搞停机大爆炸切换；但别忘了，迁移真正的难点往往在 Glance 外面——计算节点 `_base` 缓存里的陈旧副本、那些直接绕过 API 去读 NFS 物理目录的遗留备份脚本，全都会在存储搬家时静默失灵。
+
+接下来我们顺着一次镜像上传的时间线，把 Glance 的镜像状态机画成图彻底看牢。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
 stateDiagram-v2
-    [*] --> queued: 创建记录（仅元数据）
-    queued --> saving: 数据开始上传
-    saving --> active: 上传完成、校验通过
-    active --> deactivated: 管理员禁用
-    deactivated --> active: 重新启用
-    active --> deleted: 删除（软删）
-    saving --> deleted: 上传失败/中止
-    deleted --> pending_delete: 进入待回收
-    pending_delete --> [*]: 后台任务物理清除
-    note right of queued
-        queued 状态下镜像本体尚不存在
-        只有元数据记录
-    end note
+    [*] --> queued: "创建元数据记录"
+    queued --> saving: "直传字节流 (image upload)"
+    queued --> uploading: "可互操作导入 (stage)"
+    uploading --> importing: "触发 plugin (如 image_conversion)"
+    importing --> active: "转换与校验完成"
+    saving --> active: "上传完毕且校验通过"
+    active --> deactivated: "管理员紧急冻结"
+    deactivated --> active: "排查通过后恢复"
+    saving --> deleted: "中断失败或主动清理"
+    active --> deleted: "逻辑软删除"
+    deleted --> pending_delete: "进入待物理回收队列"
+    pending_delete --> [*]: "后台 scrubber 物理擦除"
 ```
 
-逐个状态说清楚。**queued** 表示 API 已经受理了创建请求、元数据已入库，但镜像字节还一个都没到——用户可以先用一个 queued 的占位记录占住 ID，再慢慢传数据。**saving** 是数据正在写入后端的传输态，几 GB 的镜像在这个状态停留几分钟是正常的。**active** 是唯一"可用于创建实例"的就绪态。**deactivated** 是管理员主动按下的暂停键——镜像还在、元数据还在，但禁止任何新实例使用它，典型用途是某镜像被发现有安全漏洞时先冻结再排查。**deleted** 与 pending_delete 构成软删除的两级：前者是逻辑删除（可恢复），后者是等待后台任务物理清除的终审状态。
+图 2 Glance 镜像直传路径与可互操作导入（Interoperable Import）完整状态机
 
-状态机里藏着两个经典故障的答案。其一是"镜像卡在 saving 不动"——数据路径断了（后端存储不可写、网络中断、进程被杀），状态会长期停留在 saving，需要管理员清理这条僵尸记录；其二是"上传报错后镜像列表里还有一条记录"——那是 queued 或 saving 的残骸，不清理会一直占着名字。看状态机定位故障阶段，是镜像排障的第一步。
+如上图所示，现代 Glance v2 除了经典的 `queued -> saving -> active` 直传路径之外，还支持自 v2.6 起引入的「可互操作镜像导入（Interoperable Image Import）」流程：先上传进暂存区 `uploading`，再交给服务端插件（`importing`）执行格式转换或校验，比如用户在上传 `qcow2` 时由 Glance 的 `image_conversion` 插件自动帮他转成适合 Ceph RBD 克隆的 `raw` 格式，最后才落盘激活为 `active`。
 
-状态机还有一个与运维习惯相关的推论：Glance 的状态转换大多是单向的，回退手段有限——saving 卡死后没有"重新续传"的官方路径，只能删记录重传。这决定了镜像上传的工程实践应当**优先保证可重试**：大镜像的分块上传、失败后的自动清理与重传逻辑，值得写进发布脚本，而不是依赖人工盯着进度条。把状态机的约束当成流程设计的输入，是这套机制给运维的真正价值。
+状态机里的三个细节对排障极为有用：`queued` 只是空壳占位，数据库里有行记录但存储里一个字节都没有；`deactivated` 是一把非常好用的线上急救刹车，发现某个公共镜像含高危漏洞时立刻冻结它，阻止任何新虚机继续基于它开机，却完全不破坏已经运行的存量实例或历史审计记录；而一旦上传中途断开导致记录长期卡在 `saving`，官方并没有「断点续传恢复这条记录」的通道，你必须查清后端故障后删掉僵尸记录重新上传，这也决定了镜像发布脚本必须自带失败清理与幂等重试能力。
 
-### 2.5 镜像格式：disk_format 与 container_format
+更进一步，当你面对的是动辄几十 GiB 的 Windows Server、数据库定制镜像或大模型推理基础镜像，并且希望把同一份镜像同时分发进多套存储后端（如 Ceph SSD 池与归档 Swift 池）时，传统的单次直传 `PUT /v2/images/{id}/file` 就会立刻露出短板。只要中间经过的 HAProxy/Nginx 反向代理触发了超时（比如默认的 `proxy_read_timeout 60s`），或者客户机网络闪断了一秒，整条几十 GiB 的长连接就会功亏一篑；更糟糕的是，默认直传会把所有字节同步压进唯一默认后端，既没办法在服务端异步把 `qcow2` 自动转成 `raw`，也没办法灵活指定多后端目标。
 
-Glance 用两个字段描述镜像的封装：container_format 描述"外层容器"（绝大多数场景是 bare，即无容器；aki/ari/ami 等历史格式除外），disk_format 描述"里面的磁盘镜像本体"。真正影响日常运维的是 disk_format：
+为了化解这些痛点，Glance 围绕 Interoperable Image Import 机制补齐了暂存区（`staging`）加异步多后端导入的流水线，核心支持三种导入方法：
 
-| disk_format | 本质 | 优势 | 劣势与适用 |
-| :--- | :--- | :--- | :--- |
-| raw | 无结构的裸磁盘镜像 | 性能最好（无格式开销）、可稀疏存储、Ceph 分层克隆的前提 | 文件尺寸等于磁盘尺寸（稀疏依赖文件系统）、无快照等高级特性 |
-| qcow2 | QEMU 写时复制格式 | 支持压缩、快照、后端镜像（backing file）、按需增长 | 有元数据开销；作为 Glance 上传格式时 Nova 仍要转换 |
-| iso | 光盘镜像 | 用于安装型镜像（挂载后引导安装） | 不能直接作为实例磁盘 |
-| aki/ari/ami | Amazon 遗产三件套 | 内核/内存盘/镜像分离启动（EC2 兼容） | 历史包袱，现代部署几乎不再使用 |
+- `glance-direct`（客户端两步暂存导入）：客户端先 `POST /v2/images` 建壳，再 `PUT /v2/images/{id}/stage` 把镜像流先传进服务端 `staging` 暂存区（状态置为 `uploading`），最后调 `POST /v2/images/{id}/import` 并传入 `stores` 列表（或 `all_stores: true`），由服务端 Taskflow 后台任务顺序跑完 `image_conversion` 等插件后再异步落入所有目标 `store`。
+- `web-download`（服务端主动拉取）：当母镜像已经稳稳躺在内部制品库、HTTP 对象网关或上游发行版仓库时，运维无需先把它拉到自己跳板机再重新上传一遍，只需在 `import` 请求里提交 `uri`，让 `glance-api` 直接从内网高速拉取进 `staging` 并分发到指定后端。
+- `copy-image`（已入库镜像跨后端复制）：对已经处于 `active` 状态的存量镜像，可以直接发起异步复制任务把它从 `file_store` 同步拷贝进 `ceph` 池，全程无需重新上传，非常适合多后端平滑迁移阶段。
 
-这里要澄清一个高频误区：Glance 里的 disk_format 不等于实例运行时的磁盘格式。Nova 从 Glance 拉到镜像后，会按计算节点上 libvirt 的配置（`use_cow_images` 等参数）把镜像转换成实例后端需要的格式——Glance 存 qcow2 不代表实例跑在 qcow2 上，Glance 存 raw 也不代表实例用 raw。Glance 的格式字段更多是"入库登记"，真正的格式决策发生在 Nova 与后端存储的交界处。运维需要记住的实用结论是：走 Ceph RBD 后端时，上传 raw 格式镜像（分层克隆的前提）；走 file 后端时，上传压缩过的 qcow2（省传输与缓存空间），让 Nova 在节点上自行转换。
+不过，把 `staging` 与 `web-download` 投入多副本高可用集群时，有两处生产配置的生死暗坑必须提前堵死：
 
-格式转换还有一个隐蔽的坑值得单独立牌：qcow2 的后端镜像（backing file）依赖。一个 qcow2 文件可以声明"我的基础数据在另一个文件里"，本机使用时 QEMU 会自动拼接两层——但这个引用是路径绑定的，把这样的镜像上传到 Glance 再分发到别的节点，backing file 的路径十有八九不存在，实例启动时直接报"无法打开镜像链"。制作流程里用 `qemu-img convert` 产出镜像的价值正在于此：convert 会把镜像链"压扁"成独立完整的单文件，切断对原环境的路径依赖。拿到任何来路不明的 qcow2，先 `qemu-img info` 看一眼 backing file 字段，是镜像入库前的固定动作。
+第一处暗坑是 `node_staging_uri` 的多副本一致性。默认配置 `node_staging_uri = file:///tmp/glance/staging` 写在单台控制节点本地磁盘上；如果你在前端负载均衡后面挂了 3 台 `glance-api`，客户端的 `stage` 请求落到了 `ctrl-01`，紧接着的 `import` 请求却被轮询转发到了 `ctrl-02`，`ctrl-02` 去本地 `/tmp` 找暂存文件就会立刻报错 `Staging store not found`。线上要么把 `node_staging_uri` 挂成所有 `glance-api` 共享且留足几十 GiB 容量的 NFS 目录，要么配置 `worker_self_reference_url` 让节点之间通过内部直连转发（或者在 LB 上对导入流程做粘滞路由）。
 
----
+第二处暗坑则是 `web-download` 的 SSRF（服务端请求伪造）风险。如果不做限制，恶意租户完全可以把 `uri` 写成 `http://169.254.169.254/...` 或内网 MariaDB/Keystone 控制面端口，借 `glance-api` 这台特权节点去探测内网服务；因此必须在 `glance-api.conf` 中显式收紧 `allowed_schemes` 与 `disallowed_addresses`。此外，在多后端并行导入时，你可以随时盯紧镜像记录里自动生成的两个系统隐藏属性 `os_glance_importing_to_stores`（正在写入的后端列表）和 `os_glance_failed_import`（写入失败待重试的后端列表），一眼掌握分发进度。
 
-## 第 3 章 镜像元数据——properties、metadefs 与调度的呼应
+```ini
+# /etc/glance/glance-api.conf（分阶段多后端导入与 SSRF 防护关键片段）
+[DEFAULT]
+enabled_import_methods = [glance-direct,web-download,copy-image]
+node_staging_uri = file:///var/lib/glance/staging
 
-### 3.1 自由属性：properties 的力量与危险
+[image_import_opts]
+image_import_plugins = [image_conversion]
 
-Glance 镜像的元数据分两层：一层是固定 schema 的核心字段（disk_format、min_disk、min_ram、os_type 等），另一层是完全自由的键值对 properties。核心字段管住"这个镜像是什么"，properties 则回答"这个镜像希望被怎样对待"——它是一张递给下游服务的便签，Nova、Cinder、libvirt 都会来读。
+[image_conversion]
+output_format = raw
 
-几个高频 properties 值得点名认识。`hw_qemu_guest_agent=yes` 声明镜像内置了 QEMU guest agent，libvirt 会为实例创建 guest agent 通道，热插拔网卡、冻结文件系统做快照等能力依赖它；`os_type=linux|windows` 告诉 libvirt 用哪套默认设备模型（Windows 镜像不给这个标记，可能拿到一套 Windows 不认识的磁盘控制器）；`hw_disk_bus=virtio`、`hw_vif_model=virtio` 显式指定磁盘与网卡的设备模型；`img_config_drive` 控制是否挂配置盘。min_disk 与 min_ram 则是镜像对宿主的"最低要求声明"，Nova 会用它校验 flavor 是否满足。把常用项收拢成一张表：
+[import_filtering_opts]
+allowed_schemes = [https,http]
+disallowed_ports = [22,3306,5672,6379,11211]
+disallowed_addresses = [127.0.0.0/8,169.254.0.0/16]
+```
 
-| 属性 | 取值示例 | 谁在读 | 缺失/写错的症状 |
-| :--- | :--- | :--- | :--- |
-| hw_qemu_guest_agent | yes | libvirt | guest agent 通道不建立，热插拔与在线操作静默失败 |
-| os_type | linux / windows | libvirt | 设备模型错配，Windows 实例可能无法识别磁盘 |
-| hw_disk_bus / hw_vif_model | virtio / scsi / ide | libvirt | 磁盘网卡退化为慢速模拟设备，性能大幅劣化 |
-| os_distro / os_version | ubuntu / 24.04 | 工具链与展示层 | 镜像列表与自动化脚本无法按发行版筛选 |
-| min_disk / min_ram | 10 / 1024 | Nova 校验 | 小 flavor 强行启动，运行中磁盘写满或 OOM |
-| img_signature 系列 | 签名与哈希值 | Nova 签名校验 | 开启强制签名的环境下镜像被拒绝调度 |
+看清数据面流式分块链路也很关键：大文件上传时，Glance 配合 HTTP `Transfer-Encoding: chunked` 把几十 GiB 镜像切成小块边收边往后端写——在 Ceph RBD 后端下，每凑满 `rbd_store_chunk_size`（默认 `8 MiB`）就流式刷进对应 RADOS 对象；如果对接的是 Swift 对象存储后端，一旦文件超过 `swift_store_large_object_size`（如 `5120` MiB），`glance_store` 会自动按 `swift_store_large_object_chunk_size`（如 `200` MiB）切分成多个分段并生成清单对象（SLO/DLO），绕开 Swift 单对象 `5 GiB` 上限限制。
 
-properties 的力量在于它的开放性——任何服务都可以定义自己的约定键；危险也恰恰在这里：自由键值对没有任何语法校验，写错的代价是静默的。`hw_qemu_guest_agent` 拼成了 `hw_qemu_guestagent`，不会报错，只是 guest agent 通道不出现，然后"热插拔不生效"的工单就来了。笔者的建议是把团队镜像的 properties 约定固化成制作流水线里的固定步骤（后文第 4 章会落到具体命令），而不是依赖人工记忆。
-
-properties 还有一个与直觉相悖的特性值得交代：**它会随镜像的派生而扩散**。从快照生成的镜像继承源镜像的全部属性，从快照镜像再派生的实例再做快照，属性就传到了第三代——源头写错的一个属性，可能在镜像谱系里存续几代而不被察觉。治理上可行的对策是定期从"谱系根"（标准镜像）做属性核对，而不是只盯着新上传的镜像；发现属性漂移时，用 `openstack image set` 修正即可，属性是元数据，改起来不碰镜像字节。
-
-### 3.2 metadefs：给自由键值对立规矩
-
-properties 的"自由"很快在大组织里失控——不同团队对同一个语义各起各的键名，镜像属性成了没有字典的方言。社区在 Icehouse 版本（2014 年）引入了元数据定义服务（Metadata Definition Service，简称 metadefs）：用"命名空间（namespace）→ 对象（object）→ 属性（property）"三级结构，把"允许哪些键、什么类型、什么取值范围、适用于哪类资源"定义成可导入导出的目录。Glance 自带一套覆盖操作系统、CPU 特性、磁盘总线等常见维度的默认目录，管理员也可以定义自己的命名空间（譬如把"合规等级"做成一个必填属性）。
-
-metadefs 与 properties 的关系，好比"词法字典"与"自由作文"的关系：字典规定了合法词汇，但作文（properties 的实际写入）依然不强制查字典——metadefs 的约束力主要来自 Horizon 界面与工具链的引导，而非 API 层的硬校验。这个"软约束"的设计常被批评不够强硬，但它换来了兼容性：历史镜像上那些不合规范的旧属性不会因为目录升级而失效。理解了这一点，你对 metadefs 的期望就该校准为——它是治理工具，不是防火墙。
-
-metadefs 的另一个实用价值常被低估：它是跨环境对齐属性约定的通用语言。多套环境（生产/灾备、开发/生产）的镜像属性约定容易各自漂移，metadefs 的命名空间可以导出成 JSON 文件在环境间导入，让"合规等级""镜像负责人"这类组织自定义属性在所有环境里键名一致、类型一致。比起写一份没人看的属性规范文档，一份可导入的 metadefs 定义文件才是真正可执行的约定。
-
-落地 metadefs 还有一个务实的起步建议：不必一上来就定义自己的命名空间，先把 Glance 自带的默认目录导入并启用（Horizon 的管理员面板里有现成入口），让 os_distro、CPU 架构这类通用属性在界面里变成下拉选项而不是自由文本——光是这一步，就能消灭大部分"手滑写错属性值"的事故。自定义命名空间留给组织真正特有的语义（合规等级、成本中心），按需渐进地加。
-
-### 3.3 镜像属性如何影响调度：与 Nova 的呼应
-
-镜像元数据最有存在感的时刻，是在 Nova 的调度链路上。Nova 的调度器里有一个专门的过滤器 ImagePropertiesFilter，它把镜像的 properties 与候选计算节点的能力做匹配：镜像声明 `hw_cpu_arch=x86_64` 而节点是 ARM，淘汰；镜像要求特定的 `hw_rng_model`（随机数设备）而节点不支持，淘汰。此外，min_disk/min_ram 会参与 flavor 校验，`img_signature` 相关属性则触发签名验证流程（见第 6 章）。换句话说，镜像的 properties 是调度器的输入之一——一份属性缺失或错误的镜像，轻则被调度到不合适的节点（性能劣化），重则所有节点都被过滤掉、实例创建直接失败（报错 No valid host，而根因在镜像属性）。
-
-这个机制与 [[云原生/OpenStack/04 Nova 架构与调度——API、Scheduler 与资源模型|04 Nova 架构与调度]] 中的调度过滤器体系是一体的：flavor 描述"实例要什么"，镜像 properties 描述"镜像要什么"，两者共同收窄候选节点集合。运维视角的推论很直接：新镜像上线前，把它的 properties 与既有同系列镜像 diff 一遍，应当成为发布检查清单的固定项——属性层面的回归，比代码层面的回归更隐蔽，也更常见。
-
-顺带把这条链路的另一端也补全：镜像属性不仅影响"能不能调度"，还影响"调度到哪之后怎么启动"。libvirt 生成实例 XML 时会读取镜像的设备模型属性（hw_disk_bus 等），Nova 的启动流程里，镜像元数据是继 flavor 之后的第二个输入源。所以镜像属性错误的故障谱系横跨调度与启动两段——"No valid host"是调度段的症状，"实例卡在开机"是启动段的症状，同一个根因（属性写错），两种完全不同的临床表现，这是镜像类故障迷惑性的又一个来源。
-
----
-
-## 第 4 章 镜像制作实战——从零到入库的完整流水线
-
-### 4.1 三条制作路线与取舍
-
-镜像制作没有唯一正解，但路线可以归成三条，各有明确的适用场景：
-
-| 路线 | 做法 | 优势 | 劣势 |
-| :--- | :--- | :--- | :--- |
-| 官方云镜像 + 定制 | 直接使用发行版提供的云镜像（已内置 cloud-init），按需注入定制 | 最快、最不容易出错 | 定制深度受限于发行版给的底子 |
-| 从零安装 | ISO 引导安装最小系统，手工/脚本完成云化改造 | 完全可控、可裁剪到极小 | 工序最多，容易漏步骤 |
-| 快照派生 | 从运行中的实例制作快照转镜像 | 无需安装工序、贴近真实运行态 | 继承实例的全部状态（含垃圾），需清理 |
-
-三条路线不是互斥的，成熟团队的常见组合是：以官方云镜像为基线（覆盖 80% 场景），用从零安装维护少数深度定制的镜像（譬如最小化安全基线镜像），快照派生只用于"把调好的环境固化下来"这类临时需求。本章以信息量最大的第二条路线为主线走完整流程，其余两条在 4.5 节补述。
-
-在开工之前还有一句提醒：无论哪条路线，镜像都应当有版本化的命名与变更记录。`ubuntu-24.04-20260901` 这样的名字、一份记录"这版改了什么"的流水账，是镜像库从"文件堆"变成"资产管理"的分界线。镜像没有版本管理的团队，迟早会在"哪个版本是稳定的"这个问题上付出整晚的代价。
-
-### 4.2 从零制作一个 Ubuntu 云镜像
-
-假设目标是一个 Ubuntu Server 24.04 的云镜像，工艺流程分五步：装系统、装云化组件、配初始化、做清理、转格式入库。逐步展开。
-
-第一步，装最小系统。 用 virt-manager 或带图形的 libvirt 环境从 ISO 引导安装，磁盘给一个适中的尺寸（譬如 10 GB，后续可由 cloud-init 自动扩容），分区不建 LVM（云环境里直连根分区最省事，growpart 扩容工具对裸分区支持最好），软件包只选 OpenSSH server。这一步的原则是**克制**——装进去的每一个包，都会被这个镜像的成千上万个实例后代继承。
-
-安装环节还有两个容易遗漏的细节。其一是引导方式要与目标环境一致：目标平台的计算节点若以 BIOS 引导为主，制作时就不要选 UEFI（反之亦然），引导方式烙进镜像后很难事后更改，而"镜像引导方式与节点固件不匹配"的报错（实例起不来、控制台黑屏）排查方向非常冷僻。其二是安装时区与语言环境要按团队约定统一——镜像里的 locale 配置会被所有实例继承，事后逐台修改的成本远高于制作时多花的一分钟。顺带一提，安装介质本身也建议固定版本并留存：镜像出问题时，"当初用哪张 ISO 装的"往往是最难回答、也最容易回答的问题。
-
-第二步，装云化组件。 系统装好后进入虚拟机，安装三件套：
+与此同时，千万别忘了检查挡在 `glance-api` 前面的 Nginx 或 HAProxy 反向代理配置：如果在 Nginx 上漏配了 `client_max_body_size 0` 和 `proxy_request_buffering off`，Nginx 会傻傻地先把整张 `40 GiB` 镜像全量缓冲写进代理节点自己那块可怜的 `/var/cache/nginx` 根盘里，没传到一半代理机磁盘就先爆满了；关闭请求缓冲、拉长 `proxy_read_timeout` 到 `600s` 以上，才是让分块流真正穿透到 `glance-api` 的正确姿态。
 
 ```bash
-sudo apt update
-# cloud-init：开机时对接元数据服务，注入主机名/密钥/网络
-sudo apt install -y cloud-init
-# qemu-guest-agent：与宿主机 libvirt 通信，支持热插拔与冻结快照
-sudo apt install -y qemu-guest-agent
-# acpid：让实例能响应 OpenStack 控制台的软关机/重启指令
-sudo apt install -y acpid
+# 使用可互操作导入把本地 qcow2 暂存，并由服务端自动转为 raw 写入多后端
+$ IMG_ID=$(openstack image create "rocky-9.4-base" --disk-format qcow2 --container-format bare -f value -c id)
+$ openstack image stage "$IMG_ID" --file rocky-9.4-base.qcow2
+$ openstack image import "$IMG_ID" --method glance-direct --stores ceph,swift_archive
+$ openstack image show "$IMG_ID" -c status -c properties -f yaml
 ```
 
-这三个包各自对应一类"没有它就出怪事"的症状：缺 cloud-init，实例的主机名、SSH 密钥、IP 全部要手工配；缺 qemu-guest-agent，`openstack server show` 里看不到实例的 IP 地址，热插拔操作静默失败；缺 acpid，用户点"软关机"实例毫无反应，只能硬断电（相当于每次关机都是拔电源）。
+上面这组命令把上传与落库解耦成了清晰的三段式：如果在 `stage` 阶段就断网，镜像停在 `uploading`，删掉重来或覆盖暂存即可，不会污染下游任何存储池；而 `import` 返回后你可以持续轮询 `status` 和 `os_glance_importing_to_stores`，等目标后端全部清空迁移列表且状态变成 `active`，这份镜像才算真正具备向双存储池同时供货的能力。
 
-三件套之外还有两个按需选装的组件。一是 cloud-guest-utils（含 growpart，根分区自动扩容的执行者，部分发行版把它独立打包）；二是发行版的 virtio 驱动包（Ubuntu 内核默认内置，Windows 镜像则必须显式安装 virtio-win 驱动并写入注册表，这是 Windows 云镜像制作比 Linux 麻烦一大截的核心原因）。选装的原则与三件套同理：每多一个组件，先想清楚它对应哪类症状、值不值得被所有实例继承。
+这里还有两处围绕服务端异步导入与物理回收极易踩空的操作细节。
 
-第三步，配置 cloud-init 的数据源。 编辑 `/etc/cloud/cloud.cfg.d/90_dpkg.cfg`（或新建 `99_datasource.cfg`），把数据源白名单限定为 OpenStack 与 ConfigDrive，避免 cloud-init 在启动时对不存在的数据源做超时探测——这是"云镜像开机比物理机还慢"的经典原因，探测超时默认能吃掉几十秒：
+第一处是 `image_conversion` 插件的临时磁盘空间与稀疏写入陷阱：当服务端把一张压缩后只有 `2 GiB`、但逻辑虚拟大小高达 `100 GiB` 的 `qcow2` 镜像放进 `staging` 自动转为 `raw` 时，`node_staging_uri` 所在的本地磁盘或共享 NFS 必须至少同时容纳下原 `qcow2` 文件和转换后的 `raw` 文件（且需留出富余空间防并发撞车）；同时如果下游是 Ceph RBD 后端，务必确认 `glance_store` 与转换链路保留了稀疏全零检测（`sparse`），避免把整整 `98 GiB` 的空白零块当成真实数据灌进 `images` 池白白烧光物理副本空间。
 
-```yaml
-# datasources 列表即探测顺序，白名单越短，开机越快
-datasource_list: [ OpenStack, ConfigDrive, None ]
-```
+第二处是暂存文件与 `pending_delete` 物理回收对账：无论是 `glance-direct` 导入中途因后端故障失败留下的孤儿暂存文件，还是逻辑删除后进入 `pending_delete` 等待擦除的历史大镜像，Glance 都依赖后台清理任务 `glance-scrubber`（配合 `scrub_time` 延迟窗口）去真正抹除底层存储对象。如果线上监控发现「Glance 列表里早把几百 GB 的废弃镜像全删光了，但 `images` 池或 NFS 目录已用容量一动不动」，第一反应就应该是去查 `glance-scrubber` 守护进程是否存活以及它的执行日志里是不是卡在了权限或 RBD 子快照依赖报错上。
 
-同一步里还要确认默认用户。Ubuntu 官方云镜像约定俗成用 `ubuntu` 用户，自建镜像可以沿用，也可以定义 `cloud-user` 之类的团队约定用户——关键在于 cloud.cfg 里的 users 段要声明"这个用户由 cloud-init 在首次开机时创建、加入 sudo、禁止密码登录只允许密钥"，而不是在制作镜像时手工建好一个带密码的用户（那会把密码烙进镜像，成为所有实例后代的公共后门）。
-
-这一步还有一条值得单独强调的纪律：cloud-init 的版本要锁定并纳入镜像的版本记录。cloud-init 的配置语法与模块行为在版本间有真实差异（第 5 章的 chpasswd 格式变化就是一例），"镜像里装的是哪个版本的 cloud-init"应当像记录镜像版本号一样记录在案——出问题时，你与上游 issue 区对话的第一句话就是它。
-
-第四步，清理与"去个性化"。 安装过程留下的痕迹——SSH 主机密钥、machine-id、apt 缓存、日志——如果不清除，会被所有实例继承：两台实例共用同一对 SSH 主机密钥是严重的安全问题，相同的 machine-id 会让基于它的标识体系（譬如 DHCP client-id）互相混淆。清理交给 virt-sysprep（4.4 节详述），制作流程里只需要记住这一步不可省。
-
-清理这一步还有一个方向相反的补充动作容易被忽略：**有些东西要主动留下**。cloud-init 的数据源白名单、guest agent 的开机自启、团队约定的 sudo 规则，这些是镜像的"出厂配置"，清理的边界是"去个性化"而非"去配置化"——sysprep 的 enable 参数之所以要显式列出清理项（而不是全量清理），正是为了让你能划清这条边界。全量清理会把 cloud-init 的配置也一并抹掉，镜像反而废了。
-
-第五步，压缩转换与入库。 把制作好的磁盘转成压缩 qcow2 并上传：
+至于 `copy-image` 跨后端迁移和 `web-download` 远端拉取，命令入口同样统一收敛在 `openstack image import` 之下，运维不需要再手工写「先下载到本地再重传」的脆弱中转脚本：
 
 ```bash
-# -c 压缩：镜像体积通常能缩到原始的一半以下，直接决定后续下载与缓存的速度
-qemu-img convert -c -O qcow2 ubuntu2404.raw ubuntu2404.qcow2
-openstack image create "ubuntu-24.04-cloudimg" \
-  --file ubuntu2404.qcow2 --disk-format qcow2 --container-format bare \
-  --min-disk 10 --min-ram 1024 \
-  --property hw_qemu_guest_agent=yes \
-  --property os_type=linux --property os_distro=ubuntu --property os_version=24.04
+# 将已入库但仍在 file_store 的活跃镜像异步复制至 ceph 池（不改变镜像 UUID）
+$ openstack image import "$IMG_ID" --method copy-image --stores ceph
+
+# 查验多后端异步写入进度与失败重试记录
+$ openstack image show "$IMG_ID" -c status -c properties -f yaml | \
+  grep -E "status:|os_glance_importing_to_stores|os_glance_failed_import|stores"
 ```
 
-上传后用 `openstack image show` 核对状态到了 active、properties 齐全，再用它拉一个最小实例做冒烟测试（能否开机、能否注入密钥、guest agent 是否在线），测试通过才算流水线交付。
+留意输出里的 `stores` 与 `os_glance_failed_import` 字段：只要某一个目标后端因为瞬时网络抖动写入失败，镜像本身仍保持 `active` 并继续由既有健康后端对外提供服务，不会牵连现网业务；失败记录会安静地留在 `os_glance_failed_import` 里，等存储恢复后重新触发一次对该后端的 `copy-image` 即可幂等补齐。
 
-### 4.3 制作流水线的验收清单
+最后我们把目光落在两个最容易被初学者混淆的封装字段上：`container_format` 和 `disk_format`。前者描述外层容器包裹，今天绝大多数云环境统一填 `bare`（表示无多余外层容器）；真正直接决定性能与成败的是后者——`disk_format`。
 
-第 4.2 节的工序走完，交付前还差一道验收。把冒烟测试要核对的项目固化成清单，是流水线工程化的最后一块拼图：
+在日常运维里，你接触到的主力格式只有两种：`raw`（没有任何格式头部的裸磁盘镜像，性能最优、天然支持稀疏存储，更是 Ceph RBD 零拷贝分层克隆的硬性前提）和 `qcow2`（QEMU 写时复制格式，支持压缩、内部快照和按需增长，非常节省上传带宽与本地 `file` 缓存空间）；至于 `iso` 只用来挂载引导安装系统，而 `aki/ari/ami` 则是早期兼容 AWS EC2 内核/内存盘分离的遗产格式。
 
-| 验收项 | 验证方法 | 对应工序 |
-| :--- | :--- | :--- |
-| 开机时间在预期内 | 计时从启动到 SSH 可达（譬如 60 秒内） | 数据源白名单、virtio 驱动 |
-| 密钥注入生效 | 用注入的密钥 SSH 登录成功 | cloud-init users 段 |
-| 主机名按元数据设置 | `hostnamectl` 核对 | cloud-init set_hostname |
-| 磁盘自动扩容 | flavor 磁盘大于 10 GB 时，`df` 看根分区已扩 | growpart + resizefs |
-| guest agent 在线 | `openstack server show` 能看到实例 IP | qemu-guest-agent |
-| 软关机正常 | 控制台点关机，实例干净下电 | acpid |
-| 无残留密钥 | `ls /etc/ssh/` 下无 host key（首次开机重新生成） | virt-sysprep |
-| properties 齐全 | `openstack image show` 核对属性表 | 入库命令 |
+这里有一个高频误区必须直接敲碎：**Glance 里登记的 `disk_format` 并不一定等于虚拟机最终运行时的磁盘格式。**Nova 从 Glance 下载镜像之后，会按计算节点的后端配置（例如 `images_type` 与 `use_cow_images`）自行决定要不要在本地 `_base` 目录做格式转换。因此，最优组合是「Ceph RBD 后端上传 `raw`（或启用导入转换插件），`file` 后端上传压缩后的 `qcow2`」。
 
-这份清单的价值不在单项的深奥，而在**完整**——八项里任何一项漏验，问题都会以"某个用户某天反馈"的方式回来，届时排查成本十倍于制作时多花的三分钟。
-
-### 4.4 virt-customize 与 virt-sysprep：不开机也能改镜像
-
-上一节的流程要反复引导虚拟机，工序重、速度慢。libguestfs 工具族提供了另一条路：**离线定制**——直接挂载镜像文件系统改内容，不启动任何虚拟机。两个主力工具的分工是：virt-customize 负责"做加法"（装包、改配置、执行命令），virt-sysprep 负责"做减法"（清理个性化痕迹）。
+而在 `qcow2` 格式身上，还藏着一只曾经坑惨过无数团队的隐形杀手——`backing file`（后端依赖镜像链）。
 
 ```bash
-# 加法：离线安装 cloud-init 与 guest agent，注入配置
-virt-customize -a ubuntu2404.raw \
-  --install cloud-init,qemu-guest-agent,acpid \
-  --run-command 'systemctl enable qemu-guest-agent' \
-  --write '/etc/cloud/cloud.cfg.d/99_datasource.cfg:datasource_list: [ OpenStack, ConfigDrive, None ]'
-
-# 减法：清理主机密钥、machine-id、日志与临时文件
-virt-sysprep -a ubuntu2404.raw \
-  --enable ssh-hostkeys,machine-id,logfiles,tmp-files,net-hwaddr
+# 入库前务必检查 qcow2 是否隐藏了本地路径依赖
+$ qemu-img info broken-app.qcow2
+image: broken-app.qcow2
+file format: qcow2
+virtual size: 20 GiB (21474836480 bytes)
+disk size: 1.2 GiB
+backing file: /var/lib/libvirt/images/base-ubuntu-22.qcow2
 ```
 
-这套离线工艺把第 4.2 节的五步压缩成"virt-customize 一条命令 + virt-sysprep 一条命令 + convert 一条命令"，而且天然可脚本化——配合 Packer 或纯 shell 脚本，镜像制作可以完全进入 CI 流水线，每次发行版安全更新自动产出新镜像。镜像制作的工程化程度，是衡量一朵云运营成熟度的隐性指标：还在用"手工开虚拟机装系统"工艺的团队，镜像更新的频率通常低到安全补丁追不上漏洞披露。
+看到输出末尾那一行刺眼的 `backing file: /var/lib/libvirt/images/base-ubuntu-22.qcow2` 了吗？这种增量派生镜像在制作机本地跑得飞快，可一旦原样上传进 Glance 分发到其他计算节点，那条写死的本地绝对路径根本不存在，虚拟机开机时就会直接黑屏报错「无法打开镜像链」。**无论镜像从哪来，上传 Glance 之前先敲 `qemu-img info` 检查是否有 `backing file`，并通过 `qemu-img convert` 彻底压扁成独立单文件，是镜像入库最不可省的一条铁律。**
 
-脚本化之后还有一层值得做的：**给流水线加版本追溯**。每次流水线产出镜像时，把触发的 git 提交号、基础镜像版本、构建时间写进镜像的一个自定义属性（譬如 `builder_commit`），出问题时一条 `openstack image show` 就能回答"这个镜像是哪次构建、基于什么底子做的"。镜像的可追溯性在出事故的那天，价值会超过流水线里其他所有优化。
+## 镜像元数据契约：自由 properties、metadefs 与 Nova 调度联动
 
-不过离线工艺也有边界要交代：virt-customize 装包依赖镜像内能跑包管理器（需要 libguestfs 的 appliance 支持，且某些发行版组合有兼容性坑），内核模块级的修改（譬如安装新内核的驱动）仍然建议走真机安装路线。把离线工具当主力、真机安装当兜底，是笔者的建议。
+讲完字节流存储与格式，接下来我们把视角切到控制面数据库里那张真正的「合同全文」——镜像的元数据（Metadata）。
 
-> [!warning] libguestfs 的超级权限陷阱
-> virt-customize 与 virt-sysprep 直接以 root 身份操作镜像内的文件系统，镜像里的启动脚本、udev 规则、文件系统标签都可能被触发或改写——这既是它强大的原因，也是它的风险所在。对来路不明的镜像执行离线定制前，先在隔离环境里做一次只读检查（`virt-inspector` 或 guestfish 的只读模式），确认镜像内容与预期相符再动手；生产镜像库的写操作，应当只对流水线自己产出的镜像执行。
+Glance 镜像的元数据分成两层：第一层是表结构里定死的固定核心字段，比如 `disk_format`、`container_format`、`min_disk`（GiB）、`min_ram`（MiB）和 `checksum`；第二层则是完全开放的自由键值对 `properties`，Nova、Cinder 和 libvirt 都会直接来读取这些「便签」。
 
-### 4.5 快照转镜像：便利背后的继承问题
+我们直接看一份真实生产环境里规范的 Ubuntu 24.04 镜像 `openstack image show -f json` 摘录：
 
-第三条路线——从现有实例制作镜像——是运维最常用也最容易踩坑的。命令本身一行：`openstack server image create --name my-golden <实例>`，Nova 会对实例磁盘做快照（运行中的实例是活快照，等价于文件系统在写入中途按下的暂停键）并注册成 Glance 镜像。它的便利无可替代：把一个调通了的环境一键固化，下次直接以它为模板开机。
+```json
+{
+  "id": "b81c44a0-2f11-4d99-a1b2-998877665544",
+  "name": "ubuntu-24.04-cloudimg-20261201",
+  "disk_format": "raw",
+  "container_format": "bare",
+  "status": "active",
+  "visibility": "public",
+  "min_disk": 10,
+  "min_ram": 1024,
+  "properties": {
+    "os_type": "linux",
+    "os_distro": "ubuntu",
+    "os_version": "24.04",
+    "hw_disk_bus": "virtio",
+    "hw_vif_model": "virtio",
+    "hw_qemu_guest_agent": "yes",
+    "hw_firmware_type": "uefi",
+    "hw_machine_type": "q35",
+    "builder_commit": "a7f3c92"
+  }
+}
+```
 
-但快照镜像继承的不只是你调好的东西，还有**实例的全部状态**。逐一清点继承物：SSH 主机密钥与 machine-id（与 4.2 节同样的安全问题，且快照路线没有 sysprep，需要你手工回源清理或接受风险）；实例开机时 cloud-init 写入的配置（主机名、网络渲染结果——好在 cloud-init 以 instance-id 为界，新实例的 instance-id 不同，大部分配置会重新生成）；实例上运行过的业务数据与日志（黄金镜像里带着上一个项目的数据库文件，是真实发生过的乌龙）；以及密码与密钥的残留（`/home` 下各用户的 authorized_keys、历史密码 hash）。所以快照转镜像的纪律是：**先停机、再清理、后快照**——停机保证快照的文件系统一致性，清理（删日志、清密钥、sysprep 化处理）保证不带走隐私，最后才值得按下快照键。运行中快照只用于"聊胜于无"的应急备份场景。
+这份 JSON 里的每一条 `properties` 都对应着下游某个非常具体的行为开关：`hw_qemu_guest_agent: "yes"` 通知 libvirt 在虚拟机里拉起 virtio-serial 通道，否则在线冻结快照与获取实例内 IP 都会失效；`os_type` 告诉 libvirt 该给 Linux 还是 Windows 装配默认时钟和设备控制器（漏标 Windows 镜像很容易蓝屏找不到盘）；`hw_disk_bus` 与 `hw_vif_model` 显式锁定 `virtio` 半虚拟化高性能总线；`hw_firmware_type: "uefi"` 与 `hw_machine_type: "q35"` 则保证了 UEFI 镜像不会误用老旧 BIOS 固件导致无法引导；末尾自定义的 `builder_commit` 则是我们给 CI 流水线留下的版本追溯锚点。
 
-快照路线还有两个尺寸与格式层面的注意点。其一，快照镜像的尺寸等于实例 flavor 的磁盘尺寸而非实际用量——一个 100 GB flavor 的实例即使只用了 3 GB，快照也是 100 GB 的登记尺寸（qcow2 实际文件会小，但 min_disk 与下游预期都按 100 GB 走），用它派生实例时 flavor 选择会被这个数字约束。其二，快照镜像的 disk_format 跟随实例后端格式，若后端是 Ceph RBD 的 raw，快照天然是 raw，可以直接被分层克隆复用；若后端是本地 qcow2，快照镜像再分发到其他节点时还要经过一次转换。快照适合"环境固化"，不适合当"标准镜像"长期维护——标准镜像应当回到制作流水线上生产，快照只是它的临时替身。
+不过，`properties` 的自由开放本身是一把双刃剑：API 层对这些自由键值对几乎没有任何拼写校验。如果你手抖把 `hw_qemu_guest_agent` 敲成了少一个下划线的 `hw_qemu_guestagent`，Glance 会笑呵呵地返回成功，不报任何错误，但 `libvirt` 却永远识别不到它，等业务抱怨「冻结快照不生效」时你往往要绕好几大圈。更隐蔽的是，基于旧镜像快照再派生的子镜像会完整继承源镜像的全部属性，一个拼错的键名可能像遗传基因一样在镜像谱系里潜伏好几代。
 
----
+为了给这片自由方言立一套词典，社区从 Juno 版本（2014 年）起引入了元数据定义目录 `metadefs`（Metadata Definitions API），用 `namespace -> object -> property` 三级结构把标准属性名、数据类型和合法枚举值整理成可导入导出的 JSON 目录；不过需要校准预期的是，`metadefs` 主要给 Horizon 控制台和外部工具提供下拉引导与校验参考，在默认 API 写入路径上依然属于「软约束」——这是为了兼容大量历史镜像的旧属性而不至于一升级就报错，所以它扮演的是治理字典而不是硬防火墙。
 
-## 第 5 章 cloud-init 深入——实例初始化的契约
+真正让这些元数据产生「生死裁决权」的环节，是 [[云原生/OpenStack/04 Nova 架构与调度——API、Scheduler 与资源模型|04 Nova 架构与调度]] 里介绍过的调度链路：`flavor` 描述的是「租户要多大规格」，`min_disk` / `min_ram` 负责拦截小于底盘要求的规格，而调度器里的 `ImagePropertiesFilter` 会把镜像 `properties`（例如 `hw_cpu_arch=aarch64` 或特殊 `hw_rng_model`）逐项拿去跟候选计算节点的能力做比对。如果一份镜像漏标或写错了硬件架构属性，它带来的临床表现甚至会横跨两层——调度阶段直接报 `No valid host`，或者调度过去了却在 libvirt 启动阶段卡死在黑屏。
 
-### 5.1 cloud-init 的定位与四个阶段
+因此，我建议你在每次新镜像发布前，务必把它的 `properties` 导出跟上一版稳定镜像做一次自动化 `diff` 比对，属性回归比镜像内装错一个小工具更容易造成大面积的平台故障。
 
-第 4 章反复出现的 cloud-init，值得单独一章把它说透。这个项目 2008 年前后诞生于 Canonical，最初是为了让 Ubuntu 镜像能在 EC2 上开机自配置，如今已是跨发行版的云初始化事实标准——OpenStack、AWS、Azure、私有 KVM 环境都靠它完成"镜像出厂后的最后一公里"。它的职责边界同样要说准：cloud-init 只负责"首次/每次开机时根据元数据配置系统"，不负责镜像制作——但它与镜像制作深度耦合，因为镜像里 cloud-init 的版本与配置，决定了实例初始化能力的上限。
+## 镜像制作流水线实战：离线定制、去个性化清理与本地 NoCloud 闭环
 
-cloud-init 在开机时按固定顺序跑四个阶段，理解阶段顺序是排障的前提：
+明确了契约之后，我们终于可以走进「中央厨房」，亲手搭起一条工程化、可重复、可追溯的云镜像制作流水线。
+
+先来看看业界常见的三条制作路线各自的取舍。
+
+| 制作路线 | 实施方法 | 核心优势 | 主要代价与风险 | 推荐定位 |
+| :--- | :--- | :--- | :--- | :--- |
+| 官方云镜像 + 离线定制 | 以发行版 Cloud Image 为底座，用 `libguestfs` 注入补丁与配置 | 最快、最稳，已内置云化生态与 `virtio` 驱动 | 深度裁剪自由度受限于上游底包 | 生产主力（建议覆盖 80% 场景） |
+| 从 ISO 零开始安装 | 通过 KVM/Packer 引导最小 ISO，脚本化完成分区与云化改造 | 体积、安全基线、内核参数 100% 可控 | 工序最多、易漏引导方式（BIOS/UEFI）或组件 | 强合规/极简安全基线镜像 |
+| 运行实例快照转镜像 | `openstack server image create` 固化现网环境 | 无需重新构建，贴近当前调试态 | 极易继承 SSH 主机密钥、`machine-id`、业务残余数据与脏状态 | 仅限临时环境固化，禁止直作标准镜像 |
+
+如上表所示，成熟团队最健康的组合是：日常通用镜像走「官方云镜像 + 离线定制」，少数强安全基线走 Packer 自动化 ISO 构建，而「快照转镜像」严格限制在临时应急固化场景。
+
+无论走哪条路线，一个合格的 Linux 云镜像（我们以 Ubuntu Server 24.04 为例）在逻辑上都必须走完五个关键工序：第一，最小化基础盘（建议根盘直接用裸分区而不建复杂 LVM，`growpart` 扩容最可靠，并且提前锁定引导方式与目标集群固件一致——BIOS 还是 UEFI）；第二，安装云化三件套及扩容工具：`cloud-init`（对接元数据做首启配置）、`qemu-guest-agent`（与 libvirt 通信）、`acpid`（响应控制台软关机）以及 `cloud-guest-utils`（提供 `growpart`；注：Windows 镜像额外需要注入 `virtio-win` 驱动并写入注册表，这也是 Windows 镜像制作门槛高得多的原因）；第三，显式锁定 `cloud-init` 数据源白名单并约定默认免密/密钥登录用户（绝不在镜像里硬编码静态弱密码）；第四，彻底执行去个性化清理（擦除 SSH host key、`machine-id`、apt 缓存、历史命令、残留 MAC 绑定配置和临时日志），防止成百上千台克隆机共用同一对主机密钥或 DHCP client-id 撞车；第五，格式压扁转换、打标版本化名称入库并完成冒烟验证。
+
+为了把这一套工序彻底自动化、塞进 CI 流水线而不再手工打开图形界面点虚拟机，我们可以直接动用 `libguestfs-tools` 里的两把神兵：`virt-customize` 负责「做加法」，`virt-sysprep` 负责「做减法」。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
 flowchart LR
-    A["init-local<br/>（本地阶段：不依赖网络<br/>挂载数据源、识别 instance-id）"] --> B["init<br/>（网络阶段：配网络<br/>拉取元数据与 user-data）"]
-    B --> C["modules --config<br/>（配置类模块：<br/>写入主机名、ssh 配置等）"]
-    C --> D["modules --final<br/>（最终类模块：<br/>执行 runcmd、装包、起服务）"]
+    BASE["1. 固定版本基线镜像<br/>(官方 Cloud Image / Packer ISO)"] --> CUST["2. virt-customize 做加法<br/>装包 / 锁 datasource_list / 调配置"]
+    CUST --> SYS["3. virt-sysprep 做减法<br/>清 hostkey / machine-id / 日志"]
+    SYS --> CONV["4. qemu-img convert<br/>压扁 backing file + 转 qcow2/raw"]
+    CONV --> LOCAL["5. 本地 NoCloud 验证<br/>seed.iso + virt-install 冒烟"]
+    LOCAL --> UP["6. openstack image create<br/>写 properties + builder_commit"]
+    UP --> SMOKE["7. 云上最小规格验收<br/>校验开机/扩容/软关机/agent"]
 
-    classDef stage fill:#44475a,stroke:#8be9fd,color:#f8f8f2
-    class A,B,C,D stage
+    classDef step fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef gate fill:#44475a,stroke:#ffb86c,color:#f8f8f2
+    classDef pub fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+
+    class BASE,CUST,SYS,CONV step
+    class LOCAL,SMOKE gate
+    class UP pub
 ```
 
-每个模块还带着执行频率的标记（per-once / per-instance / per-always），譬如 growpart（扩容根分区）是 per-instance——只在 instance-id 变化时跑一次。排障时先问自己"问题出在哪个阶段"，再看对应阶段的日志（`/var/log/cloud-init.log` 与 `cloud-init-output.log`），比漫无目的地翻日志高效得多。把与运维关系最密的几个模块按频率归类：| 模块 | 职责 | 执行频率 | 排障提示 |
-| :--- | :--- | :--- | :--- |
-| growpart / resizefs | 根分区与文件系统扩容 | per-instance | flavor 磁盘变大但分区没扩，先查这两个模块日志 |
-| set_hostname | 按元数据设置主机名 | per-always | 主机名"回退"的元凶，preserve_hostname 可关 |
-| ssh | 生成主机密钥、注入 authorized_keys | per-instance | 密钥注入失败看此模块 |
-| users-groups | 创建 user-data 声明的用户 | per-instance | 用户没建出来，核对 user-data 语法 |
-| runcmd / scripts-user | 执行自定义命令与脚本 | per-instance | 业务初始化脚本的挂载点，失败看 output 日志 |
-| package-update-upgrade-install | 按声明安装/升级软件包 | per-instance | 开机慢的常见来源，按需关闭 |
+图 3 基于 `libguestfs` 离线定制、`NoCloud` 本地闭环与 Glance 版本化入库的自动化镜像流水线
 
-### 5.2 数据源：nocloud、user-data 与 meta-data
+顺着上图，我们把关键的实操命令串起来逐条看清楚：
 
-cloud-init 的一切配置都来自数据源（datasource）——一份开机时能取到的"出生证明"。OpenStack 环境里最常用的是 OpenStack 元数据服务（实例访问 169.254.169.254，链路在 [[云原生/OpenStack/06 Neutron 架构——ML2、OVS 与网络命名空间|06 Neutron 架构]] 的 metadata agent 一节拆过）与 ConfigDrive（把元数据做成一块挂载给实例的配置盘，适合没有元数据链路的场景）。两者怎么选？元数据服务的优势是**动态**——实例运行期间元数据可以更新（譬如密码重置、安全组变化能被实例感知），且不占用额外磁盘；ConfigDrive 的优势是**不依赖网络链路**——元数据服务那条 169.254.169.254 的链路横跨 Neutron 的命名空间与 agent，任何一环故障都会让实例卡在初始化，而 ConfigDrive 是一块随实例创建就挂好的本地盘，开机即可读。生产环境常见的稳妥组合是两者都启用（数据源白名单里并列），cloud-init 会按优先级取用。
+```bash
+# 1. 加法：离线安装云化组件、启用 guest agent 并收窄 cloud-init 数据源探测白名单
+$ virt-customize -a ubuntu-24.04-work.img \
+  --install cloud-init,qemu-guest-agent,acpid,cloud-guest-utils \
+  --run-command 'systemctl enable qemu-guest-agent' \
+  --write '/etc/cloud/cloud.cfg.d/99_datasource.cfg:datasource_list: [ OpenStack, ConfigDrive, None ]'
 
-而 **nocloud** 是最朴素也最通用的数据源：不依赖任何网络服务，只要实例能挂到一个卷（通常是一张 ISO，卷标 cidata），里面放两个文件——meta-data 与 user-data——cloud-init 就能完成初始化。本地测试镜像、虚拟化环境之外的复用，nocloud 都是标配。
+# 2. 减法：按显式清单去个性化（切记勿盲目全清以免抹掉刚写入的出厂配置）
+$ virt-sysprep --list-operations | grep -E "ssh-hostkeys|machine-id|logfiles|tmp-files|net-hwaddr|bash-history"
+$ virt-sysprep -a ubuntu-24.04-work.img \
+  --enable ssh-hostkeys,machine-id,logfiles,tmp-files,net-hwaddr,bash-history
 
-两个文件的内容分工明确。meta-data 是实例的"身份信息"，最简形态只有两行：
+# 3. 压扁依赖链并产出入库镜像（file 后端可用 -c 压缩 qcow2；Ceph RBD 建议直接 -O raw）
+$ qemu-img convert -f qcow2 -O raw ubuntu-24.04-work.img ubuntu-24.04-20261201.raw
 
-```yaml
-instance-id: iid-local01
-local-hostname: test-vm
+# 4. 入库并写入完整契约属性与构建追溯号
+$ openstack image create "ubuntu-24.04-cloudimg-20261201" \
+  --file ubuntu-24.04-20261201.raw \
+  --disk-format raw --container-format bare \
+  --min-disk 10 --min-ram 1024 \
+  --property os_type=linux --property os_distro=ubuntu --property os_version=24.04 \
+  --property hw_disk_bus=virtio --property hw_vif_model=virtio \
+  --property hw_qemu_guest_agent=yes \
+  --property builder_commit="$(git rev-parse --short HEAD)"
 ```
 
-user-data 则是"配置指令"，支持两种形态：以 `#!` 开头的 shell 脚本（首次开机执行一次），或以 `#cloud-config:` 开头的声明式 YAML（能力更全，推荐）：
+请你特别留意第二步里 `--enable` 显式列出清理项这个细节：去个性化的边界是「删掉这台制作机留下的身份指纹」，而不是「清空我们刚装进去的出厂配置」；如果误用会抹除 `cloud-init` 定制片段的破坏性操作，做出来的镜像反而变废了（同时不同发行版 `libguestfs` 支持的操作名略有差异，先执行 `--list-operations` 确认一下再写进脚本最稳妥）。
+
+在真实 CI 流水线里，去个性化之所以值得逐项盯死，是因为漏掉任何一项都会在新克隆出来的大批量虚拟机身上酿成极具迷惑性的生产事故。下面这四类高频反例，几乎每个自建镜像的团队都踩过至少一次：
+
+第一类反例是漏清或误删 `machine-id`（`/etc/machine-id` 与 `/var/lib/dbus/machine-id`）。如果制作机上留着一个非空的 `machine-id` 直接封装成母镜像，克隆出来的 50 台虚拟机就会共享一模一样的机器标识——在使用 `systemd-networkd` 或老版 Ubuntu Netplan 默认按 DUID/IAID 识别客户端的 DHCP 环境里，DHCP 服务器会把这 50 台不同 MAC 的新虚机误判为同一台设备续租，反复回收并下发同一个 IP 地址，导致新开机集群大面积 IP 冲突掉线；同时监控 Agent、日志指纹甚至某些分布式注册表也会互相覆盖串台。另一个极端则是粗暴执行 `rm -f /etc/machine-id` 把文件整个删没了，部分系统下这会导致 `systemd-journald` 无法持久化写日志；正确做法是用 `--truncate /etc/machine-id` 把它保留并清空为 `0` 字节空文件，让新虚机首启时由 `systemd` 自动生成全新唯一 ID。
+
+第二类反例是漏清 `ssh-hostkeys`（`/etc/ssh/ssh_host_*_key*`）。如果母镜像里躺着一对制作机遗留下来的 RSA 或 ED25519 主机私钥，线上基于它拉起的 200 台业务机不仅会共享一模一样的 SSH 指纹，一旦其中任意一台边缘机器失陷泄露私钥，攻击者就可以对同镜像的其他机器发起透明中间人劫持，安全审计根本无法区分；清理干净后，新虚拟机首启时由 `cloud-init` 的 `ssh` 模块或系统 `sshd-keygen.service` 按需自动重新生成唯一密钥对。
+
+第三类反例是漏清 udev 持久网卡规则与静态 MAC 绑定（`/etc/udev/rules.d/70-persistent-net.rules`、RHEL/Rocky 系 `ifcfg-eth0` 里的 `HWADDR=` 与 `UUID=`，以及 Netplan 配置里硬编码的 `macaddress`）。如果制作机把自己的 MAC 地址死死写进了持久规则里，当 Neutron 给新虚拟机分配了一张全新随机 MAC（如 `fa:16:3e:...`）时，新内核就会把 `eth0` 留给「早已消失的旧网卡」，把真实新网卡重命名成 `eth1` 或 `ens4`——于是预置针对 `eth0` 的 DHCP 配置彻底匹配落空，新虚机状态明明 `ACTIVE`，开机后却连 IP 都拿不到。由于部分版本的 `virt-sysprep` 中对应操作名写作 `udev-persistent-net` 或 `net-hwaddr`，最稳妥的办法是在脚本里同时显式删除旧 udev 规则文件。
+
+第四类反例则是遗漏 `/var/lib/cloud/*` 的初始化状态残留。只要你在制作过程中哪怕试着拉起过一次镜像却没执行 `cloud-init clean --logs`，`/var/lib/cloud/instance/` 就会把制作时的旧 `instance-id` 缓存下来，新虚拟机开机时 `cloud-init` 一眼看到标记以为自己已经初始化过了，直接跳过所有 `per-instance` 模块，导致租户在创建虚机时传入的 `user-data` 和 SSH 公钥全被静默无视。
+
+因此，在把镜像真正送进 `NoCloud` 验证和 Glance 入库之前，我强烈建议在 CI 里加一道只读出厂质检断言，用 `virt-customize` 兜底截断清理，再用 `guestfish --ro` 机器校验每一项身份指纹都已经归零：
+
+```bash
+# 兜底清理 udev 持久网卡规则、cloud-init 旧缓存并把 machine-id 截断为空文件
+$ virt-customize -a ubuntu-24.04-work.img \
+  --delete '/etc/udev/rules.d/70-persistent-net.rules' \
+  --delete '/var/lib/cloud/instances' \
+  --truncate '/etc/machine-id' \
+  --run-command 'rm -f /etc/ssh/ssh_host_* /root/.ssh/authorized_keys'
+
+# 只读质检断言：任何一项不达标立即阻断流水线上传
+$ guestfish --ro -a ubuntu-24.04-work.img -i <<'EOF'
+filesize /etc/machine-id
+is-file /etc/udev/rules.d/70-persistent-net.rules
+ls /etc/ssh
+is-dir /var/lib/cloud/instances
+ls /var/lib/cloud/instances
+EOF
+```
+
+上面 `guestfish --ro` 加了只读保护标志，不会对镜像产生任何意外改动；我们在 CI 解析脚本里只要断言 `filesize /etc/machine-id` 返回 `0`、`is-file` 对旧 udev 规则返回 `false`、`/etc/ssh` 中不存在 `ssh_host_*` 文件以及 `/var/lib/cloud/instances` 为空目录，就能在入库前把九成九的克隆污染隐患彻底拦截在构建机里。
+
+同时，为了让你彻底看清 Glance 镜像在云上启动后到底是怎么把 Nova/OpenStack 的元数据「吃」进系统里的，下面我贴出一份真实 OpenStack 元数据端点（`http://169.254.169.254/openstack/latest/meta_data.json`）的典型载荷片段：
+
+```json
+{
+  "uuid": "8d1f4c09-6e2b-4d77-9a10-2b3c4d5e6f70",
+  "hostname": "app-prod-01.novalocal",
+  "name": "app-prod-01",
+  "public_keys": {
+    "ops-key": "ssh-ed25519 AAAA... ops@corp"
+  },
+  "availability_zone": "nova",
+  "random_seed": "BASE64_ENTROPY_BYTES..."
+}
+```
+
+对照这份 JSON，虚拟机首次启动时的 `cloud-init` 接力就会显得无比清晰：`uuid` 被写进 `/var/lib/cloud/data/previous-instance-id` 作为「是否换了一台新实例」的唯一判据；`hostname` 驱动主机名设置模块写入 `/etc/hostname`；`public_keys` 注入默认用户的 `~/.ssh/authorized_keys`（这也是为什么镜像里绝不能预留固定 `root` 弱密码）；而 `random_seed` 则用来提前喂饱新虚拟机贫瘠的内核熵池，让刚刚被清空重新生成的 `ssh_host_*` 密钥和 TLS 随机数不必在启动早期傻等熵池阻塞。
+
+与 `meta_data.json` 并排放在 `/openstack/latest/`（或 `ConfigDrive` 只读盘 `config-2` 卷标）下面的另外两份关键文件也值得认清：`network_data.json` 负责向无 DHCP 或多网卡环境精确下发接口链路、IPv4/IPv6 地址、静态路由与 DNS；`user_data` 则是租户创建虚拟机时传入的 `#cloud-config` YAML 或首启脚本。如果你的团队习惯从最小 ISO 自建精简镜像，务必确认镜像里不仅装了 `cloud-init`，还同时保留了对应的网络配置后端（例如 Ubuntu 上的 `netplan.io` + `systemd-networkd` 或 RHEL/Rocky 上的 `NetworkManager`）——否则即便 `Port Binding` 正常、元数据也顺利拉到了 `network_data.json`，`cloud-init` 在渲染网络配置时依然会因为找不到可用 renderer 而静默失败，让新虚拟机卡在「控制面一切 `ACTIVE`、业务 SSH 完全失联」的尴尬境地。
+
+同时别忽略黄金镜像分区布局里的一处老坑：`growpart` 自动扩容根分区能成功的前提，是根分区（例如 `/dev/vda1`）必须位于整块虚拟磁盘分区表的最末尾，后面不能再紧跟着一块交换分区 `/dev/vda2` 或单独的数据分区。早期不少运维按物理机习惯从 ISO 装系统时顺手划出了「根分区 10G + 末尾 swap 分区 2G」，做成云镜像后哪怕租户买了 `200 GiB` 的高配规格，开机后 `growpart /dev/vda 1` 也会因为尾部空间被 swap 分区死死顶住而报错 `NOCHANGE: no free space`，根盘永远卡死在 `10 GiB`。因此在制作黄金镜像时，统一采用单根分区居末布局（如确实需要 swap，改用随磁盘扩容弹性调整的 `swapfile`），或者干脆交由官方 Cloud Image 默认布局托管，才能保证后续任意大规格实例都做到开箱即扩。
+
+> [!warning] 注意：`libguestfs` 的高权限操作与来源信任边界
+> `virt-customize` 会拉起一个临时 appliance 内核以 `root` 身份读写镜像内的文件系统，甚至会执行镜像包管理器和脚本；绝不要在生产宿主机上对来路不明的第三方镜像直接跑 `virt-customize`，必须先用 `virt-inspector` 等只读工具核验并在隔离的构建机里执行。
+
+如果某次确实需要用 `openstack server image create` 从现有实例拍快照转镜像，请一定守死「先停机（保证文件系统一致性）、再清理（删业务数据、日志、SSH host key、`machine-id` 和 `/home` 下残留授权密钥）、后快照」的三步纪律，并且提前心里有数：快照登记出来的 `min_disk` 会锁定为源实例 `flavor` 的整盘大小（即便里面只用了 `3 GB`，一个 `100 GB` 的源实例拍出的快照仍会把后续所有派生虚机逼进 `>=100 GB` 的大规格）。
+
+另外，图中第 5 步的「本地 `NoCloud` 验证闭环」是我特别推荐你加进镜像开发工作流里的省时利器。过去调一行 `user-data` 语法往往得经历「上传几 GB 到 Glance -> 等调度开机 -> 登录实例看失败 -> 删机重来」的漫长循环，其实只要利用 `cloud-init` 内建的 `NoCloud` 数据源，我们在开发机本地两行命令就能跑通一模一样的初始化验证：
 
 ```yaml
+# meta-data
+instance-id: iid-local-smoke-01
+local-hostname: img-smoke-01
+```
+
+```yaml
+# user-data
 #cloud-config
 users:
-  - name: cloud-user
+  - name: ubuntu
     sudo: ALL=(ALL) NOPASSWD:ALL
     groups: sudo
     shell: /bin/bash
     ssh_authorized_keys:
-      - ssh-ed25519 AAAA... test@laptop
+      - ssh-ed25519 AAAA... dev@local
 ssh_pwauth: false
 chpasswd:
   expire: false
   users:
-    - name: cloud-user
-      password: 不会生效因为上面禁了密码认证
+    - name: ubuntu
+      password: "replace-with-hashed-or-temp-value"
       type: text
 runcmd:
-  - echo "final 阶段执行" >> /var/log/custom.log
+  - echo "cloud-init smoke ok" > /var/tmp/smoke.flag
 ```
 
-OpenStack 的元数据服务本质上是把同样的结构通过 HTTP 提供：meta-data 对应元数据服务的实例信息，user-data 对应创建实例时 `--user-data` 传入的内容。理解了 nocloud 这对文件，你就理解了 OpenStack 元数据服务的语义——它只是把这对文件的分发，从"挂 ISO"升级成了"访问固定地址"。
-
-### 5.3 用 nocloud 打通镜像开发的本地闭环
-
-nocloud 的实用价值值得单独一节：它是镜像开发与 user-data 调试的**本地闭环工具**。制作镜像时不必每次都上传到 Glance、再开实例验证——把 meta-data 与 user-data 两个文件做成一张 cidata 卷标的光盘镜像，挂给本地的 KVM 虚拟机，cloud-init 就会像在 OpenStack 里一样完成初始化：
-
 ```bash
-# 把两个文件打包成一张 cloud-init 可识别的种子 ISO
-genisoimage -output seed.iso -volid cidata -joliet -rock user-data meta-data
-# 本地 KVM 验证：种子 ISO 挂给虚拟机，cloud-init 自动读取
-virt-install --name imgtest --memory 2048 --disk ubuntu2404.qcow2 \
+# 打包成卷标为 cidata 的种子 ISO 并挂载给本地 KVM 验证
+$ genisoimage -output seed.iso -volid cidata -joliet -rock user-data meta-data
+$ virt-install --name img-smoke --memory 2048 --disk ubuntu-24.04-work.img \
   --cdrom seed.iso --import --noautoconsole
 ```
 
-这个闭环把第 4 章制作流水线里的"冒烟测试"环节从云平台搬到了开发机上：user-data 的语法错误、cloud-init 的阶段日志、模块的执行结果，都能在本地几分钟内看到，而不是走一遍"上传 Glance、调度开机、登实例看日志"的平台流程。镜像开发的迭代速度，取决于验证闭环的长短——nocloud 就是那个把闭环从分钟级压到秒级的支点。
+注意 `user-data` 里 `chpasswd` 这一段采用的已经是新版 `cloud-init` 推荐的 `users:` 列表结构（早年老教程里的 `list:` 写法在新版中已经弃用甚至失效）；本地 `genisoimage` 只要打上 `-volid cidata` 卷标，`cloud-init` 就会在无网络阶段立刻认出它并完整演练主机名设置、密钥注入、分区扩容和 `runcmd`，把单轮调试反馈从十几分钟压进了半分钟以内。
 
-### 5.4 三大经典故障：网络不生效、主机名回退、密码注入失败
+## cloud-init 机制深潜与镜像运维治理：缓存预热、签名信任链与故障速查
 
-cloud-init 的故障有三大高频款，逐一给出根因与排查路径。开始之前先交代统一的取证入口：`cloud-init status --long` 一条命令就能看到各阶段的执行状态与耗时，`cloud-init.log` 记录模块的决策过程（选了哪个数据源、哪个渲染器），`cloud-init-output.log` 记录模块的执行输出（脚本的标准输出与报错）——两个日志文件加一个状态命令，是所有 cloud-init 排障的第一站。
+把镜像成功送进 Glance 并通过了本地 `NoCloud` 冒烟，接下来我们再把「虚拟机出厂后最后一公里」的执行者——`cloud-init`（2008 年前后起源于 Canonical，最初叫 `ec2-init`）的内部时序彻底扒开。
 
-其一，网络不生效。 症状是实例开机后网络配置与预期不符，或干脆没有网络。最常见的根因是渲染器（renderer）与系统版本不匹配：老版本 cloud-init 在新系统上往 `/etc/network/interfaces`（Debian 系的 ENI 格式）写配置，而系统实际由 netplan/systemd-networkd 管网络，写进去的配置无人消费。排查方向是看 `cloud-init.log` 里 network 阶段选了哪个 renderer，再核对镜像内 cloud-init 版本与发行版的对应关系。另一类根因是镜像制作时残留了旧的网卡配置（sysprep 的 net-hwaddr 清理项就是防这个——MAC 地址变了而配置里写着旧 MAC，接口起不来）。还有一类与 OpenStack 侧有关：创建实例时若显式指定了固定 IP 之外的端口配置（多网卡、无 DHCP 的子网），cloud-init 的 DHCP 等待会超时，表现为开机阶段卡在"网络配置"数分钟——这类问题的解法在镜像侧是缩短 DHCP 超时，在平台侧是保证 DHCP agent 的健康（链路见 [[云原生/OpenStack/06 Neutron 架构——ML2、OVS 与网络命名空间|06 Neutron 架构]] 第 4 章）。
+很多工程师以为 `cloud-init` 就是开机时随便跑一段 Shell 脚本，其实它是一套严格依赖 `systemd` 顺序编排的四阶段状态机。
 
-其二，主机名回退。 用户改了主机名，重启后又被改回元数据里的名字，这类工单几乎每周都有。根因是 cloud-init 的 set_hostname 模块默认在每次开机时按元数据重设主机名——这是设计行为，不是 bug。解法是在镜像或 user-data 里声明 `preserve_hostname: true`（交还命名权），或者接受"主机名由平台管理"的约定、让用户改用 `hostnamectl` 之外的持久化方案。运维要做的不是抱怨这个行为，而是把它写进镜像的默认配置，让约定显式化。
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart LR
+    S1["1. init-local<br/>(cloud-init-local.service)<br/>无网络：探 ConfigDrive/NoCloud<br/>识别 instance-id"] --> S2["2. init<br/>(cloud-init.service)<br/>拉起网络：请求 169.254.169.254<br/>获取 meta-data / user-data"]
+    S2 --> S3["3. modules --config<br/>(cloud-config.service)<br/>写主机名 / SSH / 用户 / 源"]
+    S3 --> S4["4. modules --final<br/>(cloud-final.service)<br/>跑 runcmd / scripts-user / 装包"]
 
-其三，密码注入失败。 用户通过 `--property` 或控制台设置了 root/用户密码，实例里却登不进去。根因通常是三层里的一层：镜像里 sshd 的 `PasswordAuthentication no` 没放开（cloud-init 设了密码，但 SSH 拒绝密码认证）；user-data 里 `ssh_pwauth` 没置 true（cloud-init 只改密码不改认证策略）；或者 chpasswd 的 YAML 格式写错（新版要求 users 列表结构，老教程里的字符串写法静默失效）。三层排查的顺序是 sshd 配置、cloud-init 配置、user-data 语法，`cloud-init-output.log` 里通常有 chpasswd 模块的报错线索。
+    classDef stage fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    class S1,S2,S3,S4 stage
+```
 
-三大故障之外，还有一条横跨所有场景的元方法值得交代：cloud-init 的状态是可以重放的。`cloud-init clean` 会清空它的执行记录，下次开机所有 per-instance 模块按"新实例"重跑一遍——调试 user-data 时，不必每次都新建实例，改完配置执行 clean 再重启即可复现完整初始化流程。这个技巧把"改一次配置、开一台新机"的分钟级循环，压缩成"clean 加重启"的十秒级循环，是镜像与 user-data 开发调试的必备工具。
+图 4 `cloud-init` 在 Linux 虚拟机首次启动时的四个 `systemd` 阶段与核心职责
 
-> [!info] 一条通用纪律
-> cloud-init 的故障九成以上能归结为三类：**版本错配**（cloud-init 与发行版/元数据格式不匹配）、**状态残留**（镜像制作时没清理干净）、**契约误解**（以为它会做某事而它按设计不做，譬如 preserve_hostname）。遇到初始化问题先往这三类上靠，往往能少走弯路。
+如上图所示，这四个阶段配合每个模块自身的执行频率标记（`per-once` 全局仅跑一次、`per-instance` 仅在 `instance-id` 变化时重跑、`per-always` 每次重启都跑），精确掌控了实例的出厂状态；比如根分区扩容 `growpart`/`resizefs` 和用户创建 `users-groups` 是 `per-instance`，而设置主机名 `set_hostname` 在默认配置里通常是 `per-always`。
 
-这三类故障还有一个共同的预防手段：把 cloud-init 的版本升级纳入镜像的常规迭代。cloud-init 社区的迭代速度不慢，新版本持续修复元数据格式的兼容问题、增加对新数据源的支持——镜像里那个"装好就不动"的 cloud-init，会随着平台侧的演进逐渐变成兼容性的欠账。镜像流水线每次构建时顺手升级 cloud-init 到发行版仓库的最新稳定版，是花一分钟买长期兼容性的买卖。
+而在 OpenStack 环境里，它获取元数据通常有两条通道：一条是通过 HTTP 访问固定链路本地地址 `169.254.169.254`（依赖 Neutron 的 `qdhcp` 或 `qrouter` 命名空间里的代理转发至 `metadata-agent`，完整网络走线详见 [[云原生/云网络数据面与故障定位/05 DHCP、Metadata 与 cloud-init|DHCP、Metadata 与 cloud-init]]），优势是动态且不占额外虚拟盘；另一条是挂载随实例创建生成的 `ConfigDrive` 只读配置盘，最大优势是完全不依赖 DHCP 与元数据网络链路，所以我们在上一节的配置里特意写了 `datasource_list: [ OpenStack, ConfigDrive, None ]`，既斩断了对 AWS/Azure/GCP 等无关数据源的超时空等，又保留了双保险（如果平台开了 `force_config_drive` 则优先从本地盘毫秒级读完）。
 
----
+在线上遇到任何初始化怪事，第一时间先用统一取证三件套：`cloud-init status --long`（一眼看清停在哪个阶段和报错耗时）、`/var/log/cloud-init.log`（看决策过程：选中了哪个数据源和网络渲染器）以及 `/var/log/cloud-init-output.log`（看 `runcmd` 等脚本的标准输出与报错）。
 
-## 第 6 章 运维视角——缓存、生命周期与故障速查
+顺手记住一个极大的效率技巧：调试 `user-data` 时千万别改一行就删机重建一次，只要在测试虚拟机里敲一条 `sudo cloud-init clean --logs && sudo reboot`，清空之前的 `instance-id` 状态标记，重启后所有 `per-instance` 模块就会原汁原味重新演练一遍。
 
-### 6.1 镜像缓存与预热：Nova 的 _base 目录
+**在真实生产环境里，九成以上的 `cloud-init` 工单都可以归结为三大经典故障：版本渲染器错配、状态残留与契约误解。**
 
-镜像从 Glance 到实例之间还有一层常被忽略的机制：Nova 在每个计算节点上的本地缓存。计算节点首次使用某个镜像时，nova-compute 把它从 Glance 拉到 `/var/lib/nova/instances/_base/` 目录并转换成实例后端格式；之后该节点再启动同镜像的实例，直接复用本地缓存，不再走网络。这个设计把"每个实例开机都拉几 GB"的灾难，摊薄成"每个节点每个镜像只拉一次"。
+第一个经典故障是网络不生效或开机卡在网络阶段数分钟：老版本 `cloud-init` 在新版 Ubuntu 上误选了早已淘汰的 `ENI` 渲染器把配置写进了无人问津的 `/etc/network/interfaces`，而系统实际由 `netplan`/`systemd-networkd` 接管；或者制作时漏清了旧网卡 MAC 绑定配置，新虚机网卡名与 MAC 对不上。第二大故障是「我明明用 `hostnamectl` 改了主机名，重启后又变回去了」，根因往往只是 `set_hostname` 模块按 `per-always` 契约忠实覆盖回了元数据名字，如果业务需要自己掌握命名权，只需在配置里加上 `preserve_hostname: true`。第三大故障是密码注入登不上去，按顺序排查三层立刻水落石出：`sshd_config` 是否还锁着 `PasswordAuthentication no`、`user-data` 是否开了 `ssh_pwauth: true`，以及 `chpasswd` 是否用了前面演示的新版 `users:` YAML 结构。
 
-但缓存也带来两个运维课题。其一是**回收**：不再被任何实例引用的缓存镜像，由 Nova 的镜像缓存管理器周期清理（`image_cache_manager_interval` 控制，默认每 2400 秒一轮）——如果你在 _base 目录里手工删文件"省空间"，下一轮就会发现自己跟 Nova 的缓存记账打架，正确做法是让管理器自己工作。其二是**预热**：新镜像发布时，第一个用它开机的用户要承担全量下载的延迟（大镜像可能几分钟），生产环境的标准做法是主动预热——最朴素的方式是在每个节点用新镜像拉起一个最小实例再删掉，或者借助社区工具批量触发下载。镜像发布不预热，等于把发布成本转嫁给第一个吃螃蟹的用户，这在内部平台的用户满意度账本上是一笔真实的负分。
+再把视角拉回到平台运维层，镜像库上线后长期稳定运转还依赖三件「看不见的基础设施」：
 
-把缓存机制的观测点收拢成一张小表：
+- 第一件是 Nova 计算节点的 `_base` 缓存管理与预热：使用本地盘或非 RBD 后端时，计算节点首次拉起某镜像会把它下载并转码缓存在 `/var/lib/nova/instances/_base/` 目录里（文件名取 `sha1(image_id)`；若同时开启 `use_cow_images = True`，每台实例的根盘 `disk` 其实只是指向该 `_base` 文件的本地 `qcow2` 增量叠加层，这也是为什么你在宿主机上用 `rm` 手工删除 `_base` 文件会瞬间让所有存活实例报 I/O 错误或者无法重启）。Nova 缓存管理器会按周期（`image_cache_manager_interval` 默认 `2400` 秒、未引用保护阈值 `remove_unused_original_minimum_age_seconds` 默认 `86400` 秒）先扫描本机所有存活域与待迁移目录的引用关系，确认零引用后才安全回收，因此任何时候都不允许人工直接清理 `_base`。另外，虽然本地 `_base` 缓存把同镜像的「第二台以后」拉起压到了秒级，但每当大版本黄金镜像首次发布时，建议借助轻量预热任务或按可用区拉起测试机把新镜像提前落进主力计算节点缓存（或直接配合 Ceph RBD 共享分层克隆绕开单机预热），避免把几分钟的冷拉取延迟转嫁给第一个创建实例的业务方——直接观测发布后首台 vs 第二台实例的 P99 开机耗时曲线就能验证预热成效。同时别忽略一个容易误判的小细节：用 `ls -lh` 查看 `_base` 里的转换后 `raw` 镜像会看到巨大的逻辑虚拟容量，实际占用的物理磁盘块数量必须用 `du -sh` 或 `qemu-img info` 里的 `disk size` 核对，否则很容易误以为缓存盘已经爆满。
+- 第二件是存储膨胀治理：上传时利用 `qemu-img convert -c` 压缩 `qcow2`（只省上传和缓存空间，不拖慢运行态 CPU）、大规模优先上 Ceph RBD 吃分层克隆物理去重红利，并用 `deactivated` 冻结配合保留策略定期归档旧版本，绝不让每个小补丁的镜像无限堆积成 TB 垃圾堆。
+- 第三件是可见性分级与镜像签名信任链：Glance 提供 `private`（本租户）、`shared`（需对方项目双向 accept 成员关系，退订清理时两端都要删避免留幽灵记录）、`community`（公开但不担责）和 `public`（仅管理员可设的全平台标准镜像，每次更新等同一次全平台变更发布）四档可见性。在金融或强合规场景下，还可以把制作端私钥签出的摘要写进 `img_signature`、`img_signature_hash_method`、`img_signature_key_type` 和 Barbican 公钥证书 UUID `img_signature_certificate_uuid`，并在 Nova 打开 `[glance] verify_glance_signatures = True`；不过一定要厘清边界——签名验证防的是「镜像在传输和存储链路里被篡改」，绝不证明镜像内部没有恶意后门，最终仍依赖制作流水线本身的信任与审计。
 
-| 观测点 | 位置 | 看什么 |
-| :--- | :--- | :--- |
-| 缓存命中情况 | 计算节点 _base 目录 | 镜像文件是否存在、修改时间是否陈旧 |
-| 缓存占用趋势 | 各节点 du -sh _base | 持续增长说明回收异常或镜像版本堆积 |
-| 首个实例创建耗时 | 实例创建的分位数监控 | 新镜像首发时 P99 是否显著抬升 |
-| 缓存管理器日志 | nova-compute 日志 | 回收动作是否正常执行、有无报错 |
+最后，我把镜像全链路横跨控制面、数据面与客体 `cloud-init` 的经典故障收拢进了下面这张速查决策图，方便值班时按症状直击根因。
 
-预热还有一层与第 4 章呼应的细节：缓存里的镜像会按计算节点的后端配置转换格式（qcow2 转 raw 之类），所以预热不只是"把字节搬到节点"，而是把"下载 + 转换"两段成本都提前消化。衡量预热是否到位的观测点，是第二个用同镜像开机的实例，其"从调度到 SSH 可达"的耗时应显著短于第一个——如果你的监控里有实例创建耗时的分位数指标，新镜像发布后的这个对比曲线，就是预热效果的直接成绩单。
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart TD
+    ERR["镜像相关报障"] --> T1{"发生在哪一阶段？"}
+    T1 -->|"上传阶段"| U1["卡在 saving：查后端存储/进程被杀<br/>确认故障后删僵尸重传<br/>报 413：查 image_size_cap"]
+    T1 -->|"调度/拉起阶段"| U2["No valid host：查 min_disk 与<br/>ImagePropertiesFilter 错配属性<br/>无法引导：qemu-img info 查<br/>backing file 与 BIOS/UEFI"]
+    T1 -->|"开机慢/下载慢"| U3["file 后端带宽瓶颈或未预热<br/>未锁 datasource_list 超时等待<br/>缺少 virtio 驱动退化 IDE"]
+    T1 -->|"开机后初始化失败"| U4["cloud-init status --long<br/>看 init-local/init/config/final<br/>查 renderer、preserve_hostname 与 chpasswd"]
 
-### 6.2 压缩与去重：镜像膨胀的治理
+    classDef root fill:#44475a,stroke:#f1fa8c,color:#f8f8f2
+    classDef dec fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef act fill:#44475a,stroke:#50fa7b,color:#f8f8f2
 
-镜像库的膨胀速度通常超出团队预期：几十个镜像、每个几 GB、每个版本迭代再翻一倍，一年下来 TB 级很常见。治理手段按层次分三档。第一档是**格式层压缩**：上传前 `qemu-img convert -c` 压缩 qcow2（第 4 章已落到命令），传输与缓存体积立减一半以上；raw 镜像依赖文件系统的稀疏特性，拷贝工具要带稀疏感知（`cp --sparse=always`），否则稀疏文件会被实打实地写满。第二档是**存储层去重**：Glance 自身不做内容去重，但 Ceph RBD 后端天然提供分层克隆——所有实例卷都是镜像的 copy-on-write 克隆，同一镜像的一千个实例在物理上共享母本数据，这是 RBD 后端在大规模部署里的隐性红利。第三档是**流程层治理**：定期归档无人引用的旧版本镜像（配合 deactivated 状态先冻结观察再删除），把"每个补丁版本都留一份全量"的惯性，改成"保留最近 N 个版本"的显式策略。
+    class ERR root
+    class T1 dec
+    class U1,U2,U3,U4 act
+```
 
-三档手段的适用顺序也有讲究：压缩是人人该做的（零风险、纯收益），去重取决于后端选型（选了 RBD 就自动享有），流程治理则考验组织纪律（归档策略定了没人执行，等于没定）。镜像库膨胀这个问题的本质，与代码仓库的技术债同构——它不是某一次决策造成的，而是无数次"先留着吧"的默认选择累积成的，治理它靠的也就不是某次大扫除，而是把保留策略变成流程里的默认动作。
+图 5 Glance 镜像上传、Nova 调度引导与 `cloud-init` 初始化全链路故障速查路径
 
-压缩还有一条与性能相关的边界要交代：qcow2 的压缩是上传态的压缩，不是运行态的。压缩过的 qcow2 在 Nova 转换为实例后端格式时会解压，实例运行时没有压缩收益（反而转换多花一次 CPU）；它的收益全部落在"传输与缓存"这段路上。所以"压缩镜像跑分更低"的担心是多余的，"压缩镜像上传更快"的期待则是真实的——把压缩放在流水线的 convert 步骤里，收益与代价就各归其位了。
+如上图所示，真正高效的排障从来不是登录服务器盲翻日志，而是先按故障出现的生命周期阶段切出唯一责任面：控制面元数据与调度去查 `openstack image show` 和 Nova Scheduler 日志，格式与缓存去查 `qemu-img info` 和 `_base` 目录，初始化失败就直接钻进虚拟机查 `cloud-init` 的三件套日志。日常治理上，我建议每周定时导出一次 `openstack image list --long` 并跟上周基线做 diff 审计——那些长期挂在 `saving` 的僵尸记录、意外被改成 `public` 的测试镜像、莫名膨胀几倍的胖版本，都会在几行 `diff` 里无所遁形。
 
-### 6.3 生命周期管理：可见性、共享与签名验证
+## 总结
 
-镜像的可见性（visibility）分四档，各自的语义与适用边界值得用一张表说清：
+在今天这篇文章中，我为你详细讲解了 OpenStack 镜像服务 Glance 的架构演化、存储后端与格式边界、元数据契约，以及云镜像制作流水线和 `cloud-init` 排障实践。
 
-| 可见性 | 谁能用 | 设置权限 | 典型用途 |
-| :--- | :--- | :--- | :--- |
-| private | 所属项目 | 项目自身 | 项目自管定制镜像（默认档） |
-| shared | 所属项目 + 被共享项目 | 项目自身（对方接受） | 跨项目点对点协作 |
-| community | 全平台（各自独立使用） | 管理员或镜像所有者 | 公开工具镜像，不承担公共维护责任 |
-| public | 全平台 | 仅管理员 | 平台标准镜像 |
+回顾整条主线，我们先确立了「Glance 是冷链登记契约、制作工具链才是中央厨房」的职责边界，梳理了 Queens 版本移除 `glance-registry` 后的统一 `glance-api` 以及 Glance v2 次版本发现（而非微版本请求头）的事实；接着比较了 `file`、Ceph RBD、Swift 与 S3 后端在「与下游亲密度」上的权衡，拆解了上传与可互操作导入状态机、直连克隆安全边界（`show_image_direct_url` vs `show_multiple_locations`），以及 `qcow2` `backing file` 压扁铁律；随后剖析了 `properties`、`metadefs` 与 Nova `ImagePropertiesFilter` 的联动关系；最后完整落地了 `virt-customize` + `virt-sysprep` + `NoCloud` 本地闭环流水线，并深入拆解了 `cloud-init` 四阶段与三大经典故障、`_base` 缓存预热及签名信任链边界。
 
-生产环境的常见治理结构是：平台团队维护一小批 public 的标准镜像（经过安全基线与冒烟测试），各项目在 private 空间里自管定制镜像，跨项目协作走 shared。public 档要慎用——public 镜像等于全平台的公共依赖，它的每次变更都是一次全平台发布，变更纪律（版本化命名、旧版本保留期）要按发布管理的水准来要求。shared 档则有一处容易忽略的细节：共享是双向确认的（对方项目要接受成员关系才生效），清理失效共享时两端的成员记录都要处理，只删一端会留下"看起来共享还在"的幽灵记录。
-
-签名验证是镜像信任链的最后一环。流程分三步：镜像制作者用私钥对镜像签名，把公钥托管进 Barbican（OpenStack 的密钥管理服务），同时在镜像 properties 里写入 `img_signature` 相关属性；Nova 侧开启 `verify_signature` 类配置后，调度时校验签名与公钥的匹配。开启后，未签名的镜像可以被配置为拒绝调度——这在合规要求高的环境（金融、政务私有云）里是硬需求，代价是镜像发布流程多出签名环节。要不要启用，取决于你的威胁模型：防"镜像被篡改"的场景（多团队共用镜像库、镜像来源不可控），签名值得；单团队封闭环境，流程成本可能大于收益。
-
-把本节的生命周期操作收拢成一份速览，供日常翻查：
-
-- 冻结可疑镜像：`openstack image set --deactivate <镜像>`，排查后再 `--activate` 恢复
-- 调整可见性：`openstack image set --visibility <private|shared|community|public>`
-- 点对点共享：`openstack image add project`（对方接受后生效），解除用 `remove project`
-- 软删除与回收：`openstack image delete` 进入 deleted，后端清理策略决定物理释放时机
-- 修正属性：`openstack image set --property <键>=<值>`，只动元数据不碰镜像字节
-
-签名机制还有一个容易被误读的边界要说清：它验证的是**镜像字节的完整性与来源**，不验证镜像内容的好坏——一个被正确签名的镜像，完全可以内置一个后门（签名者自己签的）。所以签名体系的前提是"签名者的制作流水线可信"，它解决的是分发链路上的篡改问题，替代不了对制作环节的安全审计。信任链的每一环只管自己那一环，这是所有签名类机制共同的语义边界。
-
-### 6.4 镜像相关故障速查
-
-把前几章的内容收拢成一张速查表，按症状归类：
-
-| 症状 | 高概率根因 | 第一观测点 |
-| :--- | :--- | :--- |
-| 上传卡在 saving 不动 | 后端存储不可写、数据路径中断、进程被杀 | glance-api 日志 + 后端存储状态；确认后清理僵尸记录 |
-| 上传报 413/超限 | 超过 `image_size_cap` 或后端配额 | 镜像实际尺寸 vs 配置上限；先压缩再传 |
-| 镜像列表正常但下载极慢 | file 后端单点带宽瓶颈、镜像未压缩 | 后端网络吞吐；考虑压缩或换 RBD/Swift |
-| 启动报"格式错误/无法引导" | disk_format 与实际不符、qcow2 的 backing file 丢失、UEFI 镜像缺 os_type 标记 | `qemu-img info` 核对实际格式；检查制作流程是否漏了 convert |
-| 实例创建报 No valid host | 镜像 properties 把所有节点过滤掉（ImagePropertiesFilter）、min_disk 超过 flavor | 核对 properties 与节点能力；对照第 3 章调度链路 |
-| 实例开机后初始化失败 | cloud-init 版本错配、数据源链路不通（metadata agent） | 实例内 `cloud-init status --long`；对照第 5 章三阶段日志 |
-
-> [!warning] 两个容易误判的"镜像故障"
-> 其一，"镜像下载慢"未必是 Glance 的问题——Glance 与 Nova 缓存之间的传输路径上，任何一环（跨机房链路、存储网络、TCP 缓冲配置）都可能是瓶颈，先定位慢在哪一段再下结论。其二，"实例起不来"未必是镜像的问题——第 2 章的格式误区、第 3 章的属性过滤、第 5 章的初始化失败，三种"起不来"的根因分属三个服务，症状却高度相似，这正是速查表第一列按"症状"而非"根因"组织的原因。
-
-这张表的用法与 [[云原生/OpenStack/06 Neutron 架构——ML2、OVS 与网络命名空间|06 Neutron 架构]] 的分层排查法一脉相承：先按症状定位到层，再进层内取证，而不是从第一条命令开始盲试。镜像故障的特殊性在于它横跨"控制路径"（元数据、状态机、调度）与"数据路径"（存储、传输、格式），两层都过一遍状态，根因通常就锁定了。
-
-最后补一条日常巡检建议：把 `openstack image list --long` 的输出（尺寸、状态、可见性、属性）定期导出对比，是镜像库治理里成本最低、收益最稳的动作——僵尸的 saving 记录、意外变成 public 的镜像、尺寸异常膨胀的新版本，都会在两次导出的 diff 里现形。镜像库的健康度没有复杂的指标，有的只是"有没有人在管"这个朴素的事实。行文至此可以收束。回头看 Glance 这个服务，它的架构没有一处炫技：API 一体化是承认 registry 的拆分失败后老老实实的合并，存储后端是老老实实的插件式可替换，状态机是老老实实的把上传过程拆成可观测的阶段。它的价值不在功能的深度，而在契约的清晰——镜像格式、属性、状态、可见性，每一项都被登记在册，让 Nova、Cinder 与用户可以基于同一份契约协作。而契约之外的"中央厨房"（镜像制作流水线），则是每朵云自己的功课：cloud-init 的版本管理、sysprep 的清理纪律、properties 的发布检查、缓存的预热策略，这些没有标准答案的工艺细节，恰恰是镜像质量真正的分水岭。下一篇我们转向另一类存储——Swift 对象存储的环状数据结构，以及它与 Ceph RGW 的路线之争。
-
----
+归根结底，Glance 自身没有炫技的分布式算法，它把全部功力都花在了「让每一份出厂底盘的契约清晰可验」上；而一朵云真正的开机体验与安全水准，则由契约之外那条自动化、版本化、去个性化的镜像制作流水线决定。在下一篇文章中，我们将离开计算与块存储主线，去认识 OpenStack 里最古老、甚至比 OpenStack 名字本身更早诞生的组件——[[云原生/OpenStack/10 Swift 对象存储——环状数据结构与 Ceph RGW 对比|10 Swift 对象存储]]，看看它独特的 Ring 环状数据结构与 Ceph RGW 之间究竟该如何取舍。
 
 ## 参考资料
 
-1. OpenStack 官方文档——Glance 架构与存储后端：https://docs.openstack.org/glance/
-2. OpenStack 官方文档——Image Service 命令行与状态机说明：https://docs.openstack.org/glance/latest/admin/
-3. cloud-init 官方文档——数据源、模块与阶段说明：https://cloudinit.readthedocs.io/
-4. libguestfs 官方文档——virt-customize / virt-sysprep 手册：https://libguestfs.org/
-5. glance-registry 弃用与移除的社区决议（Pike/Queens 版本，2017-2018）：OpenStack Release Notes
-6. Nova 镜像属性与 ImagePropertiesFilter 调度说明：https://docs.openstack.org/nova/latest/admin/filtering.html
-7. 相关篇章：[[云原生/OpenStack/04 Nova 架构与调度——API、Scheduler 与资源模型|04 Nova 架构与调度]] · [[云原生/OpenStack/05 实例生命周期与迁移实战|05 实例生命周期与迁移实战]] · [[云原生/OpenStack/08 Cinder 块存储——卷生命周期与 Ceph RBD 后端|08 Cinder 块存储]] · [[云原生/OpenStack/06 Neutron 架构——ML2、OVS 与网络命名空间|06 Neutron 架构]] · [[云原生/OpenStack/03 虚拟化地基——KVM、QEMU 与 libvirt|03 虚拟化地基]]
-
----
-
-> [!note] 思考题
-> 1. 一个镜像上传后长期停留在 saving 状态，管理员重启 glance-api 后状态依旧。请按第 2 章的状态机与数据/控制两条路径，列出你要依次检查的观测点；如果最终确认是后端存储故障导致的传输中断，这条僵尸记录应当如何处置，直接删除会有什么副作用？
-> 2. 团队用 `openstack server image create` 把一台运行中的实例固化成"黄金镜像"，分发后用户反馈：新实例 SSH 登录时提示主机密钥变更告警，且两台新实例的 machine-id 相同。请解释这两个现象与第 4 章快照继承问题的关联，并设计一个"停机—清理—快照"的流水线步骤清单（指出每一步清理的是哪类继承物）。
-> 3. 平台计划把镜像库从 file 后端迁移到 Ceph RBD 后端，以利用分层克隆加速开机。迁移后哪些镜像属性（提示：disk_format）会成为新的前置条件？如果部分存量镜像是 qcow2 格式且带有 backing file，直接上传 RBD 后端会发生什么？请给出存量镜像的迁移与验证方案要点。
+1. OpenStack Documentation, *Glance Architecture, Backends & Interoperable Image Import*: https://docs.openstack.org/glance/latest/admin/
+2. OpenStack Security Note OSSN-0065, *Glance Image Location / Multiple Locations Security Guidance*: https://wiki.openstack.org/wiki/OSSN/OSSN-0065
+3. OpenStack Documentation, *Nova ImagePropertiesFilter & Signature Verification*: https://docs.openstack.org/nova/latest/admin/scheduling.html
+4. cloud-init Official Documentation, *Boot Stages, Datasources & Module Reference*: https://cloudinit.readthedocs.io/en/latest/
+5. libguestfs Official Manual, *virt-customize & virt-sysprep*: https://libguestfs.org/virt-sysprep.1.html
+6. OpenStack Release Notes, *Deprecation and Removal of glance-registry (Pike / Queens)*: https://releases.openstack.org/queens/
+7. 站内关联专栏：[[云原生/OpenStack/04 Nova 架构与调度——API、Scheduler 与资源模型|04 Nova 架构与调度]] · [[云原生/OpenStack/08 Cinder 块存储——卷生命周期与 Ceph RBD 后端|08 Cinder 块存储]] · [[云原生/云网络数据面与故障定位/05 DHCP、Metadata 与 cloud-init|DHCP、Metadata 与 cloud-init]] · [[云原生/OpenStack/10 Swift 对象存储——环状数据结构与 Ceph RGW 对比|10 Swift 对象存储]]

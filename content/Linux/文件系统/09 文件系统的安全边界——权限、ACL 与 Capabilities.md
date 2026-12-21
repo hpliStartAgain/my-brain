@@ -616,7 +616,7 @@ Kubernetes 里等价的安全上下文写在 `securityContext` 里，语义与�
 
 `CAP_SYS_ADMIN` 被称作"新的 root"，原因是覆盖面：挂载与卸载、改主机名、操作 namespace、相当一部分 `sysctl`、配额管理、一大批设备 `ioctl`、`fanotify` 初始化……单它一项就把第 5 章那张表里其余各项的功能拼回来大半。持有它的容器，能力机制几乎不再提供保护：能挂载就能把宿主目录挂进来，能操作 namespace 就能尝试各种 namespace 逃逸技巧。
 
-所以 `--privileged` 的含义需要说准：它不只是"把 bounding set 填满"，还同时关掉默认的 seccomp 配置、去掉 AppArmor/SELinux 的约束、放开设备访问，并且不再限制它去改写宿主的网络与文件系统状态。一个 `--privileged` 容器在安全意义上不是"权限更大的容器"，而是"用 namespace 隔了一下视图的宿主 root"。把它用于"图省事让 DPDK 或某个监控 agent 跑起来"，等于用整台机器的安全性换取一次部署便利；逃逸路径的系统性梳理见 [[云原生/Docker/06 容器安全边界与逃逸风险|容器安全边界与逃逸风险]]。
+所以 `--privileged` 的含义需要说准：它不只是"把 bounding set 填满"，还同时关掉默认的 seccomp 配置、去掉 AppArmor/SELinux 的约束、放开设备访问，并且不再限制它去改写宿主的网络与文件系统状态。一个 `--privileged` 容器在安全意义上不是"权限更大的容器"，而是"用 namespace 隔了一下视图的宿主 root"。把它用于"图省事让 DPDK 或某个监控 agent 跑起来"，等于用整台机器的安全性换取一次部署便利；逃逸路径的系统性梳理见 [[云原生/容器运行时与镜像原理/06 容器安全边界与沙箱容器——Capabilities、Seccomp 与 Kata、gVisor 架构对比|容器安全边界与逃逸风险]]。
 
 另有两项能力的危险性被严重低估，而它们在默认集合里就有。`CAP_DAC_OVERRIDE` 让容器内的进程越过全部 rwx 与 ACL 判定读挂载进来的宿主目录——前面几章建立的那堵墙，在容器默认配置下对宿主目录是无效的，还能拦住它的只剩挂载选项与 LSM。`CAP_DAC_READ_SEARCH` 稍窄，只能读不能改，但足够把宿主上挂进来的配置、密钥、日志读走。
 
@@ -690,7 +690,7 @@ flowchart LR
     G2 -.->|--privileged 则此门失效| G3
 ```
 
-四道门的分工需要精确表述。**门一**只在启用了用户命名空间时存在（namespace 的机制见 [[云原生/Docker/02 Linux Namespace 深度解析|Namespace 深度解析]]）：容器内的 0 映射到宿主上的高位 uid，逃逸出去也只是普通用户；没开 userns 的容器里，容器内 0 就是宿主的 0，这道门不存在。**门二**永远存在：bounding set 撑不破，`--cap-drop` 与 `--cap-add` 的效果全落在这里。**门三**在默认配置下也在：seccomp 挡掉几十个高危系统调用，AppArmor 或 SELinux 的 profile 再收一层。**门四**是资源侧的事实：容器只在被允许的挂载点与 cgroup 里活动。
+四道门的分工需要精确表述。**门一**只在启用了用户命名空间时存在（namespace 的机制见 [[云原生/容器运行时与镜像原理/01 容器的本质——从进程边界、Linux Namespace 到 OCI 运行时标准|Namespace 深度解析]]）：容器内的 0 映射到宿主上的高位 uid，逃逸出去也只是普通用户；没开 userns 的容器里，容器内 0 就是宿主的 0，这道门不存在。**门二**永远存在：bounding set 撑不破，`--cap-drop` 与 `--cap-add` 的效果全落在这里。**门三**在默认配置下也在：seccomp 挡掉几十个高危系统调用，AppArmor 或 SELinux 的 profile 再收一层。**门四**是资源侧的事实：容器只在被允许的挂载点与 cgroup 里活动。
 
 这也解释了为什么 `--privileged` 的破坏力那么大——它同时拆除门一以外的三道：bounding set 填满、seccomp 与 LSM 的约束放开、设备访问与挂载全部打开。此时容器内 root 与宿主 root 之间的距离，只剩 namespace 提供的视图隔离，而 namespace 从来不是安全边界，它只负责"看不见"。
 

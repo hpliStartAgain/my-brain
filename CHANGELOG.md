@@ -3,6 +3,31 @@
 本文件记录 my-brain 数字花园的重大内容变更。
 
 
+## 2026-12-21
+
+### 重构：content/云原生 全域架构收敛与张磊技术讲解风格全量重写（138 → 91 篇）
+
+续接前序会话 `ae6a998d-d754-4d2a-abc3-c014d083cc69` 的蓝图与首批文稿，完成 `content/云原生/` 全量拍平去重、现代核心机制补齐、全站双链迁移与五重验收（当前停在提交/推送人工确认门前）：
+
+1. **目录拍平与重度去重（138 → 91 篇）**：
+   - 新增域根 `content/云原生/00 云原生全景导览.md`，建立四层九专栏知识地图与选读路径。
+   - 删除原三层嵌套 `Kubernetes/`（63 篇 / 7 子目录）及旧 `Docker/`（7 篇）、`Operator工程实践/`（7 篇），收敛重构为 `容器运行时与镜像原理/`（7 篇）、`Kubernetes核心原理与架构/`（21 篇）、`Operator与控制面扩展/`（7 篇）；原地重写保留的 `服务网格/`（8 篇）、`平台工程与IaC/`（7 篇，融合旧应用交付篇）、`AI算力集群工程/`（11 篇）、`RDMA与高性能网络/`（8 篇）、`云网络数据面与故障定位/`（8 篇）；`OpenStack/` 由 19 篇合并去重为 13 篇（`16` 并入 `04`、`17` 并入 `02`、`11/18` 合并为新 `11`、`12–15` 合并为新 `12`）。
+
+2. **文风统一与 7 大现代技术机制补齐**：
+   - 全部 81 篇正文统一按 `writing-zhanglei-article` 风格与工作区交付硬指标融合契约重写：采用「我/你/我们」教学口吻、问题驱动因果长句链与 1–2 句短段落；去除 `###` 三级碎片标题、正文分隔线 `---`、全角感叹号 `！`、禁用套话及思考题互动段；保留 `**摘要：**`、`## 总结`、`## 参考资料` 与 `dracula` Mermaid 承重图。
+   - 补齐并校准至现代工程基线（Kubernetes v1.35–v1.37、`containerd` 2.x、`Cgroups v2`、Gateway API v1.2+）：Pod 独立原理与 KEP-753 原生 Sidecar、`kubeadm` 自举与 TLS Bootstrap、现代 CRI/OCI/Cgroups v2/PSI 运行时链路、Server-Side Apply（`managedFields`）与原生 CEL 准入策略、Out-of-Tree CSI `VolumeManager` 双状态机、`EndpointSlice`/`nftables`/Cilium eBPF LB 与 Gateway API、kubelet 拓扑管理器与 DRA 动态资源分配。
+
+3. **全站双链与 Astro 前端路由迁移**：
+   - 更新 `Kubernetes核心原理与架构/03` 前后双链，批量迁移 32 个外部 Markdown 文件共 48 处带前缀旧链与裸短链为新全路径；同步更新 `content/index.md`、`src/pages/index.astro` 与 `src/pages/roadmap.astro`。
+
+4. **五重验收结果**：
+   - `scripts/verify_batch.py`：91 篇，**PASS 91 / FAIL 0**。
+   - 专项格式扫描：91 篇合计 **1,071,670 纯中文字 / 51,169 行 / 399 张 dracula Mermaid 图**，违规项 `0`。
+   - `scripts/converge_tags.py --apply`：全库 30 个文件标签收敛（唯一标签 `177 → 170`，篇均 `3.42`，零标签文件 `0`），复查 `changed: 0`。
+   - 全库双链与路由扫描（1,248 篇 `.md`）：**未解析死链 0、歧义裸 `[[00 专栏导览]]` 0、Astro 路由坏链 0**。
+   - `npm run build`：`exit code 0`（`sync-assets` 零报错；Astro 5 构建 **1,561 页**；Pagefind 索引 **1,247 页 / 506,853 词**）；验证后已清理临时 `dist/`。
+
+
 ## 2026-12-05
 
 ### 重构：全库专栏层级结构收敛与导航乱序修复

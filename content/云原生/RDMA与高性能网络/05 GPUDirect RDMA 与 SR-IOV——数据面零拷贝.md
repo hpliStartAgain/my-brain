@@ -1,346 +1,432 @@
 ---
-title: "GPUDirect RDMA 与 SR-IOV——数据面零拷贝"
-date: 2026-12-01
+title: "05 GPUDirect RDMA 与 SR-IOV——数据面零拷贝"
+date: 2026-12-16
 tags: [RDMA, GPU, Kubernetes, 性能优化, 网络]
-keywords: [GPUDirect RDMA, nvidia-peermem, DMA-BUF, SR-IOV, PF, VF, ACS, IOMMU, Multus, SR-IOV Network Device Plugin, RDMA Shared Device Plugin, Macvlan, Host Network, NCCL_NET_GDR_LEVEL, GPUDirect Storage, cuFile, GDRCopy, bounce buffer, iommu=pt]
-aliases: []
+keywords: [GPUDirect RDMA, nvidia-peermem, DMA-BUF, SR-IOV, PF, VF, ACS, IOMMU, pcie_acs_override, Multus, SriovNetworkNodePolicy, NCCL_NET_GDR_LEVEL, GPUDirect Storage, GDRCopy, bounce buffer]
+aliases: [GPUDirect RDMA, GDR与SR-IOV, 数据面零拷贝]
 ---
 
 # 05 GPUDirect RDMA 与 SR-IOV——数据面零拷贝
 
 **摘要：**
 
-RDMA 把内核旁路与 CPU 卸载做到了极致，但它注册的是主机内存，训练框架手里的张量却躺在显存里。于是每一次跨节点集合通信之前，数据都要先从显存被搬进一块锁页（pinned）的主机缓冲区，再由网卡把那块缓冲区读走；接收侧则反过来再搬一次。这一来一回不在任何一张架构图上，却实打实占掉了 PCIe 上的带宽与一条固定的时延。GPUDirect RDMA 做的事只有一件：让网卡绕过主机内存，直接对显存发起 DMA。本文先给出这条「最后一跳」的完整路径对照与量化口径，再把它的六个成立前提逐条摊开，每条配上不满足时的症状与检查命令，其中 PCIe ACS 与 IOMMU 那一条最隐蔽，也最容易让整条快路径静默退化。接着谈容器：SR-IOV 的 PF 与 VF 是怎么切的、VF 在 Kubernetes 里怎么被上报和调度、Multus 怎么把第二块网卡塞进 Pod，以及 Host Network、VF 直通、Macvlan 加共享 RDMA 设备这三条路径各自换来什么、付出什么。随后回到 NCCL，说明它如何从 `/sys` 读出拓扑并逐通道决定用不用 GDR，日志里该找哪几行。最后用一张表拆开三个常被混为一谈的「零拷贝」：GPUDirect RDMA 省的是跨节点的那一跳，GPUDirect Storage 省的是跨存储的那一跳，而锁页内存加异步拷贝只省掉 CPU 的参与，显存与主存之间的搬运一次都没少。
+RDMA 通过内核旁路和内存注册兑现了主机内存语境下的「零拷贝」，可一旦走进大模型训练现场，训练框架手里真正要跨节点发送的张量躺在 GPU 显存里，而非主机内存里。如果不做额外配置，每一次跨节点通信都必须先由 GPU 拷贝引擎把数据搬进主机锁页缓冲区、再由网卡 DMA 读走，接收侧还要镜像再搬一遍。在 400 Gb/s 网卡与 PCIe Gen5 x16 处于同一带宽量级的平台上，多出来的这一趟 PCIe 搬运足以把有效吞吐砍掉一半。本文沿着「最后那一跳为什么被留在了原地 → GPUDirect RDMA 六项成立前提与静默退化排查 → SR-IOV 切分与 Kubernetes Multus 多网卡编排 → 容器里三条 RDMA 数据面路径取舍 → NCCL 自动拓扑发现与日志取证 → 三种零拷贝边界辨析」这条因果链，为你彻底讲透显存直达网卡与容器化交付的全貌。文章重点拆解了最隐蔽的 PCIe ACS 与 IOMMU 陷阱，明确区分了上游主线内核参数 `pci=disable_acs_redir=`、`pci=config_acs=` 与未进入上游主线的发行版补丁 `pcie_acs_override`，解析 `nvidia-peermem` 与 `DMA-BUF` 两条实现路线的互斥与故障特征，对照 Host Network、SR-IOV VF 直通与 Macvlan 加共享设备的隔离与运维取舍，最后给出 `NCCL_DEBUG=INFO` 必查日志行、`show_gids` 取索引方法、三个典型反例和十项上线核对清单。
 
----
+## 被留在原地的那一跳：为什么 RDMA 的零拷贝到 GPU 这里露了缝
 
-## 第 1 章 被留在原地的那一跳
+今天我和你分享的主题是：GPUDirect RDMA 与 SR-IOV，也就是在多机 GPU 训练和 Kubernetes 容器环境里，如何把「显存到对端显存」这条数据面真正做到零拷贝。
 
-RDMA 从诞生的第一天起就带着一句口号：零拷贝。这句话在主机内存的语境里是准确的——应用把一段虚拟地址注册成内存区域（Memory Region，MR），网卡拿到翻译好的物理地址，收发时直接读写这块内存，数据一次都不经过内核的 socket 缓冲区，也不经过 CPU 的搬运指令。但到了 GPU 训练的场景里，这句话会露出缝隙：训练框架手里真正要发的东西在显存里，而 `ibv_reg_mr` 接受的地址是主机地址。
+在上一篇文章 [[云原生/RDMA与高性能网络/04 集群组网拓扑——Fat-Tree、Rail-Optimized 与超节点|集群组网拓扑]] 中，我们已经看清了交换机那一侧的 Fat-Tree、Rail-Optimized 和超节点是怎么决定跨机流量能不能跑满的。
 
-> [!info] 本篇在专栏里的位置
-> 本篇只回答两个问题：显存到网卡这一跳怎么省掉，以及容器里怎么把这套能力交给 Pod。为什么大规模训练必须从 TCP 换到 RDMA、三层收益的量化口径见 [[01 从 TCP 到 RDMA——大规模训练为什么必须换网络]]；IB 与 RoCE 两套栈的层次对照见 [[02 InfiniBand 与 RoCEv2——两套生态的技术分野]]；RoCE 为什么必须无损、PFC 与 ECN 怎么联动见 [[03 RoCEv2 无损网络——PFC、ECN 与 DCQCN]]。本列第 06 篇讲带宽跑不满时按什么顺序调参，见 [[06 RDMA 性能调优——MTU、GID、QP 与内核参数]]，MTU、QP 与门控队列这些内容本篇不展开；PCIe 各级带宽的算术与 NUMA 亲和见 [[02 GPU 硬件与互联拓扑——NVLink、NVSwitch 与 PCIe 的带宽账]]；一张卡如何被切成多份、设备插件的一般机制见 [[04 GPU 调度——Device Plugin、MIG 与共享方案]]。通用零拷贝手段（`sendfile`、`splice`）的边界见 [[05 零拷贝技术全景——sendfile、splice 与 DMA gather]]，容器内报文路径见 [[09 容器网络原理——veth、bridge、iptables 与 eBPF]] 与 [[02 CNI体系详解——插件规范、调用链与主流实现对比]]。
+不过，就算你把机房里的交换机全部换成无收敛满配，一旦报文落回服务器网卡这一头，另一个常被架构图悄悄抹平的盲区立刻就会跳出来。
 
-### 1.1 三种零拷贝省的不是同一件东西
+我们一直说 RDMA 是「零拷贝」网络，这句话在传统主机内存的语境里是成立的。应用在用户态申请一段主机内存并通过 `ibv_reg_mr` 注册成内存区域（Memory Region，MR），内核与驱动会钉住这批物理页并在网卡 HCA 硬件里建好地址翻译表项（返回 `lkey` 与 `rkey` 凭证）。
 
-要谈「零拷贝」，先得把三个不同的对象分开。第一种是**内核旁路**，省的是数据穿过内核协议栈的那一段：从应用缓冲区到 socket 发送队列、再到 sk_buff、再到驱动环，这条路每一层都可能有一次拷贝与一次上下文切换，RDMA 把它整段砍掉。第二种是内存注册带来的免拷贝，省的是「发送前还得把数据复制到驱动自己的缓冲区」这一步，做法是让网卡直接持有应用缓冲区的物理地址。第三种是设备直访，也就是让发起 DMA 的那台设备与持有数据的那台设备之间直接通信，中间不经过 CPU 与主存。
+此后收发数据时，网卡直接 DMA 读写这块应用内存，完全绕过内核协议栈里的 `sk_buff` 和 CPU 搬运指令。
 
-前两种属于 RDMA 自身兑现的承诺，第三种才是本篇的主角。之所以要区分，是因为现实中大量关于「已经零拷贝了为什么还慢」的争论，都源于把三者当成了同一个承诺：RDMA 兑现的是前两个，第三个需要额外的硬件与软件条件才成立，条件不成立时它不会报错，只会悄悄退回一条更慢的路。
+可问题在于，在 AI 分布式训练里，梯度、激活值和 KV Cache 都安安静静地躺在 GPU 显存里，而原生 `ibv_reg_mr` 默认面向的是主机地址空间。
 
-### 1.2 注册内存覆盖的是主机地址空间
+说到这里，我必须先把行业里常被混为一谈的三种「零拷贝」拆开讲清楚，否则后面你一定会掉进「我都开了零拷贝为什么还是慢」的争论里：
 
-把一块显存交给 RDMA 网卡，难点不在于「能不能读」，而在于「凭什么读」。网卡发起 DMA 时使用的是总线地址，这个地址要经过 IOMMU 翻译成物理地址；而对端设备的显存并不在主机的物理地址空间里，它挂在 PCIe 总线上，属于另一个设备的 BAR 空间。两块设备要通过 PCIe 直接互访，需要三个条件同时成立：PCIe 交换结构允许 peer-to-peer 事务（不被 ACS 挡住）、IOMMU 不做地址重定向、以及双方驱动在内核里建立一套**对端内存**的登记关系。
+- 第一种叫作内核旁路，省掉的是数据穿过操作系统内核协议栈（从 socket 发送缓冲区到 `sk_buff` 再到驱动环）的拷贝和上下文切换，这是 RDMA 自身兑现的承诺。
+- 第二种叫作内存注册免拷贝，省掉的是发送前把应用数据再复制一份进驱动私有发送缓冲区的开销，做法是让网卡直接持有用户缓冲区的物理页地址，这也是 RDMA 自身兑现的承诺。
+- 第三种叫作设备直访（peer-to-peer DMA，简称 P2P DMA），也就是让发起 DMA 的 RDMA 网卡与持有张量的 GPU 显存直接互访，中间不再绕经 CPU 与主机内存。
 
-前两个条件属于平台与固件，第三个属于驱动。NVIDIA 驱动里的做法是提供一个名为 `nvidia-peermem` 的内核模块，把 GPU 注册进 InfiniBand 子系统，让 `ibv_reg_mr` 拿到显存地址时知道该怎么处理。模块的说明写得很直白：它让基于 Mellanox InfiniBand HCA 的网卡直接对 GPU 显存做点对点读写，从而不必把数据拷到主机内存；网卡侧的支持范围是 ConnectX-3 VPI 及更新的型号，IB 与 RoCE 两种链路都适用。这套机制依赖内核提供 RDMA peer memory 的支持，或者通过 MLNX_OFED 这类厂商栈补齐。
+前两种承诺由原生 RDMA 栈自动兑现，而第三种才是今天这篇的主角 GPUDirect RDMA（下文简称 GDR）要补上的那一块拼图。
 
-### 1.3 一道除法决定这一跳值多少钱
+为什么原生网卡不能直接去读 GPU 显存呢？
 
-在展开路径之前，先把「省掉这一跳能省多少」的算术框架立起来，否则后面所有收益讨论都会变成感觉。假设 PCIe Gen5 x16 的单向有效带宽落在 50 GB/s 这个量级，而一块 400 Gb/s 的网卡单向线速大约是 50 GB/s，两者恰好同量级。这意味着当消息足够大、网卡跑满线速时，PCIe 侧任何一次多余的整体搬运都会让端到端时间翻倍：数据要在 GPU 与主机内存之间走一趟，再让网卡把主机内存读走，两趟加起来正好是网卡传输本身所需时间的两倍左右。
+根本原因不在「物理上读不到」，而在于「地址空间与权限凭什么放行」。网卡发起 DMA 时使用的是总线地址，经过 IOMMU 翻译后访问主机物理内存；而 GPU 显存并不在主机的普通物理内存里，它挂在 PCIe 总线上，归属于另一台 PCIe 设备的 BAR（Base Address Register）空间。
 
-> [!note] 数字口径
-> 本文出现的带宽、时延与比例，除标注为「示例推算」的算例外，均只给出量级关系（同一数量级内成立），不作为验收指标。具体型号的 PCIe 通道数与网卡规格以对应厂商文档为准；实测必须以现场 `ib_write_bw`、`ib_send_lat`、`nvbandwidth` 的结果为准。凡涉及驱动版本、内核版本、组件默认值的表述，凡笔者未能核实的，一律写「以对应版本文档为准」。
+要让两块挂在 PCIe 总线上的外设跳过 CPU 直接互访，平台必须在三个层面上同时开绿灯：第一，PCIe 交换结构允许点对点转发而不被 ACS 拦截；第二，IOMMU 不把 P2P 事务强制重定向回主内存翻译；第三，双方驱动在 Linux 内核里建立起一套对端内存登记关系。
 
-这道除法还有一个推论：当网卡带宽远低于 PCIe 带宽时（譬如 100 Gb/s 网卡配 Gen5 平台），多走一趟 PCIe 只是让本来就空闲的链路多忙一点，收益主要体现在时延上而不是吞吐上；当网卡带宽逼近 PCIe 上限时（400 Gb/s 乃至更高配 PCIe Gen5/Gen6），多走一趟就是实打实的吞吐损失。这也是为什么同一套 GPUDirect RDMA 配置，在上一代集群里感觉不明显，换到新一代集群后突然成了必选项。
+在 NVIDIA 的传统驱动栈里，负责建立这套登记关系的是一个名叫 `nvidia-peermem` 的内核模块。它把 GPU 显存注册进 InfiniBand 子系统，让 `ibv_reg_mr` 收到显存地址时也能完成页表和物理地址绑定。
 
-## 第 2 章 最后一跳：两条完整路径的对照
+这套机制依赖内核提供 RDMA peer memory 支持或者通过 MLNX_OFED 等厂商栈补齐，网卡侧支持范围是 ConnectX-3 VPI 及更新的 Mellanox 型号，InfiniBand 和 RoCE 两种链路都适用。
 
-把两条路径完整地摊开，比任何定义都更能说明 GPUDirect RDMA 到底做了什么。笔者刻意把每一步的「搬运者」标出来，因为收益与代价都藏在搬运者是谁这件事上。
+当然，前面先立好一道算术除法，你才会明白省掉这一跳到底值多少钱。
 
-### 2.1 不使用 GPUDirect RDMA 的路径
+在现代平台上，PCIe Gen5 x16 的单向有效带宽大致落在 `50 GB/s` 量级，而一块 400 Gb/s 的 RDMA 网卡单向理论线速同样约为 `50 GB/s`，两者恰好处于同一个数量级。
 
-不使用这项技术时，一次跨节点发送要走六步。第一步，训练框架在某块显存里准备好待发的梯度或激活值，调用集合通信库的发送接口。第二步，库把数据从显存拷进一块预先分配并注册好的主机缓冲区——这块缓冲区必须是锁页内存，否则网卡无法对它发起 DMA；D2H（device to host）这段搬运由 GPU 的拷贝引擎执行，CPU 只负责发起与同步。第三步，网卡对这块主机缓冲区发起 DMA 读，把数据搬进网卡内部的发送队列，随后封装成报文送上链路。第四步，对端网卡收包，对端路径上的第二步与第三步在这里镜像出现：先 DMA 写进对端的锁页缓冲区，再由对端 GPU 的拷贝引擎做一次 H2D（host to device）搬进显存。
+**网卡与 PCIe 同量级时，每多走一趟总线耗时就会翻倍。**
 
-接收侧那一次拷贝常被忽略。讨论 GDR 收益时，人们习惯只数发送侧省了几次搬运，实际上一对收发都要各自省一次，端到端的 PCIe 流量是一来一回两个方向各两次。
+当然，如果你还在用上一代 100 Gb/s 网卡配 PCIe Gen5 平台，网卡速度远低于 PCIe 上限，多走一趟只是让空闲总线多忙了一会儿，GDR 的收益主要体现在时延上。可一旦迈入 400 Gb/s 乃至更高网卡时代，不开 GDR 就是白白扔掉一半吞吐。
+
+接下来，我们把不使用 GDR 和使用 GDR 这两条完整的数据路径并排画出来，你可以重点盯着每一步到底是谁在干活：
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
 flowchart LR
-  subgraph NOGDR["不使用 GPUDirect RDMA"]
-    A1["框架在显存中准备待发数据"] --> A2["GPU 拷贝引擎<br/>D2H 搬进锁页缓冲"]
-    A2 --> A3["网卡 DMA 读主机锁页缓冲"]
-    A3 --> A4["封装报文送入链路"]
-    A4 --> A5["对端网卡 DMA 写主机锁页缓冲"]
-    A5 --> A6["对端 GPU 拷贝引擎<br/>H2D 搬进显存"]
-  end
-  subgraph GDR["使用 GPUDirect RDMA"]
-    B1["框架在显存中准备待发数据"] --> B2["网卡直接对显存发起 P2P DMA 读"]
-    B2 --> B3["封装报文送入链路"]
-    B3 --> B4["对端网卡直接 P2P DMA 写显存"]
-  end
+    subgraph NOGDR["不使用 GPUDirect RDMA（六步老路）"]
+        A1["框架在显存中<br/>准备好待发张量"] --> A2["GPU 拷贝引擎<br/>D2H 搬入主机锁页缓冲"]
+        A2 --> A3["发送端网卡<br/>DMA 读主机锁页缓冲"]
+        A3 --> A4["封装报文<br/>经网络链路传输"]
+        A4 --> A5["接收端网卡<br/>DMA 写对端锁页缓冲"]
+        A5 --> A6["对端 GPU 拷贝引擎<br/>H2D 搬入对端显存"]
+    end
+    subgraph GDR["使用 GPUDirect RDMA（三步直达）"]
+        B1["框架在显存中<br/>准备好待发张量"] --> B2["发送端网卡<br/>P2P DMA 直读显存并发送"]
+        B2 --> B3["接收端网卡<br/>P2P DMA 直写对端显存"]
+    end
+
+    classDef bad fill:#44475a,stroke:#ffb86c,color:#f8f8f2
+    classDef wire fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef good fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+    class A1,A2,A3,A5,A6 bad
+    class A4 wire
+    class B1,B2,B3 good
 ```
 
-### 2.2 使用 GPUDirect RDMA 的路径
+图 1 未使用 GPUDirect RDMA 与启用 GPUDirect RDMA 的跨节点数据面路径对比
 
-使用 GDR 之后，同样的发送只剩三步：框架准备好数据，网卡对显存发起点对点 DMA 读，报文送上线；接收侧网卡把数据直接写进对端显存。中间那两次「搬进搬出主机缓冲区」与对应的两次额外 PCIe 穿越一并消失。
+如上图所示，很多同学讨论 GDR 收益时只盯着发送端数步骤，其实接收端也对称地省了一模一样的一趟搬运。
 
-需要强调的是，消失的并不是「注册」这件事。显存必须先被注册成 MR，注册会触发一次性的地址与页表建立，并且把显存钉住（pin）不让它被换出；这一步在第一次通信时开销明显，之后复用。很多人把**一次性注册**与「每条消息的拷贝」混作一谈，于是得出「GDR 也要注册所以没省什么」的错误结论——注册是每条连接付一次的成本，拷贝是每条消息付一次的成本，量级完全不同。
+在没有 GDR 的六步老路上，发送端要先用 GPU 拷贝引擎把张量从显存搬进一块预分配的锁页主机缓冲区（bounce buffer，简称 D2H），再让网卡 DMA 读走送上链路；到了接收端，网卡先 DMA 写进对端的锁页主机缓冲，再由对端 GPU 拷贝引擎搬回显存（H2D）。一来一回整整多了两次显存与主存之间的拷贝，以及两次额外 DMA。
 
-| 阶段 | 不用 GPUDirect RDMA | 用 GPUDirect RDMA | 谁在搬 |
-| :--- | :--- | :--- | :--- |
-| 准备 | 显存内就位 | 显存内就位 | 计算内核 |
-| 送出发起 | 显存到锁页缓冲，D2H | 无 | GPU 拷贝引擎（GDR 下不需要） |
-| 网卡取数 | 网卡 DMA 读主机缓冲 | 网卡 P2P DMA 读显存 | 网卡 |
-| 线上传输 | 报文经链路 | 报文经链路 | 网卡与交换网络 |
-| 接收落盘 | 网卡 DMA 写主机缓冲 | 网卡 P2P DMA 写显存 | 网卡 |
-| 接收交付 | 主机缓冲到显存，H2D | 无 | GPU 拷贝引擎（GDR 下不需要） |
-| 主机侧内存占用 | 每条通道一块锁页缓冲区 | 无需 bounce buffer | 主机 |
+而在启用 GDR 之后，中间那块主机锁页缓冲区被彻底从路径上摘掉了。发送端网卡直接对本地显存发起 P2P DMA 读并封装上线，对端网卡收包后直接 P2P DMA 写进对端显存。
 
-### 2.3 到底省掉了哪几条
+这里有一个很常见的认知误区需要立刻纠正：GDR 省掉的是「每条消息的搬运」，并没有省掉「内存注册」这件事。
 
-把这张表压成三条清单，就是本篇要交付的第一件东西。
+**注册是每条连接付一次的成本，拷贝是每条消息付一次的成本。**
 
-第一，省掉一次显存到主机内存的拷贝，以及接收侧对称的一次主机内存到显存的拷贝。这两次拷贝在旧路径上由 GPU 拷贝引擎执行，占用显存带宽与 PCIe 带宽，而且与真正的网络传输是串行关系——必须拷完才能发。
+显存依然需要提前被注册成 MR 并钉住（pin）物理页防止被迁移或换出。在工程实现里，训练框架和集合通信库一般会配合显存池在初始化或通信建链阶段复用已注册的显存块，避免在训练循环的每一步里频繁调用注册和注销接口，否则一次次的页表构建延迟也会反过来吞噬通信收益。
 
-第二，省掉一次主机内存到网卡的 DMA，以及接收侧对称的一次网卡到主机内存的 DMA。注意这一次不是「少搬了一遍数据」那么简单，它把整条路径上对主机内存的依赖也去掉了：没有 bounce buffer，就没有锁页内存的容量规划问题，也就没有大量通道各占一块缓冲区导致的内存压力。
+为了方便你建立量化体感，下面我们按 PCIe Gen5 x16 单向 `50 GB/s`、网卡线速 `400 Gb/s`（同样按 `50 GB/s`）、忽略协议头与流水重叠的条件做一组示例推算。注意以下数字仅为说明量级关系的示例推算，真实机型性能须以现场 `ib_write_bw`、`ib_send_lat` 与 `nvbandwidth` 实测为准：
 
-第三，省掉与上述搬运绑定的 CPU 参与。旧路径上每个网络通道都有一个代理线程负责「发起拷贝、等待拷贝完成、发起发送、回收完成事件」，这些动作本身不搬数据，但它们把线程钉在 CPU 上，并且引入了一次额外的同步点。需要如实说明的是，GDR 并不会让代理线程彻底消失——网络进度仍然要有人推进——省掉的是拷贝相关的发起与等待，不是全部 CPU 开销。
+- 对于一条 `256 MB` 的大消息，单趟 PCIe 传输耗时约 `5 ms`。不用 GDR 时发送侧 D2H 加网卡读要串行走两趟共约 `10 ms`，启用 GDR 后只走一趟约 `5 ms`；省下的 `5 ms` 还会随消息体积线性增长，到了 `1 GB` 消息时差值拉大到 `20 ms`。
+- 对于一条 `8 KB` 的小消息，线上真实传输只需要 `0.16 μs`，而一次拷贝发起、一次同步和一次完成事件处理的固定开销合起来往往达到数十微秒量级。旧路径等于给每条小消息硬生生多挂了两次固定成本，所以在细粒度并行训练或大量小消息推理通信里，GDR 省下的比例有时反而比大消息更显眼。
 
-反过来，有几件事 GDR 一件都没省：显存仍需注册、仍要被 IOMMU 映射、网卡仍受链路带宽约束、跨 NUMA 的拓扑惩罚依然存在。把这几条记住，后面排查「为什么开了 GDR 还是慢」时就不会往错误的方向使劲。
+除了 PCIe 带宽和延迟，GDR 还实打实省掉了主机内存占用（不必再为每条通信通道预留一块锁页 bounce buffer）。
 
-### 2.4 示例推算：时延与 CPU 占用
+同时它也大幅降低了代理线程的 CPU 负担。在旧路径上，每个网络通道的代理线程要反复执行「发起拷贝、等待 GPU 拷贝事件完成、投递网卡发送请求、回收完成队列事件」这一整套串行同步，一条通道占住一个核的量级并不罕见。
 
-下面这组数字全部是示例推算，假设 PCIe Gen5 x16 单向有效带宽 50 GB/s、网卡线速 400 Gb/s（单向同样按 50 GB/s 计）、忽略协议开销与流水重叠，目的是把量级关系摆出来，不代表任何具体机型。
+不过我也要把话说实在：GDR 并没有让主机 CPU 占用率归零。因为网络进度推进线程依然存在，显存依然要完成注册与 IOMMU 映射，网卡依然受限于物理链路速率，而跨 NUMA 的拓扑惩罚也依然分毫不减。
 
-对一个 256 MB 的消息，单次 PCIe 搬运耗时约 5 毫秒。旧路径上发送侧要搬两趟（D2H 一趟、网卡读一趟），约 10 毫秒；GDR 路径只搬一趟，约 5 毫秒。差值就是这一跳的价格，而且它随消息大小线性增长：1 GB 的消息上，差值约 20 毫秒。对高频的集合通信来说，这个差值会按通信轮次累加。
+认清了「GDR 到底省了什么、没省什么」，接下来我们就去直面它在实际部署中最让人头疼的一面。
 
-对小消息，算术的重心从带宽转到固定开销。一次 8 KB 的消息在 50 GB/s 的链路上只需要 0.16 微秒，而一次拷贝的发起、一次同步、一次完成事件的处理合起来在**数十微秒量级**；旧路径等于给每条消息额外挂上两次这样的固定成本。这就是为什么在大量小消息的推理场景或细粒度并行的训练场景里，GDR 的收益比例反而比大消息更夸张——它省掉的绝对值不大，但被省掉的那部分在总时间里占比很高。
+## GPUDirect RDMA 的六个前提：尤其是 ACS 与 IOMMU 的静默陷阱
 
-CPU 侧的口径要保守些。旧路径上每个通道的代理线程在拷贝与发送之间空转等待，一条通道占住一个核的量级并不罕见；改用 GDR 后线程依旧存在，但不再需要在两个 GPU 流之间做同步，空转时间显著下降。所以正确的说法是「CPU 占用下降一个可观的比例」，而不是「CPU 占用归零」。任何声称 GDR 能让主机 CPU 完全不参与网络的人，都没有仔细看过代理线程在做什么。
+如果 GPUDirect RDMA 配错了会直接启动报错、吐出一行红字告诉你哪里不对，那它其实一点都不可怕。
 
-## 第 3 章 六个前提：每条都有它的失效症状
+**GDR 缺前提时不报错，只会静默退回主机缓冲老路。**
 
-GDR 最让人难受的地方不是配置复杂，而是它失效时**不报错**。前提缺一条，路径就退回第 2 章开头那条六步老路，程序照跑、结果照对，只有带宽悄悄掉一半。所以这一章的组织方式不是「怎么开」，而是「缺了哪一条会看到什么」，并按可检查的顺序排。
+程序照跑、Loss 照降、监控指标一片祥和，唯独跨节点带宽悄悄掉了一半，这就是线上最隐蔽的性能刺客。
 
-### 3.1 六项前提一览
+为了让你在排障时不用像无头苍蝇一样乱撞，我把 GDR 成立的全部六项前提按「排查成本从低到高」排进了下面这张表里：
 
-| 编号 | 前提 | 原理 | 不满足时的症状 | 检查入口 |
+| 序号 | 前提条件 | 底层原理 | 不满足时的静默症状 | 检查入口 |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | 网卡与 GPU 在同一 PCIe 交换结构下，最好同一 Root Complex，最差同一 NUMA | P2P 事务在交换结构内转发，跨 NUMA 要走 CPU 间互联 | 日志里没有 GDRDMA，带宽掉到 PCIe 单跳水平以下 | `nvidia-smi topo -m` 看 NIC 行与 GPU 列 |
-| 2 | `nvidia-peermem` 已加载，或内核与驱动支持 DMA-BUF 路径 | 把 GPU 注册进 IB 子系统，让 MR 能指向显存 | `ibv_reg_mr` 对显存地址失败，或库静默回退到主机缓冲 | `lsmod` 查模块，`dmesg` 查加载失败原因 |
-| 3 | 显存以设备地址注册成 MR，而不是拿主机缓冲凑数 | 网卡 DMA 目标是显存物理页 | 数据能跑通但走的是 bounce buffer，CPU 占用高 | 代码路径与库日志，`cudaHostRegister` 无法注册显存 |
-| 4 | 驱动、CUDA、OFED 与内核版本组合满足要求 | peer memory 接口在内核与驱动之间是版本敏感的 | 模块加载报符号缺失，或注册成功但 DMA 报错 | 驱动 README 的兼容矩阵，模块 `modinfo` |
-| 5 | `nvidia-smi topo -m` 中 GPU 与网卡标记为 PIX、PXB、PHB、NODE 而非 SYS | SYS 表示要跨 NUMA 互联，P2P 事务要绕行 | 同上第 1 条，但根因在插槽与主板布线 | `nvidia-smi topo -mp` 看网卡与 GPU 的矩阵 |
-| 6 | PCIe ACS 未阻断 P2P，IOMMU 未做地址重定向 | ACS 强制把点对点事务重定向到上游，IOMMU 翻译模式同理 | 通信能跑，但时延与带宽同时劣化，甚至偶发挂起 | `lspci -vvv` 查 ACSCtl，`/proc/cmdline` 与 `dmesg` 查 IOMMU |
+| 1 | 网卡与 GPU 处于同一 PCIe 交换结构（最好同 Root Complex，最差同 NUMA） | P2P 事务就近在交换芯片内转发，跨 NUMA 须经 CPU 互联 | 日志无 `GDRDMA`，带宽跌破 PCIe 单跳水平 | `nvidia-smi topo -m` 看 NIC 行与 GPU 列 |
+| 2 | `nvidia-peermem` 模块已加载，或内核与开源驱动支持 DMA-BUF 路径 | 将 GPU 显存登记进 IB 子系统，让 MR 可指向显存 | `ibv_reg_mr` 失败或通信库静默回退主机缓冲 | `lsmod` 查模块，`dmesg` 查加载错误 |
+| 3 | 必须拿 GPU 设备地址直接注册成 MR，而非用主机缓冲凑数 | 网卡 P2P DMA 的目标物理页必须是显存页 | 业务照常跑通但走 bounce buffer，CPU 占用偏高 | 核查代码与库日志（禁用 `cudaHostRegister`） |
+| 4 | GPU 驱动、CUDA、OFED 与 Linux 内核版本组合满足兼容矩阵 | peer memory 内核接口对 ABI 版本高度敏感 | 模块加载报符号缺失，或注册成功但 DMA 报错 | 驱动 README 兼容表与 `modinfo` |
+| 5 | `nvidia-smi topo -m` 中 GPU 与网卡交叉格为 `PIX`/`PXB`/`PHB`/`NODE`，而非 `SYS` | `SYS` 代表必须跨越 CPU 间互联总线绕行 | 拓扑虽通但 P2P 性能大幅劣化甚至被阈值禁用 | `nvidia-smi topo -mp` 专项视图 |
+| 6 | PCIe ACS 未阻断 P2P 转发，且 IOMMU 未处于 `Translated` 重定向模式 | ACS 与地址翻译都会强迫 P2P 事务绕行 CPU 根复合体 | 无报错，时延与带宽同步劣化，偶发挂起 | `lspci -vvv` 查 `ACSCtl`，`/proc/cmdline` 与 `dmesg` |
 
-第 3 条值得多说一句。常见误解是「用 `cudaHostRegister` 把显存注册一下就行」，但那个 API 面向的是主机内存，作用是让已有的一块主机内存被钉住并可被设备访问；对显存地址调用它不会得到想要的效果。要让 MR 指向显存，必须用 `cudaMalloc` 一类接口拿到的设备指针直接注册；如果手里只有某个分配内部的指针，需要先用 `cuMemGetAddressRange` 之类的手段取回该分配的首地址与长度，再以整段注册，否则注册的地址范围与实际 DMA 的范围不一致，轻则失败，重则踩到相邻分配。
+这里要特别替第 3 条多补一句：不少工程师看到「注册内存」四个字，会顺手拿 `cudaHostRegister` 去处理显存地址。其实那个接口面向的是主机内存（作用是把已分配的主机页钉住供 GPU 访问），对显存根本起不到 GDR 效果。
 
-这六项按上面表的顺序检查的效率最高，因为它们的排查成本是递增的：前两项看软件栈，一条命令就能确认；中间两项看拓扑，要读懂矩阵；最后两项要动固件与内核参数，一旦改了要重启，还牵动整台机器的其他租户。把顺序反过来，就成了「先重启三次再去看模块在不在」。
+正确做法是直接拿 `cudaMalloc` 返回的设备指针去注册 MR。如果你手里握着的是显存池内部切出来的某个偏移子指针，还必须先用 `cuMemGetAddressRange` 取出整块分配的首地址与长度再整段注册，否则注册区间与真实 DMA 区间对不上，轻则失败，重则踩坏相邻张量。
+
+排查顺序之所以一定要按表里从 1 到 6 排列（软件栈 → 拓扑 → 固件参数），是因为前两项敲条命令两秒就能定案，而第 6 项动了 BIOS 或内核参数就得重启整台机器、甚至牵连同宿主机上的其他业务租户。
+
+把顺序画成决策树，你可以对照着一步步往下排除：
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
-flowchart TB
-  S["症状：跨节点通信慢，日志里没有 GDRDMA"] --> Q1{"模块或 DMA-BUF 路径是否就绪"}
-  Q1 -->|"否"| R1["先修软件栈：加载模块或改用 DMA-BUF"]
-  Q1 -->|"是"| Q2{"拓扑矩阵里网卡与 GPU 的标记"}
-  Q2 -->|"SYS"| R2["跨 NUMA，改插槽位置或调整网卡与卡的对应"]
-  Q2 -->|"PIX 或 PXB 或 PHB 或 NODE"| Q3{"桥上 ACS 是否开启"}
-  Q3 -->|"是"| R3["固件里关 IO 虚拟化，或按桥清 ACS 控制位"]
-  Q3 -->|"否"| Q4{"IOMMU 是否处于翻译模式"}
-  Q4 -->|"是"| R4["切到直通模式，避免 P2P 被重定向"]
-  Q4 -->|"否"| R5["查 MR 注册对象与 GDR 距离阈值"]
+flowchart TD
+    S["现象：跨节点通信慢<br/>NCCL 日志缺失 GDRDMA"] --> Q1{"nvidia-peermem 已加载<br/>或 DMA-BUF 路径就绪？"}
+    Q1 -->|"否"| F1["先修软件栈：modprobe 模块 /<br/>清理冲突旧模块 / 切 DMA-BUF"]
+    Q1 -->|"是"| Q2{"nvidia-smi topo -mp<br/>网卡与 GPU 交叉标记"}
+    Q2 -->|"SYS"| F2["跨 NUMA 布线硬伤：<br/>调整插槽或重绑 GPU-NIC 对应"]
+    Q2 -->|"PIX / PXB / PHB / NODE"| Q3{"PCIe 桥上 ACS<br/>是否呈 SrcValid+ ？"}
+    Q3 -->|"是"| F3["固件关 VT-d/ACS，或用上游<br/>pci=disable_acs_redir= / config_acs="]
+    Q3 -->|"否"| Q4{"IOMMU 默认域是否<br/>处于 Translated 模式？"}
+    Q4 -->|"是"| F4["裸金属切 iommu=pt 直通模式<br/>虚拟机保留 ACS 并依赖 ATS"]
+    Q4 -->|"否"| F5["检查显存 MR 注册方式<br/>与 NCCL_NET_GDR_LEVEL 阈值"]
+
+    classDef start fill:#44475a,stroke:#ffb86c,color:#f8f8f2
+    classDef dec fill:#44475a,stroke:#f1fa8c,color:#f8f8f2
+    classDef fix fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+    class S start
+    class Q1,Q2,Q3,Q4 dec
+    class F1,F2,F3,F4,F5 fix
 ```
 
-### 3.2 六条检查命令
+图 2 GPUDirect RDMA 静默退化的低成本优先排查决策树
+
+从上图中不难看出，我们只要按顺序跑完下面六条只读检查命令，五分钟内就能摸清一台新上架 GPU 节点的 GDR 家底：
 
 ```bash
-# 1. 模块是否加载：新老两代命名都查一遍
-lsmod | grep -E 'nvidia[-_]peermem|nv_peer_mem'
+# 1. 同时检查新老两代 peer memory 模块（nvidia-peermem 与社区版 nv_peer_mem 互斥）
+$ lsmod | grep -E 'nvidia[-_]peermem|nv_peer_mem'
+nvidia_peermem         16384  0
 
-# 2. 拓扑：NIC 行与 GPU 列的交叉格子才是 GDR 的距离
-nvidia-smi topo -m
-nvidia-smi topo -mp
+# 2. 查看 GPU 与 NIC 之间的 PCIe 拓扑距离（重点盯住 NIC 行与 GPU 列）
+$ nvidia-smi topo -mp
 
-# 3. GPU 之间的 P2P 能力（p 走 PCIe，n 走 NVLink）
-nvidia-smi topo -p2p p
+# 3. 检查 GPU 之间经 PCIe（p）的 P2P 互访能力
+$ nvidia-smi topo -p2p p
 
-# 4. ACS：出现 SrcValid+ 说明桥上可能开着 ACS
-sudo lspci -vvv | grep -A2 -i ACSCtl
+# 4. 检查 PCIe 交换桥上的 ACS 控制位（出现 SrcValid+ 说明可能阻断了 P2P）
+$ sudo lspci -vvv | grep -A2 -i ACSCtl
+        ACSCap: SrcValid+ TransBlk+ ReqRedir+ CmpltRedir+ UpstreamFwd+ EgressCtrl- DirectTrans-
+        ACSCtl: SrcValid+ TransBlk- ReqRedir+ CmpltRedir+ UpstreamFwd+ EgressCtrl- DirectTrans-
 
-# 5. IOMMU 模式：Default domain type 为 Translated 时 P2P 会被重定向
-cat /proc/cmdline
-dmesg | grep -i -E 'iommu|dmar|default domain'
+# 5. 检查 IOMMU 是否被设为 Translated 重定向模式
+$ cat /proc/cmdline
+$ dmesg | grep -i -E 'iommu|dmar|default domain'
+[    0.412380] iommu: Default domain type: Translated
 
-# 6. 模块到底为什么没起来
-dmesg | grep -i -E 'peermem|peer_mem'
-modinfo nvidia-peermem | head -20
+# 6. 若模块没起来，查看内核日志里的符号错误或冲突原因
+$ dmesg | grep -i -E 'peermem|peer_mem'
+$ modinfo nvidia-peermem | head -20
 ```
 
-这套命令的顺序有讲究：先确认软件栈（模块在不在），再确认拓扑（距离够不够），最后确认平台开关（ACS 与 IOMMU）。倒过来查的人容易在固件上折腾半天，最后发现只是模块没加载。
+这组命令的输出里，有三处细节特别值得你反复核对。
 
-### 3.3 拓扑标记怎么读
+第一处是软件栈分叉与模块互斥问题：第 2 条前提在今天的生产环境里其实已经分叉成了 `nvidia-peermem` 和 `DMA-BUF` 两条技术路线。
 
-`nvidia-smi topo -m` 输出的矩阵里，每一格描述的是两个设备之间那条 PCIe 路径穿过多少层。理解这几个标记，第 5 条前提才算真正可操作。
+走 `nvidia-peermem` 时一定要记住两件事：一是驱动或 CUDA 包安装通常只把 `.ko` 文件放进了磁盘，必须在每次开机时手动或通过系统服务执行 `modprobe nvidia-peermem` 才能真正生效；二是它与老一代社区版 `nv_peer_mem` 严格互斥，同一时间只能加载一个，历史镜像里如果残留了旧服务，就必须先停掉并卸载前者，否则新模块就会加载失败。
 
-| 标记 | 路径含义 | 对 GDR 的意义 |
-| :--- | :--- | :--- |
-| PIX | 最多经过一个 PCIe 交换芯片 | 最短路径，延迟最低，最理想 |
-| PXB | 经过多个 PCIe 交换芯片，但不经过 Host Bridge | 仍然可用，多跳带来少量额外延迟 |
-| PHB | 经过 PCIe Host Bridge，即穿过 CPU 的根复合体 | 流量要过 CPU，性能有折损但仍可能启用 GDR |
-| NODE | 同一 NUMA 节点内、跨不同 Host Bridge | 与 PHB 相近，视平台而定 |
-| SYS | 跨 NUMA 节点，经 CPU 间互联 | 最差路径，通常应避免在生产集群里出现 |
-| NV# | 由 NVLink 绑定形成的连接 | 与网卡无关，用于卡间；GDR 场景里只需确认网卡行 |
+而走 `DMA-BUF` 路线时则依赖较新 Linux 内核与开源 GPU 驱动（具体最低版本要求以对应发行说明为准），好处是走内核标准的跨设备缓冲区共享，无需再额外维护 `nvidia-peermem` 内核模块，NCCL 会自动探测启用。
 
-读这张表的关键动作是**看网卡所在的列**，而不是只看 GPU 与 GPU 之间的格子。很多人把 `nvidia-smi topo -m` 当成「卡间拓扑」工具，只在调张量并行时用；实际上同一张输出里 NIC0、NIC1 这些行的信息，才是判断 GDR 距离是否合格的依据。`-mp` 选项给出的是网卡与 GPU 的专门视图，比在大矩阵里找格子更省事。
+把这两条路线并排比一比，你会发现它们的故障模式也完全不一样：`nvidia-peermem` 的典型故障是「装了驱动但没开机 `modprobe`」或者「被历史残留的 `nv_peer_mem` 互斥顶掉」；而 `DMA-BUF` 的典型故障则是「内核或驱动版本差了一档导致 NCCL 探测不到接口，随后悄无声息退回主机缓冲路径」。
 
-还有一个容易踩的坑：一台机器上八张卡与两块网卡都「在同一台机器里」，但这不代表它们在同一交换结构下。8 卡机器常见两种布线，一种是两颗 CPU 各挂四张卡与一块网卡，另一种是全部卡与两块网卡都挂在同一组 PCIe Switch 下；前者的跨组通信会看到 SYS 或 PHB，后者的绝大多数格子是 PIX。这个差别不体现在任何一份「机型规格」里，只体现在 `topo -m` 的输出里，而它直接决定 rail 绑定与网卡选择该怎么写。
+第二处是 `nvidia-smi topo -m` 的拓扑标记读法。很多工程师平时只拿它看 GPU 与 GPU 之间的 `NV#` 连接，其实查 GDR 时眼睛应该死死盯住 `NIC0`、`NIC1` 所在的行和列：
 
-### 3.4 ACS 与 IOMMU：最隐蔽的一条
+```text
+# 示例输出：读 GDR 拓扑一定要看 NIC0 / NIC1 与 GPU0..GPU3 的交叉格
+        GPU0    GPU1    GPU2    GPU3    NIC0    NIC1    CPU Affinity    NUMA Affinity
+GPU0     X      NV12    NV12    NV12    PIX     SYS     0-31            0
+GPU1    NV12     X      NV12    NV12    PIX     SYS     0-31            0
+GPU2    NV12    NV12     X      NV12    SYS     PIX     32-63           1
+GPU3    NV12    NV12    NV12     X      SYS     PIX     32-63           1
+```
 
-PCIe ACS（Access Control Services）是 PCIe 2.0 引入的一组能力，本意是让上游设备能够控制下游设备之间的点对点转发是否被允许。对虚拟化与多租户来说这是隔离手段，对 GDR 来说它是拦路虎：一旦交换芯片启用了 ACS，GPU 与网卡之间的 P2P 事务会被**强制重定向**到上游，绕行 CPU 根复合体，日志里看不到任何错误，只有性能掉下来。NVIDIA 自己的排障文档把这条写得很清楚：IO 虚拟化（VT-d 或 IOMMU）会干扰 GPU Direct，把所有点对点流量重定向到 CPU 根复合体，导致性能显著下降甚至挂起。
+上面这段示意输出里，各标记的含义直接决定了 P2P 路径有多近：`PIX` 表示最多只过一个 PCIe 交换芯片（路径最短、最理想），`PXB` 表示经多个交换芯片但不经 Host Bridge，`PHB` 表示穿过了 CPU 的 Host Bridge（性能有折损但通常仍可启用 GDR），`NODE` 表示同 NUMA 内跨不同 Host Bridge，而一旦出现 `SYS`，就意味着必须跨越 CPU 间互联总线。
 
-判断与处置有三条路径，优先级从高到低：
+同一款「八卡双网口」的服务器，主板内部布线可能是「每颗 CPU 各挂四卡一网卡」，也可能是「全部卡和网卡挂在同一组 PCIe Switch 下」。这个差别压根不体现在采购规格表里，只有 `topo -mp` 不会骗你。
 
-| 手段 | 适用场景 | 生效方式 | 是否持久 | 副作用 |
-| :--- | :--- | :--- | :--- | :--- |
-| 固件里关闭 IO 虚拟化或 ACS | 裸金属、纯训练集群 | 重启生效 | 持久 | 失去 VM 直通与部分隔离能力 |
-| 内核参数调整 ACS 与 IOMMU 行为 | 固件不提供开关，或需要细粒度控制 | 启动参数生效 | 持久 | 参数名与语义随内核版本变化 |
-| 运行时用 `setpci` 清 ACS 控制位 | 特定交换芯片（如 Broadcom PLX） | 立即生效 | 每次重启都要重做 | 影响同桥下所有设备的隔离 |
+顺带提一句第 3 条检查命令 `nvidia-smi topo -p2p p`，它打印的是任意两张 GPU 之间走 PCIe（`p`）直接互访的状态矩阵（如果是查 NVLink 就把参数换成 `n`）。如果矩阵里出现 `CNS`（芯片组不支持）或 `NS`（系统不支持）而不是 `OK`，那在怀疑网卡和 NCCL 之前就得先回去查主板 BIOS 里的 PCIe P2P 选项和交换芯片策略。
 
-判据可以这样定：如果这台机器只跑训练、不开虚拟机，最省事的是在固件里直接关掉 VT-d 或对应的 ACS 开关，一次配置永久生效，运维负担为零。如果需要保留 SR-IOV 或虚机能力（IOMMU 必须开着才能做设备直通），那么只能在 IOMMU 保持开启的前提下让 P2P 走直通路径，这就需要动内核参数。上游内核提供 `pci=disable_acs_redir=` 与较新的 `pci=config_acs=` 两个参数，前者清掉重定向相关的几个标志位，后者允许按设备指定 ACS 标志组合；后者进入上游文档的时间较晚，各发行版回移情况不一，写进生产机之前必须对着自己的内核文档确认。至于在社区里流传很广的 `pcie_acs_override=downstream,multifunction`，它是发行版额外打的补丁（Fedora、Arch 系等常见），上游主线并没有这个参数，补丁作者当年就明确表示不预期它会被合入；把它当成通用手段写进标准镜像，换一个内核就失效。
+第三处，也是整个 GPUDirect RDMA 里最隐蔽、最容易让人栽跟头的深坑，就是第 4、5 条查出来的 PCIe ACS 与 IOMMU 陷阱。
 
-对 Broadcom PLX 这类交换芯片，官方给的做法是在系统里直接用 `setpci` 清控制位：先 `lspci | grep PLX` 找到桥的 BDF，再对每个桥执行 `setpci -s <BDF> ECAP_ACS+0x6.w=0000`。这条命令的危险之处在于它不区分设备，脚本里顺手写成遍历所有 BDF 的形式，就把整台机器的 ACS 全清了，同桥下不同租户的 DMA 隔离随之消失。在共享集群上这么干之前，先想清楚隔离是不是一项可以放弃的东西。
+PCIe ACS（Access Control Services）是 PCIe 2.0 引入的隔离能力，原本的初衷很正当：防止同一个交换芯片下面的某个设备绕开上游直接向邻居设备发起未受控的 P2P 事务，在虚拟化和多租户场景下用来保障 DMA 隔离。
 
-IOMMU 侧还有一个独立的问题：即使在裸金属上，把 IOMMU 置于翻译（Translated）模式也会让 P2P 事务经过页表翻译，代价与 ACS 重定向类似。检查方式是看 `dmesg` 里有没有 `Default domain type: Translated` 这样的行。常见的处置是把 IOMMU 切到直通模式（`iommu=pt` 一类参数），既保留 IOMMU 的存在（某些平台与 SR-IOV 需要），又不做翻译。而在虚拟机里，结论正好相反：NVIDIA 文档明确写了虚拟机需要 ACS 才能正常工作，关闭 ACS 不是选项，虚拟化场景下提升性能要靠网卡侧开启 ATS（Address Translation Services）。
+可是放进 GDR 的语境里，它直接变成了拦路虎。只要输出里的 `ACSCtl` 打开了 `SrcValid+` 和 `ReqRedir+` 等重定向位，GPU 与网卡之间的点对点事务就会被硬件强制拐回上游的 CPU 根复合体。日志里连一条 Warning 都不会打，轻则带宽腰斩，重则在高并发下偶发挂起。
 
-### 3.5 `nvidia-peermem` 与 DMA-BUF 是两条路
+在工程上，关闭或绕开 ACS 有三条处置路径，我按优先级从高到低排给你看：
 
-第 2 条前提在实践中已经分叉成两条技术路线，混着用会互相打架。
+1. 第一优先级是直接进服务器 BIOS/UEFI 固件关闭 IO 虚拟化（VT-d）或 ACS 开关：只要这台机器是纯裸金属训练节点、完全不跑虚拟机和设备直通，这是最干净、重启后永久生效且零运维负担的方案。
+2. 第二优先级是通过上游 Linux 内核启动参数精细控制：如果节点必须保留 IOMMU（比如需要支持 SR-IOV），那么上游 Linux 主线内核提供的是 `pci=disable_acs_redir=`（清除重定向相关标志位）和较晚进入主线文档的 `pci=config_acs=`（按设备指定 ACS 标志位组合）；由于后者进入主线较晚、各发行版回移情况不一，写入生产启动参数前必须对照你当前内核的 `kernel-parameters.html` 文档确认是否支持。
+3. 第三优先级是运行时用 `setpci` 临时清控制位：针对 Broadcom PLX 这类交换芯片，官方文档给出的做法是先用 `lspci | grep PLX` 找出交换桥的 BDF，再执行 `setpci -s <BDF> ECAP_ACS+0x6.w=0000` 把对应桥的 ACS 控制寄存器清零。不过这种方式每次重启都会失效，而且绝不能在脚本里图省事遍历全机所有 BDF 一键清零——那会把同一座桥下所有设备的 DMA 隔离全部扒光。
 
-| 维度 | `nvidia-peermem` | DMA-BUF |
-| :--- | :--- | :--- |
-| 机制 | 把 GPU 注册进 IB 子系统，MR 可指向显存 | 内核标准的跨设备缓冲区共享，NCCL 自动探测启用 |
-| 依赖 | 内核的 RDMA peer memory 支持或 MLNX_OFED，NVIDIA 专有驱动 | 较新的内核加开源 GPU 驱动，版本要求以对应文档为准 |
-| 加载 | 每次开机 `modprobe nvidia-peermem`，不自带持久化 | 无需额外模块 |
-| 与旧模块的关系 | 与社区版 `nv_peer_mem` 互斥，同一时间只能加载一个 | 不涉及 |
-| 典型故障 | 模块没加载、被旧模块顶掉、开机没自动加载 | 内核或驱动版本不满足，探测不到 |
+```bash
+# 示例命令：仅针对目标 Broadcom PLX 交换桥临时清除 ACS 控制位（重启后失效）
+$ lspci | grep -i PLX
+0000:17:00.0 PCI bridge: PLX Technology, Inc. PEX 88096 PCIe Gen 4 Switch
+$ sudo setpci -s 0000:17:00.0 ECAP_ACS+0x6.w=0000
+```
 
-关于互斥这一条，官方文档特意提醒：如果机器上装过社区版的 `nv_peer_mem`，要使用 `nvidia-peermem` 就必须先停掉前者的服务并确认模块已卸载，两者**互斥**，只能二选一，否则后加载的那个会失败。这类残留多半来自历史镜像——老集群的镜像里装了 GPU Direct 相关的包，新集群换了驱动栈却没清理，问题就表现为「按文档装完了但 `lsmod` 里没有」。
+上面 `ECAP_ACS+0x6.w` 对应的正是 PCIe 扩展能力结构里 ACS 控制寄存器的 16 位值，写成 `0000` 会直接把该桥上的 `SrcValid`、`ReqRedir` 和 `CmpltRedir` 等拦截位一并清掉，在共享宿主机上执行前务必先想清楚是否能放弃同桥设备的隔离边界。
 
-至于「装了模块就自动生效」这个想法，NVIDIA 的 NCCL 排障文档给了反例：模块随 CUDA 驱动一起提供，但必须在每个节点启动时手动 `modprobe`，或者由系统把它做成开机加载。这句话点出了一个重要的运维事实：模块的安装与模块的加载是两件事，而 GDR 要的是后者。
+无论你最终走的是 BIOS 关闭、内核参数调整还是 `setpci` 临时清位，变更重启之后都一定要重新执行 `sudo lspci -vvv | grep -A2 -i ACSCtl` 逐桥复核。只要输出从 `SrcValid+` 变成 `SrcValid-` 且 `ReqRedir-`、`CmpltRedir-` 同步关闭，才算真正把 P2P 转发路径释放出来了，光改配置文件而不核验寄存器状态是最常见的半拉子交付。
 
-## 第 4 章 SR-IOV：一张网卡怎么被切成多份
+> [!warning] 陷阱提示：不要把 `pcie_acs_override` 当作通用生产方案
+> 在社区论坛和各种调优博客里，流传最广的绕过参数往往是 `pcie_acs_override=downstream,multifunction`。需要明确的是，**`pcie_acs_override` 是发行版补丁，并没有合并进上游主线 Linux 内核。** 它常见于 Fedora、Arch 系等发行版的定制内核中，补丁作者当年就明确表达过不预期它会被合入上游主线。如果你把它写进标准化生产镜像模板，只要下次升级或者切换到了不含该补丁的内核，这个参数就会安静地彻底失效，ACS 重新默默打开、GDR 再次静默退化。
 
-前面三章讨论的是单机内的路径问题，接下来要解决的是「多租户」带来的新约束：一块物理网卡怎么同时服务多个 Pod，而且每个 Pod 都要能直接做 RDMA。
+与此同时，IOMMU 侧还有一条独立的坑。哪怕 ACS 已经关了，如果内核启动日志里打印着 `Default domain type: Translated`，P2P 事务依然会被拉进页表翻译流程付出额外开销。对于裸金属节点，常见做法是在启动参数里加上 `iommu=pt` 切到直通模式（Passthrough），既保住 IOMMU 对特定平台和 SR-IOV 的兼容，又不拦截正常 DMA 翻译。
 
-### 4.1 PF 与 VF 的机制
+反过来，在虚拟机环境里结论恰恰掉了个个儿：NVIDIA 官方排障文档明确指出，虚拟机必须依赖 ACS 才能正常工作，在 VM 里关掉 ACS 不是可选项；如果要在虚拟化环境里压榨 P2P 性能，靠的是网卡侧开启 ATS（Address Translation Services）来缓解地址翻译开销。
 
-SR-IOV（Single Root I/O Virtualization）把一个物理功能（Physical Function，PF）虚拟成若干个虚拟功能（Virtual Function，VF）。PF 是完整功能的设备，掌管配置、邮箱与管理；VF 是轻量级的 PCI 功能，有自己的配置空间与 BAR，有自己的收发队列，但没有独立的管理能力，配置要走 PF 提供的邮箱通道。对上层来说，每个 VF 都是一个可以独立绑定驱动的 PCI 设备——绑到 `mlx5_core` 就是一个能收发报文的网口，绑到 `vfio-pci` 就是一块可以整块塞进虚拟机或容器的设备。
+## SR-IOV 切分网卡与 Kubernetes 编排：PF、VF、设备插件与 Multus
 
-这个设计的好处是数据面完全绕开软件交换机：报文从 VF 的队列直接进出硬件，不需要 veth 对、不需要 bridge、不需要 iptables。代价是资源的刚性：VF 数量在创建时就固定，一个 VF 被占用后不能被「部分」共享，容器退出前它也回不来。
+解决完单机里的显存直通路径，一旦我们要把这套能力搬进多租户的 Kubernetes 集群，新的矛盾立刻就冒出来了：物理服务器通常只有有限的几块高速网卡，却要同时服务多个相互隔离的 Pod，每个 Pod 还都想不走宿主机内核直接跑 RDMA。
+
+这正是 SR-IOV（Single Root I/O Virtualization，单根 I/O 虚拟化）登场的舞台。
+
+SR-IOV 的设计非常干净：它在硬件层面把一张物理网卡的物理功能（Physical Function，PF）虚拟切分成若干个虚拟功能（Virtual Function，VF）。
+
+其中 PF 是一个功能完整的 PCIe 设备，掌管全局配置、邮箱通道和设备管理；而每个 VF 都是一个轻量级的 PCIe 功能，拥有自己独立的配置空间、BAR 空间和收发硬件队列，唯一没有的就是全局管理权（需要经由 PF 提供的邮箱通道间接协商）。
+
+对于 Linux 内核来说，每个切出来的 VF 都是一块独立的 PCI 设备。如果把它绑给 `mlx5_core` 驱动，它就会长成一个能收发报文的独立网卡接口和 RDMA 字符设备；如果把它绑给 `vfio-pci` 驱动，它就可以整块直通塞给虚拟机或者用户态驱动框架。
+
+在底层 sysfs 目录里，切出 VF 的物理容量由网卡固件提前暴露在 `sriov_totalvfs` 里，写入 `sriov_numvfs` 后内核就会按数量枚举出各自带有独立 PCI BDF 地址的 VF。
+
+你可以用下面两条只读检查直接看到物理网卡当前支持和已切出的 VF 数量，它对应的正是后面 Kubernetes 策略对象在底层真正驱动的内核接口：
+
+```bash
+# 示例检查：查看物理网口 ens1f0 的固件 VF 上限与当前已启用数量
+$ cat /sys/class/net/ens1f0/device/sriov_totalvfs
+64
+$ cat /sys/class/net/ens1f0/device/sriov_numvfs
+8
+```
+
+可以看到，上面这台网卡硬件上最多允许切出 `64` 个 VF，当前策略只启用了 `8` 个。每个 VF 都有独立的 PCIe 配置空间，宿主机上还能通过 `lspci` 一一查到它们各自的 BDF 地址，这也正是 SR-IOV 能够把硬件队列按槽位准确分给不同 Pod 的物理依据。
+
+数据面绕开 `veth pair`、`bridge` 和 `iptables` 直接进出 VF 硬件队列的威力，你可以回头对照 [[云原生/容器运行时与镜像原理/05 单机容器网络——Network Namespace、veth pair 与 Linux 网桥数据面|单机容器网络]] 感受一下中间少了多少层软件转发。当然，代价是资源的刚性——VF 总数在策略里提前切死，一个 VF 分给某个 Pod 后在它退出前无法被部分共享。
+
+不过，Kubernetes 本身压根不认识什么叫 PF、VF 或者 RDMA，它只认识 `resources.requests` 里的扩展资源（Extended Resource）。要把硬件 VF 变成调度器能算账的对象，需要 SR-IOV 设备插件与 Multus 元插件两方配合：
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
 flowchart TB
-  subgraph HOSTNODE["宿主机网络命名空间"]
-    PFD["PF 物理功能<br/>管理面与邮箱"]
-    PFD --> VF0["VF0"]
-    PFD --> VF1["VF1"]
-    PFD --> VF2["VF2"]
-    DP["SR-IOV 设备插件"] -->|"发现 VF 并上报扩展资源"| APIS["kube-apiserver"]
-    DP --- VF0
-  end
-  subgraph PODNS["Pod 网络命名空间"]
-    ETH0["eth0 集群网络"]
-    ETH1["net1 直通 VF"]
-  end
-  VF0 -->|"随 Pod 创建迁入"| ETH1
-  MUL["Multus"] -->|"按注解注入第二块网卡"| ETH1
-  SCD["kube-scheduler"] -->|"按上报数量匹配 Pod 请求"| APIS
+    subgraph NODE["宿主机网络命名空间"]
+        PF["PF 物理功能<br/>mlx5 驱动 + 管理邮箱"]
+        PF --> VF0["VF0<br/>独立硬件队列"]
+        PF --> VF1["VF1<br/>独立硬件队列"]
+        PF --> VF2["VF2<br/>独立硬件队列"]
+        DP["SR-IOV Network Device Plugin"] -->|"发现 VF 并上报扩展资源"| APIS["kube-apiserver"]
+        DP --- VF0
+    end
+    subgraph POD["目标训练 Pod 网络命名空间"]
+        ETH0["eth0<br/>默认集群 CNI 网络"]
+        NET1["net1<br/>直通 VF0 + 对应 uverbs"]
+    end
+    SCHED["kube-scheduler"] -->|"按扩展资源余量匹配节点"| APIS
+    MULTUS["Multus CNI 元插件"] -->|"读取 Pod 注解注入第二网卡"| NET1
+    VF0 -->|"随 Pod 创建迁入"| NET1
+
+    classDef hw fill:#44475a,stroke:#ff79c6,color:#f8f8f2
+    classDef k8s fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef pod fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+    class PF,VF0,VF1,VF2 hw
+    class DP,APIS,SCHED,MULTUS k8s
+    class ETH0,NET1 pod
 ```
 
-### 4.2 VF 在 Kubernetes 里怎么被调度
+图 3 SR-IOV VF 通过设备插件上报调度并经 Multus 注入 Pod 网络命名空间的协作链路
 
-Kubernetes 本身不认识 SR-IOV，它只认识扩展资源（Extended Resource）。把 VF 变成可调度资源的是 SR-IOV Network Device Plugin：它在每个节点上发现 VF，按配置把其中一部分归入某个资源池，然后向 kubelet 上报一个形如 `<前缀>/<资源名>` 的资源名与可用数量。此后 Pod 只要在 `resources.requests` 里写这个名字，调度器就会按数量匹配节点，kubelet 在准入时把对应 VF 分配给该 Pod。
+如上图所示，整套链路拆成控制面和数据面两步完成。先由设备插件在节点上扫描可用的 VF、按配置归入资源池并向 kubelet 上报一个 `<前缀>/<资源名>` 的扩展资源计数，供 `kube-scheduler` 匹配 Pod 的 `limits` 请求；再由 Multus CNI 在容器沙箱创建时读取 Pod 注解，替它把默认集群网络 `eth0` 之外的第二块网卡（直通的 `VF0`）塞进同一个 Network Namespace 里。
 
-资源名的前缀与名字都不是固定的。上游设备插件的配置里有一个 `resourcePrefix` 字段（常见写法是 `nvidia.com` 或厂商域名），资源名可以任意取，例如 `sriov`、`mlnxNics`；OpenShift 的 SR-IOV Network Operator 走的是另一套写法，通过 `SriovNetworkNodePolicy` 声明 `resourceName`，上报时带上自己的前缀。所以看到一个集群里资源名长得不一样，不必怀疑人生，那是两套封装方式的差异。真正要核对的是：Pod 请求的资源名与节点上实际上报的资源名**逐字一致**。
+这里有一个在跨团队排查时特别容易混淆的细节：资源名的前缀并不是死板的。上游社区版 SR-IOV Network Device Plugin 允许在配置里自定义 `resourcePrefix`（常见的是 `nvidia.com` 或厂商域名，资源名可叫 `sriov` 或 `mlnxNics`），而 OpenShift 生态里的 SR-IOV Network Operator 则通过声明 `SriovNetworkNodePolicy` 对象来管理切分并带上自己的默认前缀。
 
-`SriovNetworkNodePolicy` 里有几个字段对 RDMA 场景是决定性的：
+**Pod 请求的扩展资源名必须与节点上报的名称逐字一致。**
 
-| 字段 | 作用 | 设错会怎样 |
-| :--- | :--- | :--- |
-| `resourceName` | 资源池名字，与 Pod 请求的资源名对应 | 名字不一致，Pod 一直 Pending 报资源不足 |
-| `deviceType` | `netdevice` 或 `vfio-pci` | 选 `vfio-pci` 时 Pod 里没有常规网口，RDMA 不可用 |
-| `isRdma` | 是否让 VF 具备 RDMA 能力 | 未开启时 VF 只是普通网口，容器内看不到对应 uverbs 设备 |
-| `numVfs` | 该 PF 上创建的 VF 数量 | 少于并发需求时，后来的 Pod 无处可落 |
-| `linkType` | `eth` 或 `IB` | 与链路上实际的链路层不一致时，设备无法参与通信 |
-| `nicSelector` | 选择哪些 PF（按厂商、设备 ID、PCI 地址、网口名） | 选错物理口，Pod 落在错误的网络上 |
+下面是一份典型的 `SriovNetworkNodePolicy` 声明片段（具体 `apiVersion` 与前缀请以你的集群 Operator 版本为准）：
 
-`isRdma` 与 `deviceType` 必须配套：要让容器内既能用 socket 又能用 RDMA，设备必须以 `netdevice` 形态进入容器的网络命名空间，同时 `isRdma` 打开，这样 VF 才会同时暴露网口与 RDMA 字符设备。只要其中一项不合，症状都是「Pod 起来了、网也通了、但 RDMA 用不了」，而这类症状极容易被误判成上层库的问题。
+```yaml
+apiVersion: sriovnetwork.openshift.io/v1
+kind: SriovNetworkNodePolicy
+metadata:
+  name: rdma-vf-policy
+  namespace: openshift-sriov-network-operator
+spec:
+  nodeSelector:
+    feature.node.kubernetes.io/pci-15b3.present: "true"
+  resourceName: rdma_vf
+  deviceType: netdevice
+  isRdma: true
+  numVfs: 8
+  linkType: eth
+  nicSelector:
+    vendor: "15b3"
+    pfNames: ["ens1f0"]
+```
 
-### 4.3 Multus 与多网卡注入
+读懂这段 YAML 时，最好把六个关键字段的失效后果一次记齐：
 
-Pod 默认只有一块由集群 CNI 分配的网卡。要再加一块直通 VF，需要 Multus 这样的「元插件」：它读 Pod 注解，按注解里列出的网络依次调用对应的 CNI，把多块网卡塞进同一个网络命名空间。声明方式是注解 `k8s.v1.cni.cncf.io/networks`，值可以是逗号分隔的网络名，也可以是 JSON 形式以指定接口名、命名空间与 IP 请求。
+- `resourceName` 定义资源池名字，只要和 Pod YAML 差一个字符，Pod 就会一直卡在 `Pending` 并报资源不足。
+- `deviceType` 必须选 `netdevice`；如果误填成 `vfio-pci`，容器里根本不会出现常规网口，基于网口 GID 的 RDMA 通信直接瘫痪。
+- `isRdma: true` 必须打开；否则切出来的 VF 只是块普通虚拟以太网卡，容器里看不到对应的 `/dev/infiniband/uverbs*` 字符设备。
+- `numVfs` 决定了该 PF 上切分出的 VF 数量；少于并发需求时后来的 Pod 无处可落，大于硬件上限则策略报错或部分生效。
+- `linkType` 必须与物理链路的真实协议层严丝合缝（RoCEv2 选 `eth`，原生 InfiniBand 选 `IB`），填反则设备无法参与通信。
+- `nicSelector` 按厂商 ID（如 Mellanox 的 `"15b3"`）、设备 ID、PCI 地址或 PF 网口名圈定物理口，选错就会把 Pod 挂到错误的网络平面上。
 
-Multus 注入完成后，Pod 的 `k8s.v1.cni.cncf.io/network-status` 注解会记录每块网卡的实际状态：接口名、分配的 IP、所用的 CNI、所在网络。这个注解是排障时**第一个该看的地方**——它比 `kubectl describe pod` 里的任何其他信息都更直接地告诉你「第二块网卡到底在不在」。
+只要 `deviceType`、`isRdma` 和 `linkType` 里有一个字段填歪，症状往往都是「Pod 顺利启动、网络也能 ping 通，但 RDMA 压根用不了」，极其容易让人误判成 NCCL 或应用代码出了 Bug。
 
-### 4.4 四种网络形态的差别
+接下来看 Pod 侧的 Multus 注解，这里涉及两个长得很像但作用截然不同的注解键。`k8s.v1.cni.cncf.io/networks` 是你写给 Multus 看的「申请单」（可以用逗号分隔的网络名让插件自动命名接口，也可以用 JSON 数组显式指定 `net1` 接口名和静态 IP 请求）；而 `k8s.v1.cni.cncf.io/network-status` 则是 Multus 执行完之后回写到 Pod Metadata 上的「体检回执」。
 
-| 维度 | Host Network | SR-IOV VF 直通 | Macvlan 加共享 RDMA | 普通 CNI（Overlay 或 Underlay） |
+如果你在老仓库里见过逗号分隔的简化写法，它和 JSON 写法其实只是表达粒度不同：逗号写法（例如 `k8s.v1.cni.cncf.io/networks: sriov-rdma-net`）省事，接口名由 Multus 按 `net1`、`net2` 顺序自动分配；一旦训练框架或监控脚本需要严格固定网卡名或者静态 IP，就必须换成 JSON 数组写法，免得多挂一张网卡时顺序漂移。
+
+**排查多网卡 Pod 时，应最先查看 `network-status` 注解里的实际状态。**
+
+```text
+# 示例片段：kubectl get pod trainer-0 -o jsonpath='{.metadata.annotations.k8s\.v1\.cni\.cncf\.io/network-status}'
+[
+  {"name": "cbr0", "interface": "eth0", "ips": ["10.244.1.12"], "default": true},
+  {"name": "default/sriov-rdma-net", "interface": "net1", "ips": ["192.168.100.12"], "device-info": {"type": "pci", "pci": {"pci-address": "0000:81:00.2"}}}
+]
+```
+
+每次排查「为什么容器里找不到第二块网卡」或者「怎么确认挂进来的真是 VF 而不是普通虚拟网桥」，我第一个看的地方永远就是 `network-status` 注解里的这几行 JSON。你可以直接核对 `interface` 名字、分配的 IP 以及底层 `pci-address` 有没有精准落到预期的物理 VF 上，这比盲翻 `kubectl describe pod` 管用得多。关于默认集群 CNI 和 Multus 元插件的完整调用时机，你还可以延伸参考 [[云原生/Kubernetes核心原理与架构/15 Kubernetes 网络模型与 CNI 跨主机通信——从 Flannel、Calico 到 Cilium eBPF|Kubernetes 网络模型与 CNI]]。
+
+## 容器里跑 RDMA 的三条路径：隔离、性能与运维复杂度怎么选
+
+弄明白了 SR-IOV 切分之后，我们把视野稍微拉开一点。你会发现在 Kubernetes 生产集群里，把 RDMA 交给 Pod 其实有三条主流路径：Host Network、SR-IOV VF 直通，以及 Macvlan 加共享 RDMA 设备。
+
+这三条路径到底该怎么选？我们先用一张表把它们（顺便加上只走普通业务流量的常规 CNI）放在同一个坐标系里对比清楚：
+
+| 对比维度 | Host Network | SR-IOV VF 直通 | Macvlan + 共享 RDMA 设备 | 普通 CNI（Overlay/Underlay） |
 | :--- | :--- | :--- | :--- | :--- |
-| 数据面是否过内核 | 是（与宿主机共享协议栈） | 否，报文直接进出硬件队列 | 否（RDMA 路径），普通流量仍走内核 | 是，且多一层封装或路由 |
-| 容器内能否直接用 RDMA | 能，看到宿主机的全部 RDMA 设备 | 能，看到本 VF 的设备 | 能但需参数对齐，设备属于宿主机命名空间 | 不能，除非额外注入设备 |
-| 隔离强度 | 最弱，与宿主机同命名空间 | 最强，设备的队列与 BAR 独占 | 中等，RDMA 设备被多 Pod 共享 | 网络策略层面隔离，设备层面无隔离 |
-| 单节点可分配数量 | 不受限（本质是共享） | 受 VF 数量限制 | 受共享设备数量上限限制 | 不受限 |
-| 运维复杂度 | 最低 | 高，需要设备插件与网络策略 | 中，需要理解命名空间与 GID 的对应 | 最低 |
-| 典型适用 | 训练节点整机独占、临时排障 | 多租户训练、需要强隔离的推理 | 共享网卡的轻量场景 | 普通业务流量，不承载 RDMA |
+| 数据面是否绕开内核 | 共享宿主机栈，RDMA 绕内核 | 是，报文直进直出 VF 硬件队列 | RDMA 路径绕内核，普通流量仍走内核 | 否，且往往多一层隧道封装或路由 |
+| 容器内 RDMA 可见性 | 看到宿主机全部 RDMA 设备 | 仅看到分配给本 Pod 的 VF 设备 | 看到共享进来的宿主机 RDMA 设备 | 不可见，除非额外注入设备 |
+| 多租户隔离强度 | 最弱（共享端口空间与路由表） | 最强（BAR 与收发队列硬件独占） | 中等（接口独立，但设备与上下文共享） | 网络策略级隔离，无硬件设备隔离 |
+| 单节点可分配数量 | 无硬件限制（本质共享） | 刚性受限于 PF 上切出的 `numVfs` | 受共享插件 `rdmaHcaMax` 配额上限限制 | 无硬件队列限制 |
+| 运维复杂度 | 最低 | 最高（需设备插件、策略对象与 VF 规划） | 中等（须处理命名空间与 GID 对应关系） | 最低 |
+| 典型适用场景 | 整机独占型大模型训练、临时排障 | 多租户训练、要求强隔离的高吞吐推理 | 不愿切 VF 的轻量共享 RDMA 场景 | 常规微服务流量，不承载 RDMA |
 
-## 第 5 章 容器里的三条路径
+看完对比表，我们再钻进每一条路径的细节里，把最容易踩到的暗礁逐个挑明。
 
-把 GDR 真正用起来之前，还有一个前置问题：容器里怎么才能做 RDMA。答案不是唯一的，三条路径各有明确的取舍。
+第一条路径是 Host Network（`hostNetwork: true`）。这是最省事的做法，直接让 Pod 共享宿主机的 Network Namespace，挂载 `/dev/infiniband`，在 `securityContext.capabilities` 里加上 `IPC_LOCK`（允许注册内存锁定物理页），并放开容器内的 `ulimit -l` 锁页内存上限。
 
-### 5.1 路径一：Host Network
+这里有一处容易被漏掉的配套动作：`IPC_LOCK` 只负责授予内核权限能力，而 `ulimit -l`（即 `RLIMIT_MEMLOCK` 资源上限）控制的是允许钉住的物理内存字节数。两者缺一不可，只加了 `IPC_LOCK` 却忘了在容器运行时或 Pod 启动环境里放开 memlock 上限，应用在注册大块显存或主机缓冲时照样会报出 `Cannot allocate memory`（`ENOMEM`）错误。
 
-最省事的做法是让 Pod 直接使用宿主机的网络命名空间，即 `hostNetwork: true`。此时容器里看到的就是宿主机的网卡、路由表与 RDMA 设备，只要把 `/dev/infiniband` 挂进容器并赋予足够的权限，RDMA 就能用。NCCL 自己的容器运行说明给出的典型组合是挂载 `/dev/infiniband`、加上 `IPC_LOCK` 能力、放开锁页内存上限；这三项分别解决设备可见性、内存注册与 pin 内存的配额问题。
+它的短板全在治理上：因为和宿主机共享同一套端口与路由表，一个异常 Pod 误改了路由规则就会牵连整台节点。但在那种「一个 Pod 吃满八张卡、整机本来就只跑这一个训练任务」的独占集群里，没有租户隔离需求，Host Network 反而是故障面最小、最省心的选择。
 
-这条路的问题不在技术而在治理。Pod 与宿主机共享网络栈，意味着端口冲突、网络策略失效、故障影响面扩散；一个 Pod 把宿主机的路由表改了，整台机器上的训练一起受影响。它适合**整机独占**的训练作业——尤其是那种一个 Pod 占满八张卡、本来就打算独占节点的场景，隔离的缺失无关紧要。
+第二条路径是 SR-IOV VF 直通。它换来了最强的硬件级隔离，却也埋着两个很容易被忽视的坑。
 
-### 5.2 路径二：SR-IOV VF 直通
+第一个坑是容器内的 RDMA 设备名重编号。宿主机上按 `mlx5_0..7` 排好的设备，某个 VF 迁进 Pod 命名空间后，它对应的 `/dev/infiniband/uverbs*` 编号和 HCA 索引可能完全变了样。如果训练脚本硬编码去指某个宿主机编号的 `NCCL_IB_HCA`，初始化时会直接报错找不到 HCA；更稳妥的做法是在 Pod 启动脚本里先检查容器内的 `/sys/class/infiniband/` 或运行 `ibv_devinfo` 确认实际可见的设备名，再动态拼装环境变量。
 
-VF 直通把一块独立的虚拟网卡交给 Pod，网络命名空间隔离完整，数据面不过内核，是隔离强度最高的一条路。代价有三点：VF 数量在策略里固定，用完就没了；节点上必须有设备插件与相应的网络策略；以及配置文件比前一条路多出好几个对象。
+第二个坑是 VF 泄漏。在设备插件版本与容器运行时版本不匹配、或者节点异常重启的场景下，可能出现 Pod 已经被删掉但 VF 却没有归还的情况，久而久之耗干整台节点的可用 VF 槽位。
 
-还有一个常被忽略的细节：容器内看到的 RDMA 设备名与宿主机上的编号不是一回事。VF 进入 Pod 后，它对应的 uverbs 设备会以新的编号出现在容器的 `/dev/infiniband` 下，而 NCCL 之类的库是按设备名做选择的。如果环境里有多块 VF 或多块网卡，靠 `NCCL_IB_HCA` 里的硬编码名字去指定，很容易指到不存在的设备上，症状是初始化阶段直接报「找不到 HCA」。
+第三条路径是 Macvlan 加 RDMA Shared Device Plugin（共享设备插件）。它巧妙地把「网络接口」和「RDMA 设备」拆开了：网络接口通过 Macvlan 单独塞进 Pod 的 Network Namespace，而底层的 RDMA 物理设备依然留在宿主机命名空间里，依赖 Linux RDMA 子系统的 `shared` 网络命名空间模式对所有命名空间可见。
 
-### 5.3 路径三：Macvlan 加共享 RDMA 设备
+你可以先看一份典型的共享设备插件配置示例，理解它怎么把物理网卡按 `rdmaHcaMax` 配额切给多个 Pod：
 
-第三条路把「网络接口」与「RDMA 设备」拆成两件事：用 macvlan 之类的插件给 Pod 一个独立的接口与 IP，再用 RDMA 共享设备插件（RDMA Shared Device Plugin）把宿主机的 RDMA 设备共享进容器。这条路的机制基础是 RDMA 子系统的网络命名空间模式：
-
-`rdma system show` 显示当前模式，`rdma system set netns shared` 或 `exclusive` 切换。共享模式下，RDMA 设备在所有网络命名空间里都可见——这正是「单个 RDMA 设备配合 macvlan」这种经典组合能成立的原因；独占模式下，设备跟随其网络设备进入特定命名空间，适合把 VF 完整地交给一个命名空间。两者之间不能随便切：手册里写明了，如果已经存在活跃的网络命名空间且其中有 RDMA 设备，从共享切到独占会返回 `EBUSY`，必须在创建任何命名空间之前就定好模式。
-
-共享设备插件在配置里按资源池声明，形如一个资源名加上一个最大 HCA 数（`rdmaHcaMax`），并按网口名等条件筛选设备。它上报的资源供 Pod 申请，申请成功后容器里出现 `/dev/infiniband` 下的设备节点，但网卡本身仍在宿主机的命名空间里。
-
-这条路最绕的地方在**地址与 GID 的对应**。RoCE 走的是 IP 网络，RDMA 设备上的 GID 表项是从它所依附的网络设备的地址派生的；当网络接口在 Pod 的命名空间里（macvlan）、而 RDMA 设备在宿主机的命名空间里时，两者看到的地址并不天然一致。做自选 GID 的应用可以靠 `NCCL_IB_GID_INDEX` 与 `NCCL_SOCKET_IFNAME` 把两边对齐，而依赖 `rdma_cm` 做地址解析的应用可能拿不到 Pod 内的地址，表现为连接建立失败或连到错误的路径上。这条路的可维护性因此低于前两条，它换来的是「不需要切 VF、不为每个 Pod 预留硬件队列」。
-
-```mermaid
-%%{init: {'theme': 'dracula'}}%%
-flowchart TB
-  subgraph R1["Host Network"]
-    A1["Pod 与宿主机共用网络命名空间"] --> A2["直接看到宿主机网卡与全部 RDMA 设备"]
-    A2 --> A3["挂载设备节点后即可用"]
-  end
-  subgraph R2["SR-IOV VF 直通"]
-    B1["设备插件分配 VF"] --> B2["VF 与对应 uverbs 设备迁入 Pod 命名空间"]
-    B2 --> B3["Pod 内独立网口与独立队列"]
-  end
-  subgraph R3["Macvlan 加共享 RDMA 设备"]
-    C1["macvlan 接口进 Pod 命名空间"] --> C2["RDMA 设备留在宿主机命名空间"]
-    C2 --> C3["共享模式下全命名空间可见"]
-    C3 --> C4["靠环境变量把 GID 与接口名对齐"]
-  end
+```json
+{
+  "configList": [
+    {
+      "resourceName": "rdma_shared_device_a",
+      "rdmaHcaMax": 63,
+      "selectors": {
+        "ifNames": ["ens1f0", "ens1f1"]
+      }
+    }
+  ]
+}
 ```
 
-### 5.4 三条路径的三维判据
+在这份配置里，`rdmaHcaMax` 控制的是允许共享出去的最大 HCA 分配计数（调大了更多应用会争抢同一设备的硬件队列和上下文内存，调小了 Pod 则拿不到设备），而 `selectors` 通过 `ifNames` 等条件圈定宿主机网卡。
 
-| 判据 | Host Network | SR-IOV VF | Macvlan 加共享设备 |
-| :--- | :--- | :--- | :--- |
-| 隔离 | 无，与宿主机同栈 | 强，设备级独占 | 中，设备共享、接口独立 |
-| 性能 | 与裸机一致 | 与裸机一致，硬件队列独占 | 与裸机接近，队列被多 Pod 争抢 |
-| 运维 | 简单，但要承担端口与路由冲突 | 复杂，需要设备插件、策略对象与节点准备 | 中等，需要对命名空间与 GID 有清晰认识 |
+接着你可以登录宿主机敲下面这条命令，查看并理解支撑这条路径的内核开关：
 
-关于性能这一列要说句实话：三条路径的 RDMA 数据面最终都落到同一块网卡与同一条 PCIe 链路上，单流带宽与时延的差别主要来自队列分配与争抢，而不是容器化本身。任何声称「容器化会让 RDMA 慢三成」的说法，都该先问清楚他测的是哪条路径、有没有开 GDR、有没有正确地做队列绑定。真实的差异必须用现场实测来定，`ib_write_bw` 与 `ib_send_lat` 跑一遍，比任何架构图都有说服力。三条路径真正的差别在隔离与可运维性上，而这两项恰好是容器平台存在的理由。
+```bash
+# 查看当前 RDMA 子系统的网络命名空间模式（shared 允许全命名空间共享可见；exclusive 随网口迁入命名空间）
+$ rdma system show
+netns shared copy-on-fork on
 
-### 5.5 多网卡 Pod 的声明
+# 切换模式（注意：存在活跃网络命名空间且内有 RDMA 设备时，从 shared 切到 exclusive 会返回 EBUSY）
+$ sudo rdma system set netns exclusive
+```
 
-把上面几节拼成一个可读的例子。下面这个 Pod 申请一块 SR-IOV VF 资源，通过注解让 Multus 注入第二块网卡，同时声明 GPU 与 RDMA 设备。
+上面注释里那条 `EBUSY` 限制来自 `rdma-system(8)` 手册页。一旦宿主机上已经存在持有 RDMA 设备的活跃网络命名空间，你再想热切换回 `exclusive` 模式会被内核直接拒绝，所以这条模式必须在节点上线初始化、拉起任何业务容器之前就提前拍板定死。
+
+不仅如此，Macvlan 加共享设备插件这条路还有一处最绕人的地方——地址与 GID 的对应关系。
+
+因为 RoCEv2 运行在 IP 层之上，RDMA 设备上的 GID 表项是从它所依附的网卡 IP 地址派生出来的。现在 Macvlan 接口在 Pod 命名空间里，而 RDMA 设备还在宿主机命名空间里，两者看到的 IP 列表天然不一致。自行选择 GID 的库（比如 NCCL）还可以硬靠 `NCCL_IB_GID_INDEX` 和 `NCCL_SOCKET_IFNAME` 强行对齐，可那些依赖 `rdma_cm` 自动做地址解析的应用就会拿不到 Pod 地址、直接建链失败。
+
+这里我顺便帮你澄清一个流传很广的误区：不少人言之凿凿地说「一上容器 RDMA 带宽就会掉三成」。
+
+**三条路径的数据面都直落同一网卡与 PCIe，差别在争抢与绑定。**
+
+容器化抽象本身并不在 RDMA 快路径的数据面上增加转发层。碰到争议别光看架构图，直接拿 `ib_write_bw` 和 `ib_send_lat` 在宿主机和容器里各跑一遍，真相比什么都清楚；三条路径真正的区别在隔离强度与可运维性上。
+
+在多租户 Kubernetes 集群里做最终选型时，你可以按这个顺序拍板：如果是单任务整机独占的预训练底座且能接受节点级隔离，选 Host Network 省下所有插件维护成本；如果是多租户共享集群或要求硬件级队列独占的高吞吐任务，就老老实实上 SR-IOV VF 直通并建好 VF 泄漏巡检；如果只是轻量级实验或不想提前切死硬件 VF 数量、且应用自己能控制好 GID 索引（不强依赖 `rdma_cm`），才考虑 Macvlan 加共享 RDMA 设备方案。
+
+下面我给出一份把 Multus、SR-IOV 扩展资源、`IPC_LOCK` 以及 `/dev/infiniband` 挂载串联起来的完整多网卡训练 Pod YAML 模板（注意模板同时演示了两种资源命名写法，真实集群里请按 `kubectl describe node` 实际暴露的名字保留对应项）：
 
 ```yaml
 apiVersion: v1
@@ -348,24 +434,23 @@ kind: Pod
 metadata:
   name: trainer-0
   annotations:
-    # 逗号分隔时接口名由 Multus 自动生成；JSON 形式可以指定接口名与 IP 请求
+    # 使用 JSON 数组可显式固定第二块网卡名为 net1；也可用逗号分隔由 Multus 自动命名
     k8s.v1.cni.cncf.io/networks: '[
       {"name": "sriov-rdma-net", "interface": "net1"}
     ]'
 spec:
   containers:
     - name: trainer
-      image: <训练镜像>
+      image: myrepo/llm-trainer:v2.1
       securityContext:
         capabilities:
-          add: ["IPC_LOCK"]   # 注册内存时需要锁定物理页
+          add: ["IPC_LOCK"]   # 允许向内核锁定物理内存页用于 MR 注册
       resources:
         limits:
           nvidia.com/gpu: "8"
-          # 资源名必须与节点上实际上报的名字逐字一致，前缀由插件配置决定
+          # 以下扩展资源名必须与节点上 Allocatable 的实际名称逐字一致
           nvidia.com/sriov: "1"
-          # 部分发行方式下 RDMA 设备以独立资源上报，按集群实际名字写
-          rdma/rdma_shared_device: "1"
+          # 若集群走共享插件路线，则按实际名称申请类似 rdma/rdma_shared_device_a 的资源
       volumeMounts:
         - name: infiniband
           mountPath: /dev/infiniband
@@ -375,171 +460,187 @@ spec:
         path: /dev/infiniband
 ```
 
-这段配置里有两处最容易写错的地方。一是资源名：Pod 请求的名字与节点上报的名字只要差一个字符，调度器就认为没有节点满足条件，Pod 会一直处于 Pending，事件里只会写一行资源不足。二是设备挂载：即便资源申请成功，如果没有把 `/dev/infiniband` 挂进容器，应用仍然找不到设备。反过来，如果挂载了宿主机的整个目录而资源申请走的是共享插件，多个 Pod 会共享同一批设备节点，此时隔离只剩下「谁先抢到队列」这一层。
+检查这份 YAML 时，请务必盯紧设备挂载与容量边界。如果把宿主机整块 `/dev/infiniband` 通过 `hostPath` 直接粗暴挂载进了多个走共享插件的 Pod，那容器里其实能看到全部节点级字符设备，所谓的隔离就退化成了谁先抢到队列；同时，`numVfs` 既要根据集群峰值并发 Pod 数倒推并给滚动更新留出余量，又绝不能超过具体网卡型号与固件的硬件上限（具体上限请以厂商文档为准）。关于设备插件的一般上报原理和 GPU 切分对比，可以结合 [[云原生/AI算力集群工程/04 GPU 调度——Device Plugin、MIG 与共享方案|GPU 调度]] 一起阅读。
 
-`numVfs` 与 `rdmaHcaMax` 这两个数字是这条路线上唯一需要提前算清楚的容量规划，算错的表现分别是 Pod 起不来与连接数上不去。
+## 与 NCCL 衔接：如何从日志里拿出 GDR 真正生效的证据
 
-| 参数 | 含义 | 调大的代价 | 调小的代价 |
-| :--- | :--- | :--- | :--- |
-| `numVfs` | 单个 PF 上创建的 VF 数量 | 每个 VF 都占 PCI 配置资源与内存，且宿主机可用的 PF 队列被进一步切分；上限由网卡型号与固件决定，以厂商文档为准 | 并发 Pod 数受限，超出部分一直 Pending |
-| `rdmaHcaMax` | 共享设备插件允许共享出去的最大设备数或连接规模 | 更多应用共享同一设备，队列与上下文内存压力上升 | 应用拿不到设备，或大量进程争抢少量上下文 |
+前面的软件栈、ACS、SR-IOV 和 YAML 全部配完之后，在真实的分布式训练场景里，判定 GPUDirect RDMA 到底有没有跑起来的唯一铁证并不是某份配置文件，而是 NCCL 在建链阶段吐出的运行日志。
 
-## 第 6 章 与 NCCL 的衔接
-
-前三章解决「能不能用」，这一章解决「怎么确认真的在用」。在训练场景里，判断 GDR 是否生效的唯一可靠入口是 NCCL 的日志，而不是配置文件。
-
-### 6.1 NCCL 怎么判断这里可以用 GDR
-
-NCCL 不读取任何「是否开启 GDR」的开关，它自己算：启动时从 `/sys` 里读出所有 GPU 与网卡的 PCI 拓扑，算出每对 GPU 与网卡之间的距离，然后与一个阈值比较。距离用第 3 章那套标记表达，阈值由 `NCCL_NET_GDR_LEVEL` 控制，取值含义是「距离在此以内才启用 GPU Direct RDMA」：`PIX` 表示只在同一交换芯片下启用，`PXB` 放宽到经多个交换芯片，`PHB` 放宽到经 Host Bridge，`SYS` 表示即使跨 NUMA 互联也启用，`LOC` 表示永不启用。若不设置，NCCL 会按它的判断自行选一个值。这个变量在较早版本里叫 `NCCL_IB_GDR_LEVEL`，改名之后旧名在不少文档里还留着。
-
-这里有两个容易误解的点。其一，GDR 是**逐通道决定**的，不是全局开关：一条环上的不同通道可能因为落点不同而一个有 GDR、一个没有。其二，决定权在 NCCL 手里而不是在运维手里，运维能做的是把距离修好、把阈值设对，而不是命令它必须用 GDR。把阈值强行设成 `SYS` 可以让跨 NUMA 的链路也用 GDR，但那只是把一条本来会绕行 CPU 的路径换成另一条同样绕行 CPU 的路径，收益有限甚至为负。
+**NCCL 不读「开启 GDR」开关，而是扫描 `/sys` 逐通道自行决定。**
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
 flowchart LR
-  INIT["NCCL 初始化"] --> SYSREAD["从 /sys 读取 GPU 与网卡的 PCI 拓扑"]
-  SYSREAD --> DIST["计算每对 GPU 与网卡的距离"]
-  DIST --> CMP{"距离是否落在阈值内"}
-  CMP -->|"是"| ENABLE["建立 GDR 通道"]
-  CMP -->|"否"| FALLBACK["退回经主机内存的通道"]
-  ENABLE --> NEEDREG["前提是显存地址能注册为 MR"]
-  NEEDREG --> LOG1["日志出现 GPU Direct RDMA Enabled"]
-  NEEDREG --> LOG2["通道行出现 GDRDMA"]
-  FALLBACK --> LOG3["通道行只有普通网络标识"]
+    INIT["NCCL 初始化"] --> READ["扫描 /sys 下 GPU 与网卡<br/>的 PCIe 拓扑树"]
+    READ --> DIST["计算每对 GPU-NIC<br/>实际距离标记"]
+    DIST --> CMP{"距离是否 ≤<br/>NCCL_NET_GDR_LEVEL ?"}
+    CMP -->|"否"| FB["该通道静默退回<br/>主机锁页缓冲路径"]
+    CMP -->|"是"| TRY["尝试将显存地址<br/>注册为 RDMA MR"]
+    TRY --> LOG1["初始化打印：<br/>GPU Direct RDMA Enabled"]
+    LOG1 --> LOG2["建链行打印：<br/>via NET/IB/0/GDRDMA"]
+    FB --> LOG3["建链行仅显示<br/>普通 NET/IB 标识"]
+
+    classDef step fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef dec fill:#44475a,stroke:#f1fa8c,color:#f8f8f2
+    classDef ok fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+    classDef bad fill:#44475a,stroke:#ffb86c,color:#f8f8f2
+    class INIT,READ,DIST,TRY step
+    class CMP dec
+    class LOG1,LOG2 ok
+    class FB,LOG3 bad
 ```
 
-### 6.2 日志里该找哪几行
+图 4 NCCL 读取 `/sys` 拓扑并逐通道决策启用 GPUDirect RDMA 的流程
 
-设置 `NCCL_DEBUG=INFO` 后，与 GDR 有关的信息集中在两处。第一处是初始化阶段的一行，形如「GPU Direct RDMA Enabled for GPU <地址> / HCA <地址>（distance N <= M），read 1」；括号里的 N 是它算出的实际距离，M 是阈值，两者一比较就能看出为什么启用或禁用。如果这一行写的是 Disabled，括号里的数字会直接告诉你差在哪。
+从上图中不难看出两件非常关键的事。第一，同一条训练环上的不同通道完全可能一个走了 GDR、另一个悄悄退回了主机内存，所以 GDR 不是「要么全开要么全关」的一刀切；第二，运维手里真正可控的不是命令 NCCL 硬上 GDR，而是把物理距离修近、把阈值配合理。
 
-第二处是每个通道的建链行，形如「Ring 00 : 0[0] -> 1[0] [send] via NET/IB/0/GDRDMA」。通道行里有没有 `GDRDMA` 这个标记，是「这一条通道走没走显存直读」的直接证据。排障时正确的顺序是先确认初始化那行出现了 Enabled，再确认跨节点的每条通道行都带上了标记；只看到前者就宣布成功，会漏掉部分通道退化的情形。
+当你在启动任务时打开 `NCCL_DEBUG=INFO`（并可按需配合 `NCCL_DEBUG_SUBSYS=INIT,NET` 聚焦初始化与网络子系统信息，避免大规模多机任务里被其他模块的调试日志淹没），日志里真正要抓的是下面这两处铁证（示例格式示意）：
 
-### 6.3 几个必须设对的环境变量
+```text
+# 第一处铁证：初始化阶段核对实际拓扑距离 N 与阈值 M（若不满足会打印 Disabled 及数值原因）
+NCCL INFO GPU Direct RDMA Enabled for GPU 0000:1a:00.0 / HCA mlx5_0 (distance 1 <= 2), read 1
 
-| 变量 | 作用 | 放宽取值的代价 | 收紧取值的代价 |
-| :--- | :--- | :--- | :--- |
-| `NCCL_NET_GDR_LEVEL` | 决定 GPU 与网卡距离在此以内才用 GDR | 跨 NUMA 也启用，路径绕行 CPU，收益可能为负 | 本来可用的近距链路也被禁用，退回主机内存路径 |
-| `NCCL_IB_HCA` | 指定使用哪些 HCA 与端口，支持前缀、`=` 精确、`^` 排除 | 选多块网卡可能选到与 GPU 距离远的那个 | 选少了带宽上不去，甚至漏掉正确的端口 |
-| `NCCL_IB_GID_INDEX` | 指定 RoCE 使用 GID 表中的哪一项，取值与本机 GID 布局相关 | 指到与链路层不匹配的表项，v1/v2 混用或直接连不通 | 指不到任何有效项，初始化阶段就失败 |
-| `NCCL_SOCKET_IFNAME` | 指定做引导交换用的 IP 接口，支持前缀与排除 | 选到错误的接口，跨节点建链走错网络或超时 | 范围太窄，某个节点上找不到匹配接口 |
+# 异常对照：一旦看到 Disabled，括号里的两个数字会直接告诉你差在哪一档
+NCCL INFO GPU Direct RDMA Disabled for GPU 0000:8a:00.0 / HCA mlx5_0 (distance 5 > 2)
 
-`NCCL_IB_HCA` 与 `NCCL_SOCKET_IFNAME` 都用前缀匹配，而**前缀匹配**有一个经典陷阱：写 `mlx5_1` 会把 `mlx5_10` 到 `mlx5_19` 一起选进来，写 `eth0` 在只写了 `^docker` 排除规则时可能把 `eth0.100` 这类子接口也算上。两个变量都支持 `=` 前缀做精确匹配，凡是机器上有两位数编号的设备，加 `=` 比事后排障便宜得多。另外，NCCL 对 HCA 数量有固定的上限（当前文档写的是 32 个），把一长串设备名塞进去之前最好先确认不会触顶。
+# 第二处铁证：逐通道建链行里是否出现 GDRDMA 标记
+NCCL INFO Ring 00 : 0[0] -> 1[0] [send] via NET/IB/0/GDRDMA
+```
 
-`NCCL_IB_GID_INDEX` 是四个变量里最难凭空写对的一个。GID 是 RoCE 的地址标识，网卡每个端口的 GID 表里既有 IPv4 映射项也有 IPv6 项，v1 与 v2 又各占若干项，索引值随网卡型号、固件、IP 配置而变。正确做法是用 `show_gids` 一类工具先把本机 GID 表打出来，看清哪一项对应你要用的地址族与 RoCE 版本，再写索引；如果环境里 GID 布局本身就不统一（容器在不同节点上看到不同编号），更要先去统一，而不是逐个 Pod 打补丁。较新的 NCCL 也提供了 `NCCL_IB_ROCE_VERSION_NUM` 直接指定 RoCE 版本，可以在 GID 索引之外多一层约束。
+这里千万不能偷懒只查第一行。初始化那一行打印了 `Enabled`，只能说明某个 GPU-HCA 对满足距离阈值并成功探测了能力；只有当你逐条扫过所有跨节点通道的建链行，确认它们后面都稳稳挂着 `GDRDMA` 这六个字母时，才能放心宣布这条快路径全部生效——否则如果有某一张卡因为槽位偏差落在了错误的网卡上，只在通道行里才会露馅。
 
-### 6.4 GDR 没生效时的排查路径
+为了让 NCCL 选对网卡、用对阈值、不连错 RoCE 地址，下面四个环境变量必须设得明明白白：
 
-按下面这个顺序走，能把绝大多数情况在十分钟内定位。第一步，看日志里初始化那行是 Enabled 还是根本没有出现；完全没有出现，说明网卡这一步就没走 RDMA（可能退到了 socket 传输），先去查 `NCCL_IB_HCA` 与设备可见性。第二步，若出现了 Disabled，读括号里的距离与阈值，距离是 SYS 就去查插槽与 NUMA，距离合适但被阈值挡住就去查阈值。第三步，若 Enabled 但通道行没有 GDRDMA，检查是否所有通道都跨了节点、是否有个别 rank 落在了错误的网卡上。第四步，若通道行有 GDRDMA 但带宽仍然低，问题已经不在 GDR 这一层，回到 PCIe 带宽、MTU、拥塞控制与门控队列那边去查，这属于 [[06 RDMA 性能调优——MTU、GID、QP 与内核参数]] 与本列故障定位那一篇的范畴。
+```bash
+# 1. 仅在距离 ≤ 指定级别时启用 GDR（旧版本变量名为 NCCL_IB_GDR_LEVEL）
+# 可选 LOC / PIX / PXB / PHB / SYS；强设 SYS 只会让跨 NUMA 强走绕行，收益可能为负
+export NCCL_NET_GDR_LEVEL=PXB
 
-## 第 7 章 三种零拷贝的辨析
+# 2. 指定允许使用的 HCA 与端口；必须加 "=" 前缀做精确匹配
+# 若漏写 "="，写 mlx5_1 会把 mlx5_10 到 mlx5_19 全部误选进来（文档上限 32 个 HCA）
+export NCCL_IB_HCA="=mlx5_0:1,=mlx5_1:1"
 
-这一章要解决的是一个非常具体的困惑：为什么同样是「零拷贝」，有的方案省的是跨节点的那一跳，有的省的是跨存储的那一跳，还有的其实一跳都没省。
+# 3. RoCEv2 环境先用 show_gids 确认 IPv4 映射的 v2 表项索引，避免猜错编号
+export NCCL_IB_GID_INDEX=3
 
-### 7.1 GPUDirect RDMA：跨节点的那一跳
+# 4. 引导建链用的控制面 IP 接口同样采用前缀匹配，精确指定或用 ^ 排除干扰接口
+export NCCL_SOCKET_IFNAME="=eth0"
+```
 
-GDR 的连接关系是「显存」与「网卡」，跨越的是节点边界。它的数据起点在本地显存，终点在对端显存，中间经过的是 PCIe 与交换网络。省掉的那一跳是「显存到主机内存再到网卡」这条路上多余的两段。判断它是否生效的标志是有没有 `GDRDMA` 标记。
+这四个变量里，最难凭空写对的是 `NCCL_IB_GID_INDEX`。不同网卡型号、固件和地址族混布时，同一块卡的 GID 表布局完全不一样，盲填 `0` 或 `3` 极容易连上 RoCE v1 或者 IPv6 链路本地地址，正确做法是先跑一遍 `show_gids` 看清真实表格：
 
-### 7.2 GPUDirect Storage：跨存储的那一跳
+```text
+# 示例输出：先找到对应目标 IPv4（::ffff:x.x.x.x）且 VER 为 v2 的那一行 INDEX
+DEV     PORT    INDEX   GID                                     IPv4            VER
+---     ----    -----   ---                                     ----            ---
+mlx5_0  1       0       fe80:0000:0000:0000:b8ce:f6ff:fe11:2200                 v1
+mlx5_0  1       1       fe80:0000:0000:0000:b8ce:f6ff:fe11:2200                 v2
+mlx5_0  1       2       0000:0000:0000:0000:0000:ffff:c0a8:640c 192.168.100.12  v1
+mlx5_0  1       3       0000:0000:0000:0000:0000:ffff:c0a8:640c 192.168.100.12  v2
+```
 
-GPUDirect Storage（GDS）的连接关系是「显存」与「存储设备」，跨越的是计算与存储的边界。它让数据从 NVMe 盘或存储前端直接进显存，绕过主机内存里的页缓存与拷贝缓冲区。实现上靠一个名为 `nvidia-fs` 的内核模块与 `cuFile` 接口，本地 NVMe 与 NVMe over Fabric 都在支持范围内，后者依赖 OFED 栈；平台是否就绪可以用随附的 `gdscheck.py -p` 检查，它会打印驱动配置、NVMe 与 NVMe-oF 的支持状态以及若干与 P2P 相关的属性。GDS 有一种兼容模式：路径不满足直通条件时退回经主机内存的拷贝，功能不变、性能不同——这与 GDR 的**静默退化**是同一类设计哲学，也同样是排障时最容易看漏的地方。
+对照上面的示意输出，`INDEX=3` 才是同时满足 IPv4 映射和 RoCE `v2` 的正确表项；如果集群里不同节点的 GID 布局本身不一致，应该先统一网络初始化配置而不是给每个 Pod 单独打补丁，较新的 NCCL 版本还提供了 `NCCL_IB_ROCE_VERSION_NUM` 来额外锁定 RoCE 版本。关于 GID、MTU、QP 数量等更细粒度的单流参数调优，我会在下一篇文章 [[云原生/RDMA与高性能网络/06 RDMA 性能调优——MTU、GID、QP 与内核参数|RDMA 性能调优]] 中展开细讲。
 
-### 7.3 锁页内存加异步拷贝：省 CPU 不省 DMA
+至于 `NCCL_IB_HCA` 和 `NCCL_SOCKET_IFNAME`，一定要警惕前缀匹配陷阱：写 `mlx5_1` 会把 `mlx5_10` 到 `mlx5_19` 一并吸进去，写 `eth0` 则可能把 `eth0.100` 等子接口顺手带进来。
 
-第三种最容易被误称为零拷贝。`cudaHostAlloc` 分配锁页内存，`cudaMemcpyAsync` 在流上做异步搬运，两者组合起来确实消灭了同步阻塞与部分 CPU 参与：拷贝由拷贝引擎在后台完成，CPU 可以立刻去干别的，页也不会被换出导致隐式同步。但数据仍然从显存搬到主机内存，再从主机内存被网卡搬走，两次 DMA 一次不少。它的实质是**省 CPU 不省 DMA**：优化的是「谁来等」的问题，不是「搬几次」的问题。
+这两个变量都同时支持 `=` 精确匹配和 `^` 排除匹配（比如 `^mlx5_bond_0` 专门剔除某张管理网卡，或 `^docker` 剔除容器网桥），凡是机器上有两位数网卡或 VLAN 子接口，老老实实加上 `=` 前缀比事后排障省心得多。另外还要留意 `NCCL_NET_GDR_LEVEL` 的取值边界：设成 `LOC` 会彻底关闭 GDR 退回主机缓冲，设成 `PIX` 可能误伤经过两个 PCIe 交换芯片却依然性能不错的 `PXB` 链路，而强行设成 `SYS` 只是让跨 NUMA 的流量名义上走了 GDR、实际上依然在绕行 CPU 间互联，往往收益有限甚至变成负优化。
 
-> [!warning] 一个常见的误判
-> 看到程序里用了 `cudaMemcpyAsync` 加锁页内存、CPU 占用也不高，就断定已经在用零拷贝，是现场最常出现的误判之一。判断标准不是 API 用了哪个，而是数据有没有落在主机内存里：只要中间存在一块主机缓冲区，跨节点这一跳就没省。GDR 的价值恰恰在于把这块缓冲区从路径上拿掉，而不只是把搬运改成异步。
+当你遇到「GDR 似乎没生效」的告警时，顺着下面这四步走，基本十分钟内就能定位到根层：
 
-### 7.4 三者各自动了哪一跳
+- 第一步，日志里根本没出现 `GPU Direct RDMA` 那行初始化信息：说明连 RDMA 传输后端都没选上（可能静默退到了 TCP Socket），直接去查 `NCCL_IB_HCA` 与 `/dev/infiniband` 设备可见性。
+- 第二步，出现了 `Disabled`：直接读括号里的实际距离与阈值，是 `SYS` 就查插槽与 NUMA，距离够近却被拦下就查 `NCCL_NET_GDR_LEVEL`。
+- 第三步，初始化写了 `Enabled` 但部分跨节点通道行没有 `GDRDMA`：检查是不是个别 rank 绑错了网卡或节点漏加载了 `nvidia-peermem`。
+- 第四步，通道行明明全带 `GDRDMA` 可带宽依然上不去：说明问题已经离开 GDR 这一层了，转身去查 PCIe 带宽、MTU、拥塞控制与无损流控计数，这部分排查流程会在 [[云原生/RDMA与高性能网络/07 RDMA 故障定位——丢包、PFC storm 与拥塞诊断|RDMA 故障定位]] 中完整展开。
 
-| 机制 | 连接的双方 | 跨越的边界 | 省掉的那一跳 | 仍需的一次搬运 | 判定信号 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| GPUDirect RDMA | 显存与 RDMA 网卡 | 节点之间 | 显存到主机内存、主机内存到网卡的两段 | 网卡对显存的 P2P DMA | 日志里的 GDRDMA 标记 |
-| GPUDirect Storage | 显存与存储设备 | 计算与存储之间 | 显存到页缓存、页缓存到存储的两段 | 存储侧对显存的 P2P DMA | `gdscheck` 的直通状态与文件路径配置 |
-| 锁页内存加异步拷贝 | 显存与主机内存 | 主机内部 | 只有 CPU 的同步等待，没有 DMA 段被省 | 显存与主机内存之间的一次 DMA | 中间是否存在主机缓冲区 |
+## 三种「零拷贝」辨析、典型反例与上线核对清单
 
-再把三者的关系用一张图收束。图中把三种机制的「起点、终点、中间是否有主机内存」并排画出，能一眼看出第二种与第一种是同一思想在不同边界上的应用，而第三种只是把等待变成了异步。
+讲到收尾阶段，还有一个在技术评审和厂商材料里高频出现的混淆必须彻底拆开。架构图上动不动就写着「全链路零拷贝」，可把名字扒开一看，里面往往混杂着 GPUDirect RDMA、GPUDirect Storage 和锁页内存加异步拷贝三种完全不同的东西。
+
+为了让你一眼看清谁真正拿掉了主机内存、谁只是把等待变成了异步，我把三者的数据路径直接并排画在了下面这张图里：
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
 flowchart TB
-  subgraph A["GPUDirect RDMA"]
-    A1["本地显存"] -->|"网卡 P2P DMA 读"| A2["网卡"]
-    A2 --> A3["跨节点链路"]
-    A3 --> A4["对端网卡"]
-    A4 -->|"P2P DMA 写"| A5["对端显存"]
-  end
-  subgraph B["GPUDirect Storage"]
-    B1["本地显存"] -->|"存储侧 P2P DMA"| B2["NVMe 或存储前端"]
-    B2 --> B3["存储介质"]
-  end
-  subgraph C["锁页内存加异步拷贝"]
-    C1["本地显存"] -->|"GPU 拷贝引擎 D2H"| C2["主机锁页缓冲"]
-    C2 -->|"网卡 DMA 读"| C3["网卡"]
-  end
+    subgraph GDR["1. GPUDirect RDMA（跨越节点边界）"]
+        G1["本地 GPU 显存"] -->|"网卡 P2P DMA 读"| G2["本地 RDMA 网卡"]
+        G2 -->|"跨节点网络"| G3["对端 RDMA 网卡"]
+        G3 -->|"P2P DMA 写"| G4["对端 GPU 显存"]
+    end
+    subgraph GDS["2. GPUDirect Storage（跨越计算与存储边界）"]
+        S1["本地 GPU 显存"] <-->|"存储侧 P2P DMA<br/>绕过页缓存"| S2["NVMe / NVMe-oF 存储前端"]
+        S2 <--> S3["存储介质"]
+    end
+    subgraph PIN["3. 锁页内存 + cudaMemcpyAsync（仅主机内部）"]
+        P1["本地 GPU 显存"] -->|"GPU 拷贝引擎 D2H"| P2["主机锁页缓冲<br/>（仍然经过主存）"]
+        P2 -->|"网卡 DMA 读"| P3["本地网卡"]
+    end
+
+    classDef true0 fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+    classDef fake0 fill:#44475a,stroke:#ffb86c,color:#f8f8f2
+    class G1,G2,G3,G4,S1,S2,S3 true0
+    class P1,P2,P3 fake0
 ```
 
-还有一个名字偶尔会被混进来：GDRCopy。它提供的是「主机 CPU 直接读写一小块显存」的能力，用于低延迟的小消息同步或门铃通知，走的是 BAR 映射与写合并，跟「把大块数据从显存直接送上网卡」不是同一件事。它常与 GDR 搭配使用以降低小消息的时延，但不能替代 GDR。
+图 5 GPUDirect RDMA、GPUDirect Storage 与锁页内存异步拷贝的数据路径对照
 
-## 第 8 章 反例、边界与核对清单
+从上图中不难看出，前两种是同一思想落在不同硬件边界上的孪生兄弟，而第三种则常常被误贴上「零拷贝」的标签：
 
-### 8.1 反例一：装了模块就以为生效
+- GPUDirect RDMA 连接的是显存与 RDMA 网卡，跨越的是节点边界，省掉的是「显存 → 主存 → 网卡」以及对端对称的两段搬运，生效判据是 NCCL 日志里的 `GDRDMA` 标记。
+- GPUDirect Storage（GDS）连接的是显存与存储设备（本地 NVMe 或 NVMe over Fabric，后者依赖 OFED 栈），跨越的是计算与存储的边界。它依靠 `nvidia-fs` 内核模块和 `cuFile` 接口绕过操作系统页缓存与主存拷贝缓冲，部署时可用随附的 `gdscheck.py -p` 检查平台状态，输出会逐项列出驱动配置、NVMe 与 NVMe-oF 支持情况以及若干 P2P 相关属性。需要注意的是，GDS 和 GDR 共享同一套「静默降级」设计哲学——路径不支持直通时它会自动切回经主存拷贝的兼容模式，功能照旧、吞吐大跌。
+- 锁页内存加异步拷贝（`cudaHostAlloc` + `cudaMemcpyAsync`）连接的依然是显存与主机内存。它真正优化的只是「CPU 不用傻等拷贝结束」，拷贝本身仍然由 GPU 拷贝引擎老老实实搬进主机内存，再由网卡老老实实从主机内存读走，两次 DMA 一次都没少。
 
-镜像里装了 GPU Direct 相关的包，`nvidia-peermem` 也在包里，于是配置清单上打了勾。上线后训练能跑，但跨节点带宽只有预期的一半。查下去发现模块从未被加载：包安装只把 `.ko` 放进文件系统，加载要靠开机脚本或手动 `modprobe`。更隐蔽的一种情况是模块加载失败但没人看 `dmesg`——机器上残留着社区版 `nv_peer_mem`，两个模块互斥，后加载的那个静默失败，`lsmod` 里只有一个看起来「相关」的名字，检查的人一眼扫过去就放过了。规避办法很朴素：把「模块在不在」做成节点上线检查的一项，而不是等出问题再查。
+**锁页内存加异步拷贝只省 CPU 等待，不省任何一次 DMA。**
 
-### 8.2 反例二：ACS 没关，GDR 静默退化
+换句话说，判断一项方案是不是真正的跨节点零拷贝，永远不要看代码里调了哪个异步 API、也不要只看 CPU 占用率高不高，只要数据路径中间还躺着一块主机缓冲区，跨节点那一跳就一次都没有省掉。
 
-集群换了新主板，插槽位置也变了，配置一行没改就上线。NCCL 日志里初始化那行从 Enabled 变成了 Disabled，但没人看日志，直到训练吞吐对比上一代机器不升反降才有人怀疑。根因是新的 PCIe 交换芯片默认开了 ACS，GPU 与网卡之间的 P2P 事务被重定向到根复合体，路径退化成「经 CPU 绕行」。这类问题的恶性之处在于它不产生任何错误：程序跑得通、结果对得上、监控上只有「慢」这一个信号，而「慢」在训练集群里是最不缺的现象。规避办法同样朴素：把日志里那行 Enabled 与通道行里的 GDRDMA 做成变更后的必查项。
+顺带再明确一遍排障时的判断顺序，这样能让你避免在错误的层级上消耗一整天：先看这段通信到底跨不跨节点，跨节点才谈得上 GDR；再看节点内 PCIe 拓扑与 ACS/IOMMU 允不允许，不允许就先修物理槽位和平台参数；接着看容器里怎么把设备暴露给 Pod，选定 Host Network、VF 直通或共享设备；最后才轮到调整 NCCL 环境变量与通信参数。
 
-### 8.3 反例三：VF 数量算错，Pod 起不来
+**把排障顺序倒过来，就会变成「参数调一整天，问题却在插槽上」。**
 
-`numVfs` 设成 8，一个节点上排了 9 个需要 VF 的 Pod，第 9 个永远 Pending。另一种算法错误方向相反：`numVfs` 设得很大，超过了网卡型号与固件允许的上限，策略应用失败或只创建了部分 VF，而节点上看起来「策略已生效」，实际可用数量比预期少。第三种错法是把宿主机自己需要的口也算进去——某些驱动在创建 VF 时要把 PF 绑定到特定模式，剩余可用数量并非简单的减法，具体行为以对应版本驱动文档为准。容量规划的正确做法是从「集群级并发需求」倒推每节点 VF 数，再留出滚动升级时的余量，而不是按「机器上有几张卡」拍脑袋。
+顺带一提，资料里偶尔还会冒出第四个相似名字叫 GDRCopy。它解决的是让主机 CPU 直接通过 PCIe BAR 映射和写合并去读写一小块 GPU 显存（用来做低延迟的小消息同步、元信息交换或门铃通知），通常和 GDR 搭配着压低小消息时延，但它并不是用来替代 GDR 搬运大块张量的。
 
-### 8.4 适用边界
+在真实生产环境里，哪怕把原理全背下来，下面这三个典型反例依然高频重演。
 
-GDR 不是所有场景都值得上。单机内的通信走 NVLink 或 PCIe P2P，与网卡无关；纯推理服务的通信量小、瓶颈在别处，配了 GDR 也看不出差别；跨 NUMA 部署的机器即使开了 GDR，路径仍要经 CPU 互联，收益会被拓扑吃掉，这时候更该做的是修正落点或换插槽，而不是调阈值。
+第一个反例是「镜像里装了包，就以为 GDR 已经生效了」。包管理器只是把 `nvidia-peermem.ko` 拷贝到了磁盘上，并不负责开机自动 `modprobe`；更糟的是老镜像里残留着社区版 `nv_peer_mem`，两个模块互斥导致后加载的那个默默失败，`lsmod` 里却还躺着一个名字很像的模块骗过了肉眼巡检。
 
-SR-IOV 也有它的边界。VF 数量是刚性的，Pod 生命周期与 VF 生命周期绑死，节点上出现**VF 泄漏**（Pod 已删但设备未归还）时新 Pod 起不来，这类问题在设备插件版本与运行时版本不匹配时更容易出现。共享 RDMA 设备那条路则要接受「设备被多个 Pod 共享」这一事实，任何一方把设备上下文打满，其他 Pod 一起受影响。
+第二个反例是「集群换了新批次主板，配置一行没改直接上线」。新主板换用了另一款默认开启 ACS 的 PCIe 交换芯片，结果 NCCL 初始化行从 `Enabled` 静默滑成了 `Disabled`，因为程序完全没有报错，直到周报对比上一代机型吞吐不升反降才被人揪出来。
 
-真正需要固化成规则的，是判断顺序：先看这段通信跨不跨节点，跨节点才谈 GDR；再看节点内拓扑允不允许，不允许就先修拓扑；再看容器里怎么暴露设备，选路径；最后才是调参数。把顺序倒过来，就会出现「参数调了一整天，问题在插槽上」的局面。
+第三个反例是「`numVfs` 拍脑袋乱算，导致 Pod 起不来或 PF 异常」。要么填成 `8` 结果节点上调度了第 9 个需要 VF 的 Pod 永久卡在 `Pending`；要么填得超过网卡固件上限，导致策略只成功创建了部分 VF；还有些驱动开启 VF 时需要宿主机本身转换 PF 模式，可用 VF 数并非简单的减法，务必按集群并发需求倒推并留出滚动升级余量。
 
-### 8.5 上线核对清单
+同时也要牢记 GDR 和 SR-IOV 各自的适用边界。单机内通信走 NVLink 或 PCIe P2P，跟网卡压根无关；通信占比极小的纯推理服务也感受不到 GDR 的差异；跨 NUMA 的布线机器即使强开阈值，路径还是绕行 CPU 互联，应当先改插槽或重做绑卡；而在不需要强隔离的独占式整机训练里，硬上 SR-IOV 只会凭空引入设备插件策略复杂度与 VF 泄漏风险。
 
-1. `lsmod` 里能看到 `nvidia-peermem`，或确认内核与驱动组合走的是 DMA-BUF 路径，且没有残留的互斥模块。
-2. `nvidia-smi topo -m` 里 GPU 与网卡的交叉格子是 PIX 或 PXB，最多接受 PHB，不出现 SYS。
-3. `lspci -vvv` 里相关桥的 ACSCtl 不是 `SrcValid+`，或已按固件与内核参数正确关闭。
-4. `dmesg` 里 IOMMU 不处于 Translation 模式，`/proc/cmdline` 与预期一致。
-5. 应用注册的地址是显存设备地址，不是主机锁页缓冲；中间没有残留的 bounce buffer。
-6. `NCCL_DEBUG=INFO` 下初始化行出现 Enabled，跨节点每条通道行都带 GDRDMA。
-7. `NCCL_IB_HCA` 与 `NCCL_SOCKET_IFNAME` 用精确匹配写法，没有被前缀误伤。
-8. 容器侧资源名与节点上报的资源名逐字一致，`/dev/infiniband` 已挂载，`IPC_LOCK` 已授予。
-9. VF 数量与共享设备上限按集群并发需求核算过，留出滚动升级余量。
-10. 变更后跑一次带宽与延迟基线，与上一版对比，不只看训练是否「能跑」。
+最后，我把每次新节点交付或内核/驱动升级后都应该跑一遍的验收动作，浓缩成十条可直接执行的核对清单：
 
-## 结语
+1. 执行 `lsmod` 确认 `nvidia-peermem` 已加载（或明确走 `DMA-BUF` 路径），且无互斥的旧版 `nv_peer_mem` 残留。
+2. 执行 `nvidia-smi topo -mp` 确认目标 GPU 与网卡的交叉标记为 `PIX` 或 `PXB`（最多接受 `PHB`），杜绝出现 `SYS`。
+3. 执行 `sudo lspci -vvv | grep -A2 -i ACSCtl` 确认相关交换桥未呈 `SrcValid+`，或已按 BIOS/上游内核参数妥善处理。
+4. 检查 `dmesg` 与 `/proc/cmdline`，确认裸金属节点 IOMMU 不处于 `Translated` 模式，且未使用未进上游主线的 `pcie_acs_override` 作为跨内核依赖。
+5. 核对训练框架或 RDMA 应用注册的是显存设备地址（`cudaMalloc` / `cuMemGetAddressRange`），确认没有误用 `cudaHostRegister` 或残留 bounce buffer。
+6. 打开 `NCCL_DEBUG=INFO`，确认初始化行打印 `Enabled`，且每条跨节点通道行都带有 `GDRDMA` 标记。
+7. 检查 `NCCL_IB_HCA` 与 `NCCL_SOCKET_IFNAME` 均使用 `=` 精确匹配写法，排除两位数网卡编号和子接口误伤。
+8. 核对 Kubernetes Pod YAML 里的扩展资源名与节点上报名称逐字一致，确认 `IPC_LOCK` 已授权、`/dev/infiniband` 挂载范围合理。
+9. 按峰值并发与滚动升级余量核算 `numVfs` 或 `rdmaHcaMax`，并用 `k8s.v1.cni.cncf.io/network-status` 核对真实注入的 VF 地址。
+10. 变更后用 `ib_write_bw`、`ib_send_lat` 和 `nccl-tests` 跑一遍带宽与时延基线，与变更前对比，绝不能只看训练任务「能跑通」。
 
-从主机内存到显存这一段路，是 RDMA 的「零拷贝」叙事里最后一个没有被自动兑现的部分。兑现它需要硬件位置、内核模块、注册方式、固件开关四件事同时成立，而任何一件不成立时，系统都不会报错，只会安静地退回那条多搬几趟的老路。所以这项工作真正的难点不在配置，而在于建立一套「怎么证明它生效了」的证据链：拓扑矩阵、模块状态、ACS 与 IOMMU 的模式、以及日志里那两行标记。容器化把问题叠了一层，SR-IOV、Host Network、共享设备三条路径分别在隔离、容量与可维护性上做取舍，没有一条能在三项上同时最优。至于 GPUDirect Storage 与锁页内存异步拷贝，它们常常与 GDR 一起出现在同一份架构图里，但省的不是同一跳——把这三者的边界分清楚，比多记几个参数名更有用。具体到某一代硬件该走哪条路、该不该关 ACS，仍要看集群的租户结构、故障容忍度与预算一起权衡，因地制宜才不至于把某一次调优的经验当成通例。
+## 总结
+
+在今天这篇文章中，我为你详细讲解了 GPUDirect RDMA 如何补齐「显存到网卡」这最后一段零拷贝拼图，以及 SR-IOV、Multus 和三条容器网络路径如何在 Kubernetes 里把这份硬件能力安全地交付给训练 Pod。
+
+回顾整条脉络，GDR 真正让人头疼的地方并不在于步骤繁琐，而在于它的「静默退化」天性：只要 PCIe 拓扑距离、`nvidia-peermem` 或 `DMA-BUF`、设备地址注册、版本兼容、ACS 和 IOMMU 这六个条件里缺了任何一条，系统都不会报错，只会悄悄退回多搬两趟的主机缓冲区老路。把 ACS 与未进上游主线的 `pcie_acs_override` 补丁边界认清楚，并用 `topo -mp`、`ACSCtl`、NCCL 初始化行和通道 `GDRDMA` 标记搭出完整的验证证据链，比背下十几个参数名管用得多。
+
+到了容器化这一层，Host Network、SR-IOV VF 直通和 Macvlan 加共享 RDMA 设备分别在隔离、刚性容量与可维护性之间做了不同取舍，没有一条能在三个维度上同时最优。至于 GPUDirect Storage 和锁页内存异步拷贝，把它们各自跨越的硬件边界与「省等待还是省 DMA」分清楚，就能避开绝大多数「伪零拷贝」误判；具体到某一代机型该选哪条容器路径、是否需要关闭 ACS，仍然要结合集群的租户隔离要求、故障容忍度、硬件规格与运维能力一起权衡，绝不能把某一次单点调优的经验当成放之四海而皆准的通例。而在把数据面路径理顺之后，下一篇文章 [[云原生/RDMA与高性能网络/06 RDMA 性能调优——MTU、GID、QP 与内核参数|RDMA 性能调优]] 里，我将继续带你钻进单个链路的协议参数世界，解决「链路通了、GDR 也开了，但带宽还是跑不满标称线速」时的 MTU、GID、QP 与内核调优顺序。
 
 ## 参考资料
 
-1. NVIDIA GPUDirect RDMA 文档，`nvidia-peermem` 的作用、网卡支持范围与内核前提：[https://docs.nvidia.com/cuda/archive/13.0.0/gpudirect-rdma/index.html](https://docs.nvidia.com/cuda/archive/13.0.0/gpudirect-rdma/index.html)
-2. NVIDIA 驱动安装指南，`nvidia-peermem` 模块说明：[https://docs.nvidia.com/datacenter/tesla/driver-installation-guide/](https://docs.nvidia.com/datacenter/tesla/driver-installation-guide/)
-3. NVIDIA 驱动 README 的 GPUDirect RDMA Peer Memory Client 章节，与社区版 `nv_peer_mem` 的互斥关系：[https://http.download.nvidia.com/XFree86/Linux-aarch64/515.57/README/nvidia-peermem.html](https://http.download.nvidia.com/XFree86/Linux-aarch64/515.57/README/nvidia-peermem.html)
-4. NCCL 环境变量文档，`NCCL_NET_GDR_LEVEL`、`NCCL_IB_HCA`、`NCCL_IB_GID_INDEX`、`NCCL_SOCKET_IFNAME` 的取值规则：[https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html)
-5. NCCL GPU 排障文档，GPU Direct、IOMMU 与 PCIe 点对点、ACS 的检查与处置：[https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html)
-6. NCCL 日志文档，`NCCL_DEBUG`、`NCCL_DEBUG_SUBSYS` 与日志格式：[https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/logging.html](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/logging.html)
-7. NVIDIA Network Operator 部署指南，RDMA 共享设备插件与 SR-IOV 设备插件的配置结构：[https://docs.nvidia.com/networking/display/kubernetes25100/deployment-guide-kubernetes.html](https://docs.nvidia.com/networking/display/kubernetes25100/deployment-guide-kubernetes.html)
-8. SR-IOV Network Operator 项目仓库，`SriovNetworkNodePolicy` 的字段与资源上报方式：[https://github.com/k8snetworkplumbingwg/sriov-network-operator](https://github.com/k8snetworkplumbingwg/sriov-network-operator)
-9. Multus CNI 快速上手文档，`k8s.v1.cni.cncf.io/networks` 注解与多网卡 Pod 声明：[https://github.com/k8snetworkplumbingwg/multus-cni/blob/master/docs/quickstart.md](https://github.com/k8snetworkplumbingwg/multus-cni/blob/master/docs/quickstart.md)
-10. Linux 内核参数文档，`pci=disable_acs_redir=` 与 `pci=config_acs=` 的语义：[https://docs.kernel.org/admin-guide/kernel-parameters.html](https://docs.kernel.org/admin-guide/kernel-parameters.html)
-11. `rdma-system` 手册页，RDMA 子系统的 `shared` 与 `exclusive` 网络命名空间模式：[https://manpages.debian.org/bookworm-backports/iproute2/rdma-system.8.en.html](https://manpages.debian.org/bookworm-backports/iproute2/rdma-system.8.en.html)
-12. NVIDIA GPUDirect Storage 排障文档，`nvidia-fs`、`cuFile` 与 `gdscheck.py -p` 的平台检查：[https://docs.nvidia.com/gpudirect-storage/troubleshooting-guide/displaying-gds-nvidia-fs-driver-statistics.html](https://docs.nvidia.com/gpudirect-storage/troubleshooting-guide/displaying-gds-nvidia-fs-driver-statistics.html)
-
----
-
-> [!note] 思考题
-> 1. 如果一台机器上八张 GPU 与两块网卡的拓扑是「四卡加一块网卡挂在一颗 CPU 下」，你会把跨节点流量放在哪块网卡上，剩下那张卡做什么用？
-> 2. 关掉 ACS 换来的是性能，失去的是同桥设备的 DMA 隔离。在什么租户结构下你会拒绝这个交换？
-> 3. SR-IOV 的 VF 数量是刚性资源，而共享 RDMA 设备是弹性但争抢的资源。你的集群里哪一类任务该用哪一种？
-> 4. `NCCL_NET_GDR_LEVEL` 设成 SYS 能让跨 NUMA 的链路也用 GDR，但路径仍要经过 CPU。这种「名义上开启」有什么实际意义吗？
-> 5. 如果你的训练框架自己管理显存池，注册 MR 的时机该放在池初始化还是每次通信前？两种做法的代价分别落在哪里？
+1. NVIDIA GPUDirect RDMA Documentation (`nvidia-peermem` 与内核前提): https://docs.nvidia.com/cuda/archive/13.0.0/gpudirect-rdma/index.html
+2. NVIDIA Data Center Driver Installation Guide: https://docs.nvidia.com/datacenter/tesla/driver-installation-guide/
+3. NVIDIA Driver README, *GPUDirect RDMA Peer Memory Client* (与 `nv_peer_mem` 的互斥关系): https://http.download.nvidia.com/XFree86/Linux-aarch64/515.57/README/nvidia-peermem.html
+4. NVIDIA NCCL User Guide, *Environment Variables* (`NCCL_NET_GDR_LEVEL`、`NCCL_IB_HCA`、`NCCL_IB_GID_INDEX`、`NCCL_SOCKET_IFNAME`): https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html
+5. NVIDIA NCCL User Guide, *GPU Troubleshooting* (IOMMU 与 PCIe ACS): https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html
+6. NVIDIA NCCL User Guide, *Logging*: https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/logging.html
+7. NVIDIA Network Operator Deployment Guide for Kubernetes: https://docs.nvidia.com/networking/display/kubernetes25100/deployment-guide-kubernetes.html
+8. K8s Network Plumbing WG, *SR-IOV Network Operator*: https://github.com/k8snetworkplumbingwg/sriov-network-operator
+9. K8s Network Plumbing WG, *Multus CNI Quickstart*: https://github.com/k8snetworkplumbingwg/multus-cni/blob/master/docs/quickstart.md
+10. Linux Kernel Documentation, *The kernel's command-line parameters* (`pci=disable_acs_redir=`、`pci=config_acs=`): https://docs.kernel.org/admin-guide/kernel-parameters.html
+11. `rdma-system(8)` Manual Page (`shared` 与 `exclusive` netns 模式及 `EBUSY` 约束): https://manpages.debian.org/bookworm-backports/iproute2/rdma-system.8.en.html
+12. NVIDIA GPUDirect Storage Troubleshooting Guide (`nvidia-fs`、`cuFile`、`gdscheck.py -p`): https://docs.nvidia.com/gpudirect-storage/troubleshooting-guide/displaying-gds-nvidia-fs-driver-statistics.html

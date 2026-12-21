@@ -1,7 +1,8 @@
 ---
 title: "探索 Kubernetes 网络"
 date: 2026-05-13
-tags: [CNI, Kubernetes, 网络]
+tags: [Kubernetes, 网络]
+keywords: [CNI]
 aliases: [Exploring Kubernetes Networking]
 ---
 

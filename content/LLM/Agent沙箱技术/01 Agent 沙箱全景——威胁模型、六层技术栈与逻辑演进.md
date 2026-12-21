@@ -1,8 +1,8 @@
 ---
 title: "01 Agent 沙箱全景——威胁模型、六层技术栈与逻辑演进"
 date: 2026-08-15
-tags: [Agent, Firecracker, gVisor, KVM, OpenSandbox]
-keywords: [E2B, OpenKruise-Agents, CubeSandbox, OpenShell, execd, MicroVM, RuntimeClass, 威胁模型, 六层技术栈, Agent-Sandbox, Kata-Containers]
+tags: [Agent, Firecracker, KVM, OpenSandbox]
+keywords: [E2B, OpenKruise-Agents, CubeSandbox, OpenShell, execd, MicroVM, RuntimeClass, 威胁模型, 六层技术栈, Agent-Sandbox, Kata-Containers, gVisor]
 aliases: [Agent沙箱全景, Agent沙箱威胁模型, Agent沙箱六层架构]
 ---
 

@@ -1,501 +1,556 @@
 ---
-title: "Istio架构——控制面与数据面的职责分离"
-date: 2026-03-05
-tags: [Istio, 云原生, 服务网格]
-keywords: [Citadel, Envoy, istiod, Pilot, xDS, 控制面, 数据面]
-aliases: []
+title: "02 Istio架构——控制面与数据面的职责分离"
+date: 2026-12-16
+tags: [云原生, 服务网格, Istio, Kubernetes, 分布式系统]
+keywords: [istiod, Pilot, Mixer, Citadel, Galley, xDS, ADS, Delta xDS, EndpointSlice]
+aliases: [Istio架构与控制面数据面分离, istiod与xDS协议]
 ---
 
-# Istio架构——控制面与数据面的职责分离
+# 02 Istio架构——控制面与数据面的职责分离
 
 **摘要：**
 
-上一篇留下一组没有大脑的代理：它们精通"怎么治"，却不知道"治什么"。本文回答的问题就是——这个大脑长什么样，以及它如何同时指挥成千上万个代理而不错乱。文章先论证控制面（Control Plane）与数据面（Data Plane）分离的必然性：治理决策变更频繁、数据面转发必须极致稳定，两者的变更节奏与工程要求截然不同；再回看 Istio 自己走过的弯路——0.1 版拆出 Pilot、Mixer、Citadel 等一组微服务，到 1.5 版（2020 年 3 月）又合并为单进程 istiod，用自身历史演绎了"拆分粒度由变更边界决定"的架构法则；然后拆解 istiod 内部：如何监听 Kubernetes 的声明式资源，如何把 VirtualService 这类高层策略"编译"成 Envoy 能执行的 xDS 配置，Sidecar 如何经准入 Webhook 被自动注入并完成证书签发；最后深入 xDS 协议的机制细节——五种发现类型的分工、聚合发现服务（ADS）如何解决乱序竞态、ACK/NACK 如何维持配置一致性——并以"控制面宕机时数据面会发生什么"收束。读完全文你应当能回答两个问题：一条 YAML 规则要经过哪些环节才能变成代理里的转发行为，以及这条链路上的每一环在故障时的表现。
+上一篇文章把无数只 Envoy Sidecar 代理安放到了每个业务 Pod 身旁，并靠透明流量劫持接管了全部东西向请求；但这些边车本身只知道「怎么代理流量」，却并不知道「后端有哪些新扩容的实例、流量该按什么权重切分、对端证书该信任谁」。本文沿着「控制面与数据面为何分离 → Istio 早期四组件拆分踩坑与单体收敛 → istiod 编译流水线 → xDS 协议与 ADS/Delta xDS 一致性 → 控制面宕机退化演进」为主线，为你彻底讲透 Istio 的核心架构。我们先回溯 Istio 0.1 将控制面硬拆为 Pilot、Mixer、Citadel、Galley 四个组件后如何因热路径跨进程 RPC 与双跳配置转发引爆运维雪崩和延迟倍增，并在 1.5 版本果断合并回单体进程 `istiod`；接着把 `istiod` 解剖为一台无状态的声明式编译器，看清它如何通过 Kubernetes `List-Watch` 监听 CRD 与 `EndpointSlice`、用校验 Webhook 拦截错误、执行防抖合并、不可变快照生成与 `Sidecar` 作用域裁剪；然后系统拆解 LDS、RDS、CDS、EDS、SDS 五类 xDS 资源、聚合流 ADS 的依赖偏序、基于 `nonce` 的乱序覆盖与 ACK/NACK 版本一致性以及增量推送 Delta xDS；最后通过三阶段退化曲线、工作负载证书有效期核对、重连惊群恢复验证与 `istiod` 水平扩容边界，剖析控制面彻底宕机时数据面的真实退化表现。
 
----
+## 控制面与数据面为何必须分家：从 Istio 0.1 的弯路到 istiod 单体收敛
 
-## 第 1 章 为什么要分离：决策与执行的不同物理法则
+今天我和你分享的主题是：Istio 为什么必须把控制面与数据面彻底拆开，以及控制面自身是如何从早期四组件拆分一路自我修正、最终收敛回单体 `istiod` 的。
 
-### 1.1 代理没有大脑会怎样
+在上一篇文章 [[云原生/服务网格/01 服务网格概述——从微服务治理痛点到Sidecar模式|01 服务网格概述]] 中，我们已经弄明白 Sidecar 代理是如何借助同 Pod 共享 Network Namespace 和 `iptables` 重定向接管全部东西向流量的。
 
-不妨设想上一篇的网格在没有任何控制面的状态下运行：集群里一千个 Pod 各自挂着一个 Envoy，每个代理都配置齐全、功能完备，但它们对"后端有哪些实例"一无所知，对"新版本上线怎么分流"一无所知，连证书都没有。要让它工作，唯一的办法是运维把每个代理的配置文件逐个写好——服务发现要手工更新，路由变更要逐个 reload，证书过期要逐个替换。这场景荒谬得一眼可见：治理决策的变更频率是分钟级的（实例增减、灰度调整、证书轮换），而手工变更的吞吐是人天级的，两者之间隔着几个数量级的鸿沟。
+不过，如果集群里现在跑着上千个业务 Pod，每个 Pod 里都蹲着一只配置完备的 Envoy 代理，可此时没有任何统一的大脑来告诉它们「后端新扩容了哪些 Pod IP」「今天灰度要把 10% 流量切给 v2 版本」「哪些客户端证书合法有效」，那么这些代理根本无法运转。
 
-反过来想，有没有可能干脆不要代理、只留一个"大脑"？把所有流量汇聚到一个集中式的智能网关，由它统一做负载均衡、熔断、灰度——这条路 SOA 时代的企业服务总线（ESB）走过，结局是总线自己成为单点瓶颈与部署泥潭。集中的执行把全集群的流量压到一个点上，也让每一次功能升级都变成全量风险。
+要让上千个边车一起有序工作，我们只剩两个极端方案：要么靠运维人员登录每个代理写死静态配置文件，可微服务的实例扩缩容是秒级和分钟级的，手工修改配置绝无可能跟上变化；要么反过来干脆不要分布式边车，把所有集群流量全塞进一个既做决策又做转发的超级中心网关，可这条路在当年 SOA 的 ESB 企业服务总线上已经证明是一条通往单点瓶颈的死胡同。
 
-两条路都走到头，剩下的唯一解就是把"决策"与"执行"拆开：决策集中成控制面，以低频、批量的方式计算策略；执行分散为数据面，以高频、逐包的方式转发流量。控制面像城市规划部门，决定限行规则与车道划分，但自己不站在路口指挥任何一辆车；数据面是街头执勤的交通岗，只严格执行当下生效的规则，不在路口自作主张改规划。规划部门可以整修、升级甚至停摆几天，路口的车照常通行——这正是控制面可用性与数据面可用性解耦的形象说法，后文会把它变成可验证的工程性质。
+于是，现代服务网格走出了第三条路：把「策略计算与配置分发」抽成集中式的控制面（Control Plane），把「逐包拦截与转发执行」留给分布式的 Envoy 数据面（Data Plane）。
 
-### 1.2 Kubernetes 早已给出范式
+这个分工其实就跟现代民航体系里的「机场塔台」和「飞行员」一模一样：塔台（控制面）自己一名旅客都不载，它负责统筹全局气象、跑道占用情况和航线调度规则，并通过无线电（xDS 协议）把指令下发给空域里的所有航班；而每架飞机上的飞行员（Envoy 数据面）只负责按塔台最新的指令稳稳驾驶，哪怕塔台无线电短暂中断十分钟，天上的飞机也绝不会瞬间坠毁，而是按照手头最后一份有效航线继续平稳飞行。
 
-这个"决策与执行分离"的形态并非 Istio 首创。Kubernetes 自己就是这套范式最大规模的实践：用户声明期望状态（Pod 副本数、服务暴露方式），控制器持续监听并把它"调谐"成现实——apiserver 承接声明、etcd 存储状态、控制器与 kubelet 分工执行。这套声明式 API 加调谐循环的架构思想，在 [[01 Kubernetes 的诞生与设计哲学]] 里有完整论述。
+更深一层的技术原因在于，控制面和数据面遵循着两套截然相反的工程物理法则，硬把它们揉进同一个组件只会两头都做不好。
 
-Istio 的设计几乎是对这套范式的镜像复用，只是调谐的对象从"集群里的工作负载"换成了"代理里的转发行为"：
+首先在核心指标和语言选择上，控制面追求的是策略翻译的绝对正确性、配置下发时延和全局视图一致性，它的代码路径离业务数据包足够远，因此选用了生态高度贴合 Kubernetes Informer、研发迭代快的 Go 语言来构建无状态控制器；而数据面站在全集群每一跳流量的必经之路上，它的每一微秒耗时都要被总 QPS 成倍放大，因此只能选用没有任何 GC 停顿抖动、基于事件驱动做零锁转发的 C++ Envoy 引擎。
 
-| | Kubernetes | Istio |
-| :--- | :--- | :--- |
-| 声明的对象 | Pod、Deployment、Service | VirtualService、DestinationRule |
-| 状态存储 | etcd | etcd（经 apiserver） |
-| 调谐者 | 各类控制器、kubelet | istiod |
-| 执行者 | kubelet、容器运行时、内核 | Envoy 边车 |
-| 生效的终点 | 集群的真实状态 | 代理的转发行为 |
+其次在变更节奏和故障爆炸面方面，控制面每天都会因为 Pod 扩缩容和灰度发布进行成百上千次重算，随时支持多副本滚动重启，即便控制面短暂失联，受影响的也仅仅是新规则下发与证书续签；而数据面直接驻扎在成千上万个业务 Pod 内部，必须保持长期稳态运行与平滑连接排水，一旦代理进程故障，所在业务容器的全部网络通信就会立刻被阻断。
 
-理解了这张对照表，Istio 的每一个设计都不再神秘：它把 Kubernetes 用在"工作负载"上的控制器模式，原样套在了"流量行为"上，声明式的好处也随之继承——策略即代码、可评审、可回滚，配置的意图与实现分离。这也是为什么上一篇说"把治理策略建模成 Kubernetes 自定义资源"不是权宜之计，而是这套架构的地基。apiserver 在这条链路里承担的准入与监听职责，[[01 API Server 的角色与整体架构]] 中有系统展开，此处不重复。
+对照这几组截然相反的工程诉求，你就不难理解为什么 Istio 在选型之初就把控制面和数据面拆成两套完全独立的技术栈。
 
-### 1.3 两面的工程要求本就相反
+**控制面与数据面分离的核心工程红利，正是把「变更频繁但允许短暂不可用的策略计算层」和「变更谨慎但必须毫秒级在线的流量转发层」彻底解耦。**
 
-支持分离的更深一层论据，是决策与执行两端的工程要求几乎处处相反，把它们塞进同一个组件只会两头都做不好：
+有意思的是，尽管 Istio 一开始就立下了「控制面与数据面分离」的大旗，但它在控制面自己的架构演进上，却实打实地走过一段长达两年半的巨大弯路。
 
-| 维度 | 控制面的要求 | 数据面的要求 |
-| :--- | :--- | :--- |
-| 核心指标 | 策略正确性与下发时延 | 单跳延迟与吞吐 |
-| 变更节奏 | 分钟级，频繁 | 部署后长期稳定 |
-| 失效后果 | 新策略下不去、证书续不了 | 转发中断，业务直接受损 |
-| 升级方式 | 随时可停可换 | 尽量无感，连接不中断 |
-| 资源形态 | 常规部署，弹性伸缩 | 精简常驻，内存严格受限 |
+2017 年 5 月 Istio 发布 0.1 版本时，正值业界对「微服务拆分」狂热崇拜的巅峰时期。当时的社区几乎把「单体即原罪」奉为教条，于是 Istio 团队顺手把控制面按职能硬生生切成了四个独立部署、独立运行、跨网络通信的微服务组件：
 
-数据面是典型的性能敏感、稳定优先：它的代码路径每一纳秒都被乘以全网格的请求量，任何花哨的抽象都要掂量掂量。控制面是典型的正确性敏感、迭代优先：规则引擎要频繁演进，错误的代价是全局的，但它的计算离数据包足够远，可以用任何方便的实现语言与框架。要求相反的两件事硬合在一起，结果要么数据面背上了控制面的功能包袱变慢，要么控制面为了迁就性能而放弃表达力——分离让各自都用自己最合适的方式演进。后文会看到 Envoy 用 C++ 与事件循环伺候数据面、istiod 用 Go 快速迭代控制面，语言的选择本身就是这份要求对照表的落点。
+1. `Pilot`：负责监听 Kubernetes 服务注册信息并读取流量规则，把它们翻译成 Envoy 认识的 xDS 配置往下推；
+2. `Mixer`：负责在每个请求发生前做进程外策略检查（比如配额、黑白名单校验），并在请求结束后集中收集遥测上报数据；
+3. `Citadel`（最初叫 `Istio-Auth`）：作为集群证书颁发机构（CA），负责给各个工作负载签发并轮换 mTLS 证书；
+4. `Galley`（1.1 版本正式独立引入）：专门负责从 Kubernetes 读取 YAML 配置、做语法校验并再通过 MCP（Mesh Configuration Protocol）转发给 `Pilot` 和 `Mixer`。
 
-### 1.4 分离的代价清单
+从纸面架构图上看，这四个组件职责清晰、各司其职；但一放进真实的生产集群里跑起来，整套控制面立刻引爆了性能雪崩和运维灾难。
 
-公平起见，分离不是免费午餐，它同时引入了三个新问题，本文的剩余部分就是在逐一回答它们：
+在这四块组件里，拖垮整个体系的第一张多米诺骨牌就是 `Mixer`。
 
-- **一致性问题**：成千上万个代理如何及时拿到一致的配置？乱序、丢失、部分失败的配置更新，都可能让不同代理在同一时刻执行不同规则——这是第 5 章 xDS 协议要解决的核心问题；
-- **翻译问题**：人类友好的策略声明（"v2 放 10% 流量"）与机器执行的转发规则之间隔着一整层语义鸿沟，谁来翻译、如何保证翻译不出错——这是第 3 章 istiod 内部的主题；
-- **可用性耦合问题**：控制面自身故障时，数据面会怎样？会不会出现"控制面一抖、全集群断流"的连带失效——这是第 6 章的边界与反例。
+为了实现所谓的「控制面策略插件化解耦」，Istio 早期的设计居然让数据面 Envoy 在转发业务请求时去同步外呼 `Mixer`：每当一个业务请求到达 Envoy，Envoy 的自定义 Filter 必须先挂起转发，把请求属性打包通过 gRPC 跨进程调用远端的 `Mixer` 执行一次 `Check()` 前置检查；等上游服务吐出响应之后，Envoy 还得再发一次 gRPC 调用向 `Mixer` 执行 `Report()` 上报遥测数据。
 
-先把这三个问题挂在这里，然后进入 Istio 的历史——因为这三个问题的答案，一半写在协议设计里，另一半写在 Istio 自己的架构演进教训里。
+我们可以算一笔极其直观的调用账：在一条经过五个微服务的请求链路上，进出两端一共会经过十只 Sidecar Envoy 代理；如果每一次代理都要往外打两次 `Mixer` gRPC 请求，那么用户点击一次按钮，集群内部竟然会额外多出整整 `20` 次跨节点的控制面 RPC 往返。
 
-### 1.5 控制面的职责清单
+虽然社区后来在 Envoy 侧拼命塞进了客户端 `CheckCache` 本地缓存和异步批量上报优化，但只要缓存未命中或者遇到限流配额强校验场景，每跳流量就必须额外跨越进程边界去排队等远端 `Mixer` 返回结果，深调用链下的 P99 尾延迟瞬间成倍飙升，甚至有些大流量集群光是养 `Mixer` 集群消耗的 CPU 就快赶上业务容器本身了。
 
-把"决策"落到枚举，控制面在现代网格里实际承担五类职责：
+更致命的是，这种设计亲手撕毁了控制面与数据面之间最宝贵的「可用性隔离」承诺：一旦 `Mixer` 进程在高峰期 OOM 崩溃或网络抖动，要么数据面因为 `Check()` 超时直接拒流（`policyCheckFailOpen=false` 时全网阻断），要么退回不安全的放行状态，数据面可用性彻底被控制面组件死死拖垮。
 
-| 职责 | 输入 | 输出 |
-| :--- | :--- | :--- |
-| 服务发现聚合 | Kubernetes Service 与 EndpointSlice | 各集群的端点视图（EDS 的数据源） |
-| 策略编译 | VirtualService、DestinationRule 等 CRD | 路由与集群配置（CDS/RDS/LDS） |
-| 身份与证书 | 工作负载的 CSR 请求 | SPIFFE 身份证书（SDS 的数据源） |
-| 作用域裁剪 | Sidecar 声明与命名空间拓扑 | 每个代理可见的配置子集 |
-| 策略分发 | 上述全部 | 经 xDS 的持续推送 |
+而剩下的 `Pilot`、`Citadel` 和 `Galley` 三个组件虽然不在数据面热路径上，却给集群运维团队带来了同样噩梦级的运维雪崩：明明是同一套控制面，运维却必须分别维护四套独立的 Deployment、四套 RBAC 权限、四套内部互信证书、四份日志流和四套监控面板。
 
-清单的每一行都有独立的失效模式与容量模型——发现聚合的瓶颈在 watch 连接数量，策略编译的瓶颈在重算延迟，证书签名的瓶颈在密钥操作，分发的瓶颈在扇出带宽。第 5.5 节要算的那笔推送账只是"分发"一行的账，其余四行的账会在各自主题的篇章里遇到。控制面的资源规划，本质上就是给这五项职责分别建立模型再相加。
+尤其是 1.1 版本引入 `Galley` 后，设计初衷本来是想通过 MCP 协议把底层配置存储从 Kubernetes API 抽象出去，好顺带兼容本地文件或者 Consul 等非 Kubernetes 环境；可现实生产里绝大多数 Istio 集群都跑在 Kubernetes 之上，这层为了「通用抽象」硬加出来的组件，反而把配置路径生生拉长成了「`kube-apiserver` → `Galley` 校验 → MCP gRPC 跨进程推送 → `Pilot` 翻译 → xDS gRPC 推送 → `Envoy`」。每次线上反馈「刚提交的 `VirtualService` 没生效」，工程师根本不知道卡在了 `Galley` 的配置摄入、`Pilot` 的规则编译，还是两者之间那条脆弱的 MCP 通道上；而且这三个组件在代码和功能发布上高度共享同一份网格状态，几乎每次版本升级都要捆绑同进同退，根本不存在什么「独立微服务演进节奏」。
 
----
+**拆分究竟是对还是错，从来不由「微服务教条」裁决，而只由「变更边界」和「调用频率」这两个工程物理约束裁决。**
 
-## 第 2 章 Istio 的自我修正：从组件大杂烩到 istiod
-
-### 2.1 0.1 版的四个组件
-
-2017 年 5 月发布的 Istio 0.1，把控制面按职能拆成了几个独立部署的组件，各自的分工如下：
-
-| 组件 | 职能 | 命运 |
-| :--- | :--- | :--- |
-| Pilot | 把流量规则与服务发现翻译成 Envoy 配置并下发 | 并入 istiod |
-| Mixer | 请求前置检查与遥测收集（进程外策略执行） | 1.5 废弃、1.6 移除 |
-| Citadel | 证书签发与轮换（CA） | 并入 istiod |
-| Galley | 配置的校验与摄入（1.1 引入） | 职能并入 istiod |
-
-这个拆分在今天看来过于激进，但放在 2017 年的语境里并非没有道理：彼时微服务教条正值巅峰，"单体是罪恶"是社区共识，按职能拆分组件是条件反射式的选择。问题在于，拆分的代价很快在工程上显形——第 01 篇批评过 SDK 时代的四堵墙，控制面自己不长记性地重演了一遍。
-
-### 2.2 Mixer：性能账压垮的第一张多米诺
-
-四个组件里 Mixer 的教训最深，值得单独解剖。它的设计是把每一次请求的策略检查与遥测上报都做成**进程外调用**：Envoy 在转发每个请求前，先经 gRPC 调用 Mixer 做前置检查（precheck），请求完成后再调用一次上报（report）——每个业务请求额外引入两次跨进程 RPC。这个设计的动机很宏大：策略与遥测的适配器（Adapter）可以独立于数据面开发和扩展，审计、配额、计费、各种后端都能以插件形式挂进 Mixer，而不用动 Envoy。
-
-代价同样宏大。其一，延迟以倍数叠加上去——调用链上每一跳都多两次 RPC，深链路下的尾延迟被显著拉长；其二，可用性被硬耦合——Mixer 宕机意味着所有前置检查失败，控制面故障直接击穿数据面的转发路径，第 1 章强调的"控制面可用性与数据面可用性解耦"被 Mixer 一项设计全部推翻；其三，为了对抗延迟与可用性问题，社区又给 Mixer 加了大量缓存与旁路逻辑，复杂度进一步膨胀。最终 1.5 版宣布废弃 Mixer，遥测职责下沉回代理进程内完成（指标、日志、追踪在 Envoy 边车里直接产出，细节见 [[06 可观测性——分布式追踪、指标与访问日志]]），1.6 版将组件彻底移除。
-
-> [!note] 设计哲学：性能敏感的路径上，进程外扩展是奢侈品
-> Mixer 的失败不是功能失败，而是位置失败：它把一个"每请求都要执行"的逻辑放到了进程外。工程上有一条朴素的法则——与数据包同频的逻辑必须与数据包同居，与数据包低频的逻辑才可以外置。遥测的聚合、策略的计算可以是进程外的（低频），但逐请求的检查与打点必须内联（高频）。这条法则后来也解释了 Ambient 模式的组件分层——ztunnel 常驻转发、waypoint 按需挂载，感兴趣的读者可先记下，第 07 篇展开。
-
-### 2.3 1.5 版的分久必合
-
-2020 年 3 月发布的 Istio 1.5 做出了那个著名的决定：把 Pilot、Citadel、Galley 合并成单一进程 istiod。社区流传的调侃一针见血——"用微服务架构写成的控制面，最终自己合并成了单体"。但这次"回摆"不是教条崩塌，而是架构法则的胜利，值得把账算清楚：
-
-- **变更边界不存在**：微服务拆分的正当性来自各部分独立变更、独立发布、独立扩缩容。而 Pilot 的规则翻译、Citadel 的证书签发、Galley 的配置摄入，三者共享同一份"网格状态"视图，任何一处改动都牵动其余，它们之间根本不存在独立的变更节奏；
-- **运维成本失序**：四个组件各自有部署、升级、监控、排障的成本，一次问题排查要横跨四套日志与指标——控制面自己长出了 SDK 时代"排障链路长"的毛病；
-- **性能损耗无谓**：组件间本可以用进程内函数调用解决的通信，变成了跨进程的 gRPC 与序列化，纯粹为架构教条付费。
-
-合并成 istiod 后，部署形态从四个负载收敛为一个 Go 进程，运维与排障成本骤降：
-
-- 部署单元从四个收敛到一个，滚动升级与资源规划同步简化；
-- 排障从横跨四套日志收敛到单进程日志与 15014 调试端点；
-- 组件间 gRPC 变为函数调用，配置编译的端到端延迟同步下降；
-- Mixer 的进程外遥测被"代理内产出指标"替代，每请求两次 RPC 的税彻底取消。
-
-拆还是合，从来不是微服务教条能裁决的，只能由变更边界裁决——这是 Istio 用两年弯路换来的、可以写进任何架构手册的教训。
-
-### 2.4 弯路的完整时间线
-
-把 0.1 到 1.5 的演进钉在时间线上，能看出每一步都是对上一步痛点的响应：0.1 四组件起跑（2017 年 5 月）；1.0 宣布生产可用时（2018 年 7 月），Mixer 的性能质疑已经四起；1.1 引入 Galley 想把配置摄入独立成层（2019 年 3 月）；1.3 开始把遥测从 Mixer 向代理内迁移（进程内遥测的雏形）；1.4 继续给 Mixer 加缓存与降级逻辑。每一步都是修补，直到 1.5 承认修补救不了结构、直接合并（2020 年 3 月），1.6 移除 Mixer 残骸（2020 年 5 月）。
-
-两年半的弯路并非全无遗产。其一，istiod 合并后模块内的边界仍沿旧组件划分，代码的可读性资产得以保留；其二，"遥测必须内联"沉淀为架构共识，直接塑造了第 06 篇的可观测性设计；其三，社区对"控制面自身也需要控制复杂度"形成了警惕。弯路本身也是信息量——它以生产规模的代价，替整个行业验证了一遍哪些抽象在这个领域站不住。
-
-### 2.5 istiod 的部署形态
-
-合并后的 istiod 以 Deployment 形式部署在 istio-system 命名空间，多个副本经 Service 对代理提供服务。代理侧连接的端口有三个值得记住：
-
-- **15010**：明文 xDS gRPC 流，集群内网信任前提下使用；
-- **15012**：TLS 加密的 xDS 与证书签发通道，生产环境的默认选择；
-- **15014**：istiod 自身的监控与调试端点，Prometheus 抓取与排障从这里取数。
-
-副本数量与资源配额是控制面容量规划的基本盘——它要扛住的负载是"全部代理的连接保持 + 配置推送扇出"，第 5.5 节会算这笔容量账。
-
----
-
-## 第 3 章 istiod 内部解剖：一台策略编译器
-
-### 3.1 它到底在做什么
-
-剥开所有实现细节，istiod 做的事情可以概括为一句话：把人类声明的高层策略，编译成 Envoy 可执行的底层配置。这个"编译器"比喻经得起推敲，我们把它用足：
-
-- **源码**：用户写的 VirtualService、DestinationRule、Gateway 等自定义资源，加上 Kubernetes 集群的服务与端点信息——这是声明层，语法面向人；
-- **编译过程**：istiod 把这些声明与发现数据组合、求值、裁剪，翻译成 Listener、Cluster、Route 等 Envoy 配置对象——这是中间表示，语义必须与源码严格等价；
-- **目标码**：经 xDS 协议下发的 Envoy 动态配置——这是执行层，只认协议不认意图。
-
-编译器视角立刻带来两条推论。其一，翻译必须保真：源码里一条规则的语义，编译后在任何一个代理上的执行结果都不能走样，这正是 Istio 投入大量一致性测试的原因；其二，编译可以增量：服务实例变化时不必重译全量配置，只重算受影响的部分——这是配置推送性能的根基。
-
-### 3.2 输入侧：监听集群的状态
-
-istiod 的输入有两路。第一路是配置面：用户通过 kubectl 写入的 CRD 对象（VirtualService、DestinationRule、Gateway、Sidecar 等）。istiod 经 apiserver 的 List-Watch 机制建立对这批资源的实时监听——List 拉取全量快照，Watch 增量接收变更，这套机制的细节在 [[05 List-Watch 机制与 Informer 框架]] 中有专门拆解，此处只需明确：istiod 对配置的感知是秒级准实时的，且状态真相始终在 apiserver 背后的 [[06 etcd 与 Kubernetes 的状态存储|etcd]] 里，istiod 自身不持久化任何配置。第二路是发现面：集群的服务与端点（Service、Endpoints、EndpointSlice），同样经 Watch 获得实例的生灭变化。
-
-两路输入合流进 istiod 内部的"网格状态"视图。这个设计有一个常被低估的优点：**istiod 无状态化**——它不保存任何需要持久化的东西，挂掉重启后从 apiserver 重新 List 一遍就能恢复全部认知。这为第 6 章要谈的"控制面水平扩展"埋下伏笔。此外，配置在进入编译前还要过一道校验：Istio 注册了校验类准入 Webhook，语法非法或语义冲突的资源在写入 etcd 之前就被拒绝——把错误挡在声明侧，比让编译器在运行期吞下垃圾要好得多。
-
-### 3.3 处理侧：翻译与裁剪
-
-输入就位后，istiod 把状态翻译成每个代理各自适用的配置。这一步有两个工程要点。
-
-第一是**作用域裁剪**。默认情况下，每个边车理论上需要知道全网格所有服务的配置——服务数过千时，单个代理的配置快照会大到不可接受（内存与推送流量双杀）。Sidecar 自定义资源为此提供作用域声明：egress 部分限定代理可见的命名空间与服务范围，作用域收窄后，istiod 只向该代理推送它需要的子集。裁剪不是锦上添花，而是大规模网格的存活条件。
-
-第二是**翻译的分层**。服务发现数据（哪些实例活着）与策略声明（流量怎么分）被分开处理：实例变化只触发端点配置的增量重算，策略变化才触发路由结构的重编译——把高频的细粒度变化与低频的结构变化分流，推送风暴才能被抑制。这个分流思想在第 5 章的 xDS 类型划分里还会再次出现。istiod 内部承担这次合流的缓冲区，实现里称为推送上下文（push context）：每次重算先构建全网格状态的快照，再按各代理的订阅差异裁剪下发——快照保证了同一轮推送内的一致性，裁剪保证了规模可行性。
-
-### 3.4 输出侧：与 Envoy 的连接管理
-
-istiod 与每个边车之间维持一条长连接（gRPC 双向流）。全网格的代理同时连上来，意味着 istiod 的第一重负载是**连接保持**——万级代理就是万级长连接；第二重负载是**推送扇出**——一次全网格配置变更要向每个代理各推一份。istiod 内部对推送做了防抖与合并（短时间内的多次变更合并为一次推送），但这笔扇出账在集群规模设计时必须提前算，不能等事故来算。
-
-istiod 整体的数据流可以浓缩成下面这张图：
+痛定思痛之后，Istio 社区终于在 2020 年 3 月发布的 Istio 1.5 版本中做出了一次极其果断的架构自我修正，并在随后的 1.6 版本彻底收尾：正式废弃并移除了站在请求热路径上的 `Mixer`，把遥测指标收集和访问日志生成全部内联下沉回 Envoy 代理进程内部（这部分内联遥测架构会在 [[云原生/服务网格/06 可观测性——分布式追踪、指标与访问日志|06 可观测性]] 中展开）；同时把 `Pilot`、`Citadel` 和 `Galley` 合并打包进一个名为 `istiod` 的单一 Go 二进制进程里。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
 flowchart LR
-    subgraph K8s["Kubernetes API Server 与 etcd"]
-        CRD["VirtualService<br/>DestinationRule<br/>Sidecar 等自定义资源"]
-        EP["Service 与<br/>EndpointSlice"]
+    subgraph V1["Istio 0.1–1.4：四组件拆分架构（高延迟与运维雪崩）"]
+        direction TB
+        G1["Galley<br/>配置摄入校验"] -->|"MCP gRPC"| P1["Pilot<br/>xDS 配置编译"]
+        C1["Citadel<br/>CA 证书签发"]
+        ENV1["数据面 Envoy"] -->|"每请求 Check / Report gRPC"| MX["Mixer 独立集群<br/>热路径延迟倍增"]
+        P1 -.->|"xDS 下发"| ENV1
+        C1 -.->|"CSR 签发"| ENV1
     end
-    subgraph istio["istiod（单进程）"]
-        IN["配置摄入与校验"]
-        STATE["网格状态视图"]
-        GEN["配置生成与裁剪"]
-        CA["CA 证书签发"]
-    end
-    subgraph Pod["业务 Pod"]
-        AGENT["istio-agent"]
-        ENVOY["Envoy 代理"]
-    end
-    CRD -->|List-Watch| IN
-    EP -->|List-Watch| STATE
-    IN --> STATE
-    STATE --> GEN
-    GEN -->|"xDS gRPC 长连接"| ENVOY
-    AGENT -->|"CSR 证书请求"| CA
-    AGENT -->|"SDS 下发证书"| ENVOY
 
-    classDef src fill:#f1fa8c,stroke:#282a36,color:#282a36
-    classDef core fill:#bd93f9,stroke:#282a36,color:#282a36
-    classDef data fill:#50fa7b,stroke:#282a36,color:#282a36
-    class CRD,EP src
-    class IN,STATE,GEN,CA core
-    class AGENT,ENVOY data
+    subgraph V2["Istio 1.5+：istiod 单体收敛（进程内调用 + 代理内联）"]
+        direction TB
+        subgraph ID["istiod 单一 Go 进程（模块化代码边界）"]
+            MOD_G["配置校验与摄入"] --> MOD_P["xDS 编译器<br/>(原 Pilot)"]
+            MOD_C["CA 签发引擎<br/>(原 Citadel)"]
+        end
+        ENV2["数据面 Envoy<br/>内联指标/策略过滤器"] <-->|"xDS + CSR gRPC 长连接"| ID
+    end
+
+    V1 -->|"1.5 果断合并并移除 Mixer"| V2
+
+    classDef bad fill:#44475a,stroke:#ff5555,color:#f8f8f2
+    classDef old fill:#44475a,stroke:#ffb86c,color:#f8f8f2
+    classDef good fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+    classDef envoy fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+
+    class MX bad
+    class G1,P1,C1 old
+    class ID,MOD_G,MOD_P,MOD_C good
+    class ENV1,ENV2 envoy
 ```
 
-图里三条通道值得分清：左侧的 List-Watch 是 istiod 对 apiserver 的"感知通道"，右侧的 xDS 是 istiod 对代理的"下发通道"，证书路径（agent 到 CA、SDS 到 Envoy）是第三条独立的信任通道——它将在 [[05 安全——mTLS、认证与授权策略]] 中展开。三条通道共同构成一条完整的治理链路：声明进入、状态合流、配置编译、逐代理生效。
+图 1 Istio 从 0.1–1.4 四组件拆分导致延迟与运维雪崩到 1.5 收敛为单体 istiod 的演进对比
 
-### 3.5 一次编译的全过程：以灰度规则为例
+从上图中不难看出，1.5 版本的合并并不是倒退回混乱的「大泥球」，而是把原先强行架设在进程之间的 MCP 与 gRPC 网络边界重新收拢成 Go 代码包内部清晰的函数调用边界，保留模块化源码组织的同时消除了无谓的序列化开销，并把原本误放在进程外的逐请求策略与遥测动作彻底交还给了数据面 Envoy 自己内联执行。
 
-把抽象的编译过程落到一条具体规则上。假设用户声明了这样一组灰度策略——v2 版本承接 10% 流量：
+合并之后部署在 `istio-system` 命名空间里的 `istiod` 变得极其清爽，它在集群内部一共对外暴露了四个固定职责端口：
 
-```yaml
-apiVersion: networking.istio.io/v1beta1
-kind: VirtualService
-metadata:
-  name: reviews-route
-spec:
-  hosts: [reviews]
-  http:
-  - route:
-    - destination: {host: reviews, subset: v1, weight: 90}
-    - destination: {host: reviews, subset: v2, weight: 10}
----
-apiVersion: networking.istio.io/v1beta1
-kind: DestinationRule
-metadata:
-  name: reviews-dr
-spec:
-  host: reviews
-  subsets:
-  - name: v1
-    labels: {version: v1}
-  - name: v2
-    labels: {version: v2}
-```
+- `15010`：明文 gRPC xDS 通道，通常只用于测试或无 TLS 调试环境；
+- `15012`：基于 TLS 加密的 xDS 通道兼工作负载证书签名请求（CSR）入口，是生产环境的默认核心端口；
+- `15014`：HTTP 调试与监控端点（ControlZ 面板与 `/metrics` 指标抓取），用于观测控制面自身的推送延迟和内存状态；
+- `15017`：HTTPS 准入控制端口（Service `443` 转发至容器 `15017`），专门承接来自 `kube-apiserver` 的 Sidecar 自动注入（Mutating）与 CRD 校验（Validating）Webhook 请求。
 
-istiod 的编译分四步走。第一步，解析与校验：VirtualService 与 DestinationRule 语法合法、host 相互引用闭合、subset 定义齐全——任何一步不过，对象被标记拒绝，Webhook 层就会把错误挡在用户提交的当下。第二步，与发现数据求交：用 subset 的标签选择器在 EndpointSlice 里筛出带对应标签的实例，形成 v1 与 v2 两个端点集合。第三步，生成 Envoy 配置：产出两个 Cluster（reviews 的 v1 池与 v2 池，各自携带负载均衡策略），再产出一条路由规则——匹配 host reviews 的请求按 90 与 10 的权重转发到两个 Cluster。第四步，经 xDS 下发：CDS 推两个 Cluster、EDS 推两组端点、RDS 推路由表，代理即刻具备执行能力。
-
-这个过程里最值得玩味的是第二步——**策略与拓扑的交点**。VirtualService 只声明"v1 90%、v2 10%"，哪些实例算 v1 完全由发现数据决定；滚动更新时策略一字未改，端点集合却在变，于是策略部分的配置（路由表）纹丝不动、端点部分的配置（EDS）增量更新——分层翻译的必然性，在这条最常见的规则里就看得明明白白。反过来，如果实例标签打错（Pod 没有 version: v2 标签），第二步求交的结果就是空集，代理侧表现为"v2 集群无健康端点"——策略声明与基础设施现实之间的每一次错位，最终都以数据面的一类具体故障显形，这是排障时把两类配置放在一起看的理由。
-
----
-
-## 第 4 章 Sidecar 注入与生命周期：代理从哪来
-
-### 4.1 注入的三种方式
-
-控制面编译好配置只是内功，代理还得先"住进"每个 Pod。Istio 提供三种注入方式，覆盖不同的使用场景：
-
-| 方式 | 触发条件 | 适用场景 |
-| :--- | :--- | :--- |
-| 命名空间级自动注入 | 命名空间带 istio-injection=enabled 标签 | 全命名空间统一接入，最常见的默认选项 |
-| Pod 级注解注入 | Pod 带 sidecar.istio.io/inject="true" | 个别工作负载精细化开关 |
-| revision 级注入 | 命名空间带 istio.io/rev 标签 | 灰度升级控制面时的版本对齐 |
-
-三种方式的底层机制是同一个：Kubernetes 的变更准入 Webhook（MutatingAdmissionWebhook）。Pod 创建请求经过 apiserver 的准入控制链时，apiserver 调用 istiod 注册的注入 Webhook，istiod 检查 Pod 的命名空间标签与注解，符合条件就把 Pod 对象原地改写——塞进 istio-proxy 容器与初始化容器定义——再交回调度流程。准入链的完整机制在 [[04 准入控制器深度解析]] 中有专门拆解，与 [[03 授权机制——RBAC 深度解析]] 所在的准入校验环节共同构成 apiserver 的两道闸门。这里只强调注入在语义上的关键点：**注入发生在对象落库之前**，因此调度器、kubelet 看到的 Pod 自始至终就是双容器的，没有任何事后补装的动作——这好比汽车出厂就装配安全带，而不是卖出去之后再进厂改装，前者的可靠性天然高于后者。
-
-用 kubectl 视角看，注入的开关与验证各只有一条命令：
+不仅如此，合并成单一 Deployment 之后，控制面本身的金丝雀灰度升级也变得异常简单。运维团队只需要在集群里同时部署带不同 `istio.io/rev` 标签的两套独立 `istiod` 实例，然后逐个命名空间切换标签并重启业务 Pod 即可验证：
 
 ```bash
-# 开启命名空间级自动注入
-kubectl label namespace default istio-injection=enabled
-
-# 注入成功的直观信号：READY 列从 1/1 变为 2/2
-kubectl get pods -n default
+$ istioctl install --set revision=1-24 -y
+$ kubectl label namespace orders istio.io/rev=1-24 --overwrite
+$ kubectl rollout restart deployment -n orders
 ```
 
-### 4.2 代理的启动序列
+在这三条命令背后，新旧两套 `istiod` 控制面共享同一份 etcd 里的服务拓扑，但各自只通过 Webhook 接管属于自己版本标签的命名空间，真正实现了控制面版本的灰度切流；与此同时，我们还可以直接访问 `istiod` 的 `15014` 调试端点（例如 `/debug/syncz` 或 `/debug/edsz`）查看单进程内存里的全部推送状态，排障再也不用跨四个微服务去对表。
 
-Pod 被调度到节点后，注入的容器按依赖次序启动，这个序列值得逐帧看一遍，因为每一帧都对应一类生产故障：
+至此，Istio 用两年半的弯路帮整个云原生行业验证了一条硬核工程律：**凡是与数据包同频的逻辑必须与代理同进程内联，只有低频的全局配置编译与身份签发才适合外置进无状态控制面 `istiod`。**
 
-1. **初始化容器写劫持规则**：istio-init（或新版由 istio-cni 在节点网络配置阶段完成）向 Pod 的网络命名空间写入 iptables 重定向规则，此后应用的任何出入流量都会被引向代理端口——上一篇已详述，此处不赘；
-2. istio-agent 先于 Envoy 就绪：代理容器里实际跑着两个进程——Envoy 与 istio-agent。agent 先启动，向 istiod 的 CA 发起证书签名请求（CSR），拿到工作负载证书后经 SDS（Secret Discovery Service） 接口交给 Envoy，全程私钥不出代理容器（信任链的完整设计见下一篇）；
-3. **Envoy 拉取配置**：Envoy 与 istiod 建立 xDS 流（下一章的主角），拿到监听器、集群、路由的完整配置后进入就绪状态；
-4. **应用容器启动**：Pod 状态转为 Ready，流量开始进入。
+## istiod 的内部流水线：一台面向流量的声明式编译器
 
-序列里藏着一个经典的时序坑：劫持规则在第 1 步就生效了，而 Envoy 要到第 3 步才能承接流量——窗口期内应用若已启动并发起请求，就会撞上没有监听的端口。Istio 的 `holdApplicationUntilProxyStarts` 选项把业务容器调整为在代理就绪后启动，代价是 Pod 启动时间变长。窗口期问题的根源在于注入把"两个进程的启动顺序"变成了同一 Pod 内的强依赖，这是 Sidecar 模式的结构性约束之一，第 07 篇谈 Ambient 时还会回头引用。
+剥开 Go 源码里的层层包装，`istiod` 内部每天干的事情其实可以用一句特别形象的话概括：**它本质上就是一台无状态的面向集群流量的声明式编译器。**
 
-### 4.3 升级与重建：边车模式的运维惯性
+我们在 [[云原生/Kubernetes核心原理与架构/04 声明式 API 的真正含义——从 kubectl apply、PATCH 合并到 Server-Side Apply|04 声明式 API 的真正含义]] 中已经深入理解过 Kubernetes 的声明式编程范式，而 Istio 正是把这套范式原封不动地平移到了网络治理域：人类编写的 `VirtualService`、`DestinationRule`、`Gateway` 等自定义资源（CRD）是「高级源码」，集群里的 `Service` 和 `EndpointSlice` 是动态变化的「拓扑输入」，`istiod` 内部的 `ConfigGenerator` 负责把这两者求交、求值、裁剪，最终编译成机器级的 Envoy xDS「目标指令集」。
 
-注入还决定了一件常被低估的事：Sidecar 的升级等于 Pod 的重建。代理以容器形态存在于每个 Pod 的 spec 里，换成新版本镜像就必须滚动重建全部 Pod——在千级 Pod 的集群里，这是一次需要分批、错峰、盯控制面的运维行动。Istio 用 revision 机制缓解这个痛点：多个版本的控制面可以并行运行（istio-1-20 与 istio-1-21 各一套），命名空间通过 istio.io/rev 标签选择接入哪个版本，逐个命名空间切换、验证、推进，控制面升级因此可以灰度；但代理镜像的最终落地仍然以 Pod 重建为终点。这个"升级惯性"是边车模式的固有成本，也是 Ambient 模式把代理移出 Pod 的核心动机之一，此处先立此存照。revision 灰度升级的标准序列值得记录，它把一次控制面升级拆成了可控的多步：
+要看清这台编译器是怎么运转的，我们可以沿着「输入监听 → 防抖聚合 → 内存快照编译 → 作用域裁剪」这条流水线逐段往下走。
 
-1. 部署新版本 revision 的 istiod（新旧两套并存，各自独立服务）；
-2. 在预发命名空间把 istio.io/rev 标签切到新版本，验证配置下发与注入行为；
-3. 逐个生产命名空间切换标签，切过的命名空间里新创建的 Pod 即由新版控制面管理；
-4. 观察全网格的同步状态（proxy-status）与推送延迟，稳定后下线旧 revision。
+首先是输入端。与传统控制器一样，`istiod` 自身并不持久化存储任何业务状态或路由表到磁盘，所有持久化真相全部存放在 `kube-apiserver` 背后的 etcd 里；`istiod` 启动后做的第一件事，就是通过我们在 [[云原生/Kubernetes核心原理与架构/08 List-Watch 与 Informer 架构——Reflector、DeltaFIFO、Indexer 与控制器工作队列|08 List-Watch 与 Informer 架构]] 中拆解过的 Informer `List-Watch` 机制，同时建立对两路核心资源的实时监听。
 
-序列里有一条暗线：标签切换改变的是"新 Pod 的注入来源"，存量 Pod 的边车仍是旧模板注入的版本——控制面的灰度与数据面的灰度在这个机制里被严格区分，两把钥匙各开各的锁。
+第一路是配置面，包括用户提交的所有 Istio 网络与安全 CRD（`VirtualService`、`DestinationRule`、`Gateway`、`Sidecar`、`PeerAuthentication`、`AuthorizationPolicy` 等）。
 
-> [!warning] 生产避坑：注入 Webhook 的失败策略要提前想清楚
-> istiod 宕机时，注入 Webhook 会调用失败，此时的行为取决于 Webhook 的失败策略（failurePolicy）——配置为 Fail 时，Pod 创建会被拒绝，全集群无法扩容与重启；配置为 Ignore 时，Pod 会退化为"无边车"状态照常创建，流量裸奔进网格，两种结果都不理想。生产实践要么给 istiod 配置足够的副本与 PDB 保证可用性，要么接受 Ignore 策略下"短暂无代理"的降级窗口并配合告警。这个选择题没有标准答案，但必须是有意识的选择，而不是默认值的意外。
+在它们真正落库写进 etcd 之前，API Server 还会先调用 `istiod` 注册在 `15017` 端口上的 `ValidatingAdmissionWebhook`，把明显违背语法、正则错误或字段冲突的非法规则当场拦截在提交阶段，避免脏配置流进编译期污染其他代理——比如你把两条路由的权重之和错写成了 `110`，提交时终端就会立刻收到如下拦截报错：
 
-### 4.4 注入进去的是什么：模板解剖
+```bash
+$ kubectl apply -f bad-virtualservice.yaml
+Error from server: error when creating "bad-virtualservice.yaml": admission webhook "validation.istio.io" denied the request: configuration is invalid: total destination weight 110 != 100
+```
 
-注入不是魔法，注入器只是把一份容器模板改写进 Pod 对象。模板的核心构件值得点名，因为每一项都对应生产里的一类配置与故障：
+这条原原本本并入 `istiod` 进程内部的校验闸门（原本属于独立组件 `Galley` 的职责），保证了只有语义合法的配置源码才能进入后面的编译流水线。
 
-- istio-init 初始化容器（或由 istio-cni 接管）：向 Pod 网络命名空间写 iptables 劫持规则，需要 NET_ADMIN 能力；
-- istio-proxy 容器：镜像内含 Envoy 与 istio-agent 两个进程，以 uid 1337 运行——上一篇防回环的 owner 匹配依赖这个固定 uid；
-- **健康探针改写**：代理在 15021 端口接管应用探针，注入时把应用的 readinessProbe 重写到代理上，避免"应用健康而代理未就绪"的错判；
-- **身份凭据挂载**：ServiceAccount 令牌挂进代理容器，作为向 CA 发起 CSR 时证明身份的凭据；
-- **生命周期控制**：`holdApplicationUntilProxyStarts` 等启动顺序选项，落点就在模板的 lifecycle 字段。
+第二路则是集群服务发现面，也就是 Kubernetes 原生的 `Service` 与 `EndpointSlice` 资源。
 
-理解模板结构还有一层运维含义：代理的资源请求与上限、镜像版本、日志级别都在注入模板里定义，调整它们不需要动业务方的工作负载清单——平台团队在一处改模板，全网格的新 Pod 统一生效。这是治理能力平台化的又一次体现：业务团队的 Deployment 保持在"我只关心怎么跑"的状态，代理的运维参数被平台层的模板接管。
+这里非常值得单独解释一下为什么现代 Istio（以及 Kubernetes 本身）要用 `EndpointSlice` 替代早期单一的 `Endpoints` 对象。
 
-### 4.5 卸载与退出：反向的工程问题
+在早期大集群里，一个拥有 `500` 个后端 Pod 的核心服务，所有 Pod IP 和端口全部塞在同一个 `Endpoints` 对象里，体积轻易达到 `50 KB` 以上；只要在滚动更新期间哪怕只有 `1` 个 Pod 发生重启换 IP，API Server 就必须把这整份 `50 KB` 的庞大对象重新序列化并通过 Watch 广播给所有订阅它的 `istiod` 副本与节点 `kube-proxy`——一次 `500` 副本的滚动更新（约 `1000` 次加减事件）就会凭空制造出数十 MB 级别的冗余控制面序列化流量。
 
-接入有路径，退出也要有路径，而退出的路径常常更考验设计。移除 istio-injection 标签只影响"之后的 Pod"——已注入的 Pod 依然带着边车与劫持规则运行，业务流量仍在经过代理；要彻底退出，要么逐个工作负载重建 Pod，要么接受"半进半出"的过渡态长期共存。更微妙的是过渡期的流量语义：重建了一半的集群里，有边车的 Pod 之间走 mTLS，与无边车 Pod 通信时要退回明文——这正是下一篇要讲的 PERMISSIVE 模式存在的理由之一。退出成本高的根源在注入机制本身：代理长在 Pod 的 spec 里，与 Pod 同生共死，这是边车模式的又一个结构性约束。架构决策时把"进得来"与"出得去"一起评估，是对任何基础设施的基本礼貌。
+而拆分成 `EndpointSlice` 后，每个分片默认最多只装 `100` 个端点，单实例变动只会触发所属那一个分片的增量推送，瞬间把 `istiod` 与 `kube-apiserver` 之间的 List-Watch 带宽和反序列化 CPU 压低了一个数量级。
 
+两路 `List-Watch` 事件合流进 `istiod` 内存后，接下来最容易在生产高峰期压垮控制面的，是集群发生大规模滚动更新时的事件风暴。
+
+试想一下，某核心业务正在把 `300` 个副本从 v1 滚动发布到 v2，短短几秒钟之内，Kubernetes 会连续产生上百次 `EndpointSlice` 增量变更事件。如果每来一条事件 `istiod` 就立刻重算全集群配置并向几千个 Envoy 发起一轮推送，控制面 CPU 瞬间就会被推送扇出打满。
+
+为了对抗这种震荡，`istiod` 在编译前端内置了一个非常精巧的防抖合并器（Debounce），主要由控制面环境变量 `PILOT_DEBOUNCE_AFTER`（默认 `100ms`）和 `PILOT_DEBOUNCE_MAX`（默认 `10s`）控制：当第一个变更事件到达时，`istiod` 并不马上触发推送，而是先等 `100ms` 观察后续还有没有接踵而至的事件；如果 `100ms` 内持续有新变更，就把计时窗口不断向后滑动并把所有变更合并进同一批，直到超过 `100ms` 再无新事件、或者总等待时长触及 `10s` 上限，才统一生成一份只读的不可变网格状态快照——在 Istio 源码 `pilot/pkg/model/push_context.go` 里，这份核心数据结构就叫作 `PushContext`。
+
+把 `PushContext` 设计成「不可变只读快照」有着极其重要的并发考量：在大型集群里，`istiod` 往往需要同时向数千条并发的 Envoy gRPC 推送流写入配置，而与此同时 API Server 还在源源不断地涌入新的 `EndpointSlice` 变更。正因为每一轮推送使用的 `PushContext` 一旦构建完毕就绝不在原地修改，成百上千个并行的推送协程就可以全程无锁地读取这份快照完成编码，下一轮变更则在后台从头生成一份全新的 `PushContext` 实例平滑替换，彻底消除了全局读写锁竞争导致的推送卡顿。
+
+不仅如此，这台编译器还拥有一套控制全局编译开关的「编译参数配置」，即保存在 `istio-system` 命名空间 `istio` ConfigMap 里的 `meshConfig`（包括默认连接池超时、全网格全局访问日志开关、mTLS 协商默认行为以及代理并发线程数模板等）。`ConfigGenerator` 在编译每一份 `VirtualService` 时，都会把这份全局 `meshConfig` 与当前命名空间的局部变量合并求值，再按事件影响面区分推送路径并配合 `PILOT_PUSH_THROTTLE` 控制并发推送度：如果是纯粹的 Pod 实例扩缩容（仅 `EndpointSlice` IP 变化），`istiod` 走轻量级增量路径，只重算受影响服务的 `EDS` 端点配置并推送给相关代理；只有当用户修改了 `VirtualService` 或 `DestinationRule` 这类策略结构时，才会触发全量依赖路由（`RDS`/`CDS`/`LDS`）的重编译。
+
+你可以直接算一笔扇出量账单，来感受防抖合并和下一节要讲的作用域裁剪在万级集群里有多关键。
+
+假设一个集群里共有 `5000` 个注入了 Envoy Sidecar 的业务 Pod（对应控制面保持 `5000` 条 gRPC 长连接），某核心服务在滚动更新期间短短 3 秒内触发了 `50` 次 `EndpointSlice` 变更：如果不做防抖合并也不做裁剪，控制面就要把 `50` 次更新逐个向 `5000` 只代理各推一遍，总计产生 `250000` 次全网格推送扇出；而加上 `Debounce` 把 `50` 次变动压成 `1` 批、再由 `Sidecar` CRD 把真正依赖该服务的下游消费方收窄为 `200` 只代理之后，这一波滚动更新产生的真实推送量就从 `250000` 次直降到了 `200` 次——足足差了三个数量级。
+
+接下来，就是决定大规模生产集群能否活下去的另一道关键工序：作用域裁剪（Scoping）。
+
+在默认情况下，Istio 假设网格里的每一个服务都可以访问其他任意命名空间里的所有服务。这就导致集群一旦增长到上千个 `Service`、上万个 Pod，`istiod` 编译出来的默认全网格配置快照就会包含几千个 `Cluster` 和几千条 `Listener` 规则，不仅每只 Envoy Sidecar 要白白吃掉好几百 MiB 内存去存根本用不上的上游路由，控制面每次全量推送的扇出流量也会呈几何级数膨胀。
+
+为了打破这种浪费，Istio 专门提供了 `Sidecar` 自定义资源和 `exportTo` 字段。比如在下面这份声明中，我们明确告诉 `istiod`：`orders` 命名空间里的所有代理出站时只需要看见当前命名空间、`istio-system` 和 `payments` 这三个命名空间里的服务就够了，同时配合下游服务上的 `exportTo: ["."]` 阻止内部私有服务向全网格暴露：
+
+```yaml
+apiVersion: networking.istio.io/v1
+kind: Sidecar
+metadata:
+  name: default
+  namespace: orders
+spec:
+  egress:
+  - hosts:
+    - "./*"
+    - "istio-system/*"
+    - "payments/*"
+```
+
+当 `istiod` 的 `ConfigGenerator` 在编译阶段读取到这份 `Sidecar` 资源时，它会精准裁剪该命名空间下所有 Envoy 的 `PushContext` 订阅视图，把原本几千个不相干服务的 `LDS`/`CDS`/`EDS` 统统剔除，使单台 Envoy 内存占用和控制面推送带宽直接下降一个数量级。
+
+需要留意的是，如果同一个命名空间里混跑着几十个互不相干的服务，整命名空间统一放开依赖还是太宽了，这时你可以在 `Sidecar` 资源里继续加上 `workloadSelector` 标签选择器，把依赖清单精细收窄到某一个具体的应用微服务级别，甚至连入站 `ingress` 端口监听列表一并声明清楚，不给代理多生成哪怕一条多余的监听器或集群条目。
+
+除此之外，`Sidecar` CRD 里还有一个在安全与出站边界管控上极其好用的选项叫作 `outboundTrafficPolicy.mode`。默认情况下它设置为 `ALLOW_ANY`，意味着哪怕某个外部域名没有注册进网格服务目录，Envoy 也会放行请求走内部的 `PassthroughCluster` 原样转发出去；而一旦你在高安全合规业务里把它切到 `REGISTRY_ONLY`，凡是没有通过 `ServiceEntry` 显式声明过的外部地址，Envoy 在出站拦截这一关就会直接拒绝连接，从而把外联风险严格限制在声明式白名单里。
+
+把上述整个内部协作串联起来，我为你画出了 `istiod` 从监听 Kubernetes 状态到产出 xDS 指令的完整编译流水线图。
+
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart LR
+    subgraph K8S["Kubernetes API Server 与 etcd"]
+        CRD["VirtualService / DestinationRule<br/>Sidecar / Gateway CRD"]
+        EP["Service 与 EndpointSlice"]
+    end
+
+    subgraph ISTIOD["istiod 控制面编译器"]
+        IN["Informer List-Watch<br/>实时缓存"] --> DEB["Debounce 防抖合并<br/>(100ms–10s 窗口)"]
+        DEB --> PC["PushContext 快照<br/>(不可变网格视图)"]
+        PC --> GEN["ConfigGenerator<br/>策略编译 + Sidecar 裁剪"]
+        CA["内置 CA 引擎<br/>签发 SPIFFE 证书"]
+    end
+
+    subgraph DATA["业务 Pod 数据面"]
+        ENVOY["Envoy 代理<br/>消费 xDS 快照"]
+        AGENT["istio-agent<br/>本地私钥 + SDS 交付"]
+    end
+
+    CRD -->|"Watch"| IN
+    EP -->|"Watch"| IN
+    GEN -->|"ADS gRPC 流式推送 (:15012)"| ENVOY
+    AGENT -->|"CSR 签名请求 (:15012)"| CA
+    AGENT -->|"本地 UDS SDS 推送"| ENVOY
+
+    classDef k8s fill:#44475a,stroke:#f1fa8c,color:#f8f8f2
+    classDef ctrl fill:#44475a,stroke:#bd93f9,color:#f8f8f2
+    classDef data fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+
+    class CRD,EP k8s
+    class IN,DEB,PC,GEN,CA ctrl
+    class ENVOY,AGENT data
+```
+
+图 2 istiod 控制面通过 List-Watch 监听、防抖合并与 PushContext 编译生成 xDS 配置的内部流水线
+
+如上图所示，左侧的 Kubernetes `List-Watch` 负责感知集群现实与策略意图，中间的 `Debounce` 和 `PushContext` 保证同一轮编译视图的原子一致性，右侧则通过加密的 `15012` gRPC 通道分别完成 xDS 配置推送和工作负载 CSR 签名。
+
+为了让这个「编译过程」彻底落地而不是停留在抽象概念上，我们不妨拿最常见的 90/10 灰度发布规则亲自走一遍编译过程。假设用户在集群里提交了如下 `VirtualService` 与 `DestinationRule`：
+
+```yaml
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: reviews-canary
+spec:
+  hosts:
+  - reviews.default.svc.cluster.local
+  http:
+  - route:
+    - destination:
+        host: reviews.default.svc.cluster.local
+        subset: v1
+      weight: 90
+    - destination:
+        host: reviews.default.svc.cluster.local
+        subset: v2
+      weight: 10
 ---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: reviews-subsets
+spec:
+  host: reviews.default.svc.cluster.local
+  subsets:
+  - name: v1
+    labels:
+      version: v1
+  - name: v2
+    labels:
+      version: v2
+```
 
-## 第 5 章 xDS 协议深潜：配置如何正确地流动
+当这份 YAML 落库之后，`istiod` 会在内存里执行完整编译操作，把这份面向人类的策略同时翻译成 Envoy 认识的三组底层配置结构（为便于观察核心关联，下面展示了编译后等价的精简 `RDS` 路由、`CDS` 集群与 `EDS` 端点对象）：
 
-### 5.1 五种发现类型：各管一段
+```json
+{
+  "rds_route_config": {
+    "name": "9080",
+    "virtual_hosts": [{
+      "name": "reviews.default.svc.cluster.local:9080",
+      "domains": ["reviews.default.svc.cluster.local", "reviews", "10.96.12.88"],
+      "routes": [{
+        "match": { "prefix": "/" },
+        "route": {
+          "weighted_clusters": {
+            "clusters": [
+              { "name": "outbound|9080|v1|reviews.default.svc.cluster.local", "weight": 90 },
+              { "name": "outbound|9080|v2|reviews.default.svc.cluster.local", "weight": 10 }
+            ]
+          }
+        }
+      }]
+    }]
+  },
+  "cds_clusters": [
+    { "name": "outbound|9080|v1|reviews.default.svc.cluster.local", "type": "EDS", "lb_policy": "ROUND_ROBIN" },
+    { "name": "outbound|9080|v2|reviews.default.svc.cluster.local", "type": "EDS", "lb_policy": "ROUND_ROBIN" }
+  ],
+  "eds_cluster_load_assignment": {
+    "cluster_name": "outbound|9080|v2|reviews.default.svc.cluster.local",
+    "endpoints": [{ "lb_endpoints": [{ "address": "10.244.2.11", "port_value": 9080 }] }]
+  }
+}
+```
 
-xDS 不是一个协议，而是一族发现协议的统称，每种类型负责配置模型里的一段。Istio 场景下最常用的五种：
+请重点对照这组编译产物里的四个咬合环节：首先，在最前端的 `LDS` 层，`istiod` 会为 `reviews` 的 `9080` 端口生成名为 `10.96.12.88_9080` 的虚拟出站监听器，上面挂着的 HTTP 连接管理器通过 `rds.route_config_name: "9080"` 指向下面的路由表；其次，`istiod` 根据 `DestinationRule` 里的两个 `subset`，在 `CDS` 里编译出 `outbound|9080|v1|reviews...` 和 `outbound|9080|v2|reviews...` 两个独立的上游集群；接着，`istiod` 把 `VirtualService` 的 90/10 权重分流规则写入 `RDS` 的 `"9080"` 路由表并指向上面那两个 `Cluster` 名称；最后，也是最容易踩坑的一步发生在端点求交——`istiod` 拿着 `version: v1` 和 `version: v2` 这两个标签选择器，去 `EndpointSlice` 缓存里匹配对应的真实 Pod IP 列表，生成各自的 `EDS` 端点集合 `10.244.2.11:9080`。
 
-| 类型 | 全称 | 管什么 | 典型变更来源 |
-| :--- | :--- | :--- | :--- |
-| LDS | Listener Discovery Service | 监听器及其过滤链（15006、15001 端口怎么配） | 网格扩容、端口策略变化 |
-| CDS | Cluster Discovery Service | 上游集群定义（每个服务一个集群） | 新服务注册、Subset 变化 |
-| EDS | Endpoint Discovery Service | 集群内的端点列表（哪些实例活着） | 实例扩缩容、滚动更新 |
-| RDS | Route Discovery Service | HTTP 路由表（路径、Header、权重分流） | VirtualService 变更 |
-| SDS | Secret Discovery Service | 证书与密钥（mTLS 的身份材料） | 证书签发与轮换 |
-| SRDS | Scoped Route Discovery Service | 路由配置的分片拆分（超大规模路由表） | 特大网格的路由治理 |
-| VHDS | Virtual Host Discovery Service | 虚拟主机条目的动态增删 | host 极多的特殊场景 |
+这也就立刻解释了一个线上最常遭遇的幽灵事故：如果你只改好了 `VirtualService` 和 `DestinationRule`，却忘记给新部署的 Pod 打上 `version: v2` 标签，那么 `istiod` 依然会忠诚地编译出 90/10 的权重路由和 `v2` 集群名，只是求交后 `eds_cluster_load_assignment` 里属于 `v2` 的端点列表是一个空集。
 
-后两种在常规网格里较少直接感知，列出只为图谱完整——它们的出现同样遵循"变更粒度对齐推送粒度"的同一逻辑：哪里有高频细粒度的变更需求，xDS 就在哪里长出新的类型。
+结果就是 `10%` 命中了 `v2` 的请求在 Envoy 侧全部直接撞上 `503 no healthy upstream`。理解了「策略声明与发现拓扑求交」这一步，你在排障时就永远不会把配置失误和网络不通混为一谈。
 
-五类的变更频率差异极大：EDS 随滚动更新分钟级变动，RDS 随发布策略小时级变动，LDS/CDS 天级变动，SDS 按证书周期轮换。这个频率分布正是 istiod"翻译分层"的协议映射——高变的走轻量推送，低变的走结构更新，两者互不拖累。
+## 深入 xDS 协议族：五类发现资源、ADS 有序流与 Delta xDS
 
-五类对象里，Listener 与 Cluster 是理解配置模型的钥匙。Listener 是"流量从哪里进代理"的入口描述——监听哪个端口、入口先过哪些过滤器，Envoy 收到包的第一件事就是按端口找到对应 Listener；Cluster 是"流量往哪里出"的出口描述——一个上游服务对应一个或多个 Cluster（不同 subset 各一个），负载均衡策略、连接池上限、异常剔除都挂在 Cluster 上。中间的 RDS 路由表负责"从入口到出口的映射"：路径、Header、权重决定这一次请求进哪个 Cluster 的哪个 subset。入口、映射、出口三层各自独立配置又相互引用，xDS 把它们拆成三种发现类型正是这个分层结构的直接映射。
+`istiod` 在内存里把配置编译好之后，下一步就是要通过网络把它们安全、有序、一致地送达全集群成千上万台 Envoy 代理里，承担这一通信契约的正是大名鼎鼎的 xDS 协议族。
 
-### 5.2 协议的骨架：请求、响应与确认
+xDS（Discovery Service）并不是某一个单一的接口，而是由 Envoy 社区提出、后来演化为云原生「通用数据面 API（Universal Data Plane API）」的一整组基于 gRPC 双向流式传输的配置发现协议统称，其中的字母 `x` 代表着被发现配置对象的类型缩写。
 
-xDS 的传输层是 gRPC 双向流：代理主动连向 istiod 建立长连接，随后双方的对话有一个固定节奏——代理发出订阅请求（声明自己要哪类配置、订阅哪些资源），istiod 推送响应（携带完整或增量的配置资源与一个随机数 nonce），代理校验后回发确认。这个节奏里有两个保命设计，值得逐个拆开。
+在 Istio 服务网格日常运行中，绝大多数配置下发都围绕五类最核心的发现服务展开：
 
-其一是 nonce 防错序。istiod 每次推送都带一个新 nonce，代理确认时必须引用收到的最后一个 nonce。若代理还在处理第 N 版推送时收到了第 N+1 版，它会以 N+1 的 nonce 确认，istiod 由此知道 N 版的处理已被跳过，立即以最新状态重新推送——乱序与过期推送在协议层就被识别和纠正，代理不会停留在中间状态。
+1. LDS（Listener Discovery Service，监听器发现服务）：负责告诉 Envoy 应当监听哪些端口以及端口上面挂接的过滤链结构。在 Istio Sidecar 里，LDS 下发的核心对象就是守候在 `15001` 的 `virtualOutbound` 出站通配监听器和守候在 `15006` 的 `virtualInbound` 入站监听器，以及由可见服务生成的各端口虚拟分发监听器；
+2. RDS（Route Discovery Service，路由发现服务）：负责下发 HTTP 七层路由表（即 `RouteConfiguration`），定义匹配哪个 `Host`、前缀或请求头后按什么权重和超时参数转发到哪个上游 `Cluster`。把 RDS 从 LDS 里单独拆出来的工程原因非常直接：平时变更 `VirtualService` 权重只需要推一次轻量的 RDS，根本不需要重建下层的 TCP Listener，从而保证既有长连接零中断；
+3. CDS（Cluster Discovery Service，集群发现服务）：负责定义逻辑上的上游目标集群（比如前面看到的 `outbound|9080|v1|reviews.default.svc.cluster.local`），并在上面挂载负载均衡算法、连接池并发阈值、异常点被动剔除策略以及上游 TLS 传输配置；
+4. EDS（Endpoint Discovery Service，端点发现服务）：负责维护每个 `Cluster` 名下真正存活着哪些 Pod `IP:Port` 端点（即 `ClusterLoadAssignment` 资源），并附带可用区亲和（Locality）权重和健康状态。把高频变动的实例 IP 列表从低频变动的 `Cluster` 元数据里剥离成独立协议，是 xDS 能够扛住万级 Pod 滚动更新的核心前提。不仅如此，`istiod` 还会顺带读取每个业务 Pod 所在 Kubernetes 节点上的拓扑标签（`topology.kubernetes.io/region` 和 `topology.kubernetes.io/zone`），把同一可用区内的端点塞进优先度最高的同一个 `locality_lb_endpoints` 分组里，让 Envoy 平时天然优先把流量就近发给同机房或同可用区的下游实例，只有在本地可用区实例全部健康失守时才自动跨区溢出。
+5. SDS（Secret Discovery Service，密钥发现服务）：负责下发工作负载 mTLS 通信所需的 X.509 身份证书、私钥以及用来校验对端的根 CA 证书束。
 
-其二是 NACK 带错误回执。代理若发现推送的配置无法接受（譬如引用了不存在的集群、字段语义不合法），会回发 NACK 并附上错误详情，同时继续用上一版有效配置运行。这条链路的价值在于把"配置错误"从静默故障变成了可观测的信号——istiod 侧能明确看到某个代理拒绝了哪版配置、为什么拒绝。排障时，代理侧的 `config dump` 与 istiod 侧的推送日志两端对齐，配置不一致问题基本无所遁形。
+这里有必要把 SDS 在 Pod 内部的本地安全握手机制完整走一遍，因为它是整套零信任体系里极容易被误解的一环：
 
-一轮完整的对话由两类报文承载，核心字段及其分工如下：
+第一步，容器启动时，`istio-agent` 进程直接在当前 Pod 内存里生成一对非对称公私钥（私钥从一开始就只留在本地内存，绝不通过网络发往外部）；第二步，`istio-agent` 读取 kubelet 通过 Projected Volume 挂载进容器 `/var/run/secrets/tokens/istio-token` 路径的 ServiceAccount JWT 令牌，连同公钥一起拼装成 CSR 签名请求，沿着 TLS 加密通道发往 `istiod` 的 `:15012` 端口；第三步，`istiod` 内置 CA 向 `kube-apiserver` 的 `TokenReview` 接口核实这枚 JWT 令牌合法无误后，签发一张绑定了 `spiffe://cluster.local/ns/<ns>/sa/<sa>` 身份标识、默认有效期 `24 小时` 的工作负载证书返回给 `istio-agent`；第四步，`istio-agent` 通过 Pod 本地的 Unix Domain Socket（`/etc/istio/proxy/SDS`）以标准 xDS SDS 协议把证书链与本地私钥推送给同一容器里的 Envoy。
 
-| 字段 | 方向 | 作用 |
-| :--- | :--- | :--- |
-| type_url | 双向 | 标识交互的发现类型（LDS/CDS/RDS/EDS/SDS） |
-| version_info | 请求 | 代理当前已应用的配置版本 |
-| response_nonce | 请求 | 回执最近一次收到的 nonce（ACK/NACK 都靠它） |
-| resource_names | 请求 | 订阅的资源清单，增量语义的核心 |
-| error_detail | 请求 | NACK 时携带的拒绝原因 |
-| nonce | 响应 | istiod 为本次推送打的序号 |
-| resources | 响应 | 配置资源本体（全量为全集，增量为差量） |
+**整个证书签发与交付流程中，工作负载的私钥自始至终没有离开过所在 Pod 半步，彻底消除了私钥跨网传输被窃听或截获的风险。**
 
-字段虽少，组合起来的语义相当完备：代理用 version_info 声明"我到哪了"，用 resource_names 声明"我要什么"，istiod 用 nonce 标记"这次给你的算第几版"，代理用 response_nonce 加 error_detail 回答"收到没有、对不对"。读懂这张表，排障日志里的 xDS 对话就从天书变成了流水账。
+为了方便你把这五类协议与控制面的对应关系记牢，我把它们的核心分工、输入来源和变更节奏汇总在了下面这张对照表里：
+
+| xDS 类型 | 英文全称 | 管辖的 Envoy 对象 | 在 Istio 里的主要编译来源 | 典型变更频率 |
+| :--- | :--- | :--- | :--- | :--- |
+| LDS | Listener Discovery Service | `Listener` 监听端口与过滤链 | `Service` 端口、网格出入站模板、`Gateway` | 低频（天级或服务增删） |
+| RDS | Route Discovery Service | `RouteConfiguration` 七层路由表 | `VirtualService` HTTP 匹配与分流规则 | 中频（发布与灰度调整） |
+| CDS | Cluster Discovery Service | `Cluster` 逻辑集群、LB 与熔断策略 | `Service`、`DestinationRule`（含 Subset） | 低频至中频 |
+| EDS | Endpoint Discovery Service | `ClusterLoadAssignment` 实例 IP 列表 | Kubernetes `EndpointSlice` | 高频（秒级扩缩与滚动更新） |
+| SDS | Secret Discovery Service | TLS 证书链、私钥与校验信任根 | `istio-agent` 向 `istiod` CA 发起的 CSR | 周期性（默认 24 小时前自动轮换） |
+
+把这五类资源各自通过独立的 gRPC 双向流下发给 Envoy，听起来已经很合理了——但真正去写过协议状态机的工程师一眼就会看出，如果让几条流各跑各的，马上就会在分布式并发环境下撞上一个致命的「跨流依赖乱序竞态」。
+
+假设用户刚刚上线了一个 `reviews` 服务的 `v2` 新版本：先提交了一份声明了 `v2` subset 的 `DestinationRule`，紧接着又在 `VirtualService` 里把 `10%` 流量指给了 `v2`。在 Envoy 数据面内部，这些资源之间有着严格的单向引用依赖：`RDS` 里的路由指向 `CDS` 里的集群，`CDS` 里的集群指向 `EDS` 里的端点，而 `LDS` 里的监听器又引用着 `RDS` 路由表名称。
+
+如果 `CDS`、`EDS`、`LDS`、`RDS` 分别走四条彼此毫无顺序约束的独立 TCP/gRPC 流下发，由于操作系统线程调度和网络传输延迟波动，乱序竞态就会变成家常便饭。
+
+我们不妨把那个最经典的乱序故障完整推演一遍：假设负责下发集群定义的 `CDS` 流刚好因为控制面侧队列拥塞晚到了 `300 ms`，而负责下发路由表的 `RDS` 流却顺畅地提前到达了 Envoy；此时 Envoy 内部生效的 `RDS` 路由表里已经开始把 `10%` 的真实生产请求指给名为 `outbound|9080|v2|reviews...` 的新集群，可 Envoy 自己的集群表里根本还没有这个 `v2` 集群的定义。结果就在这 `300 ms` 的时间窗口里，所有命中的灰度流量在代理内部找不到对应集群，全部直接暴毙返回报错；同理，如果先收到引用新路由名称的 `LDS` 而 `RDS` 还没到，新监听器甚至根本无法激活服务。
+
+为了在协议层面彻底消灭这种乱序竞态，Envoy 专门设计了 **ADS（Aggregated Discovery Service，聚合发现服务）**。
+
+此外，对于一些路由规则多达上万条的超大型边缘网关场景，Envoy 协议族里还额外提供了 `SRDS`（Scoped Route Discovery Service）和 `VHDS`（Virtual Host Discovery Service），用来把巨型 `RDS` 路由表进一步拆分成按作用域或按虚拟主机域名按需加载的细粒度资源，不过在常规微服务 Sidecar 网格里，上面这五类基础协议加上 ADS 已经能够覆盖绝大部分日常编排诉求。
+
+ADS 的核心思想简单到极致：既然多条流之间无法保证先后顺序，那就把 `LDS`、`RDS`、`CDS`、`EDS` 所有类型的订阅与响应全部收拢复用在同一条单一的 gRPC 双向流（`StreamAggregatedResources`）里。
+
+在 Istio 中，所有 `istio-proxy` 边车默认一律通过 ADS 通道连接 `istiod`；因为只剩下一条流，`istiod` 就可以在发送端严格按照依赖拓扑的偏序来序列化推送顺序——永远先推 `CDS`，再推 `EDS`，接着推 `LDS`，最后才推 `RDS`（同理先确保证书就绪再激活监听器）。顺序问题不再靠网络运气的偶发收敛，而是变成了单条协议流上确定性的状态机保证。
+
+紧接着，我们再来看 xDS 协议在单条流上是如何靠 `version_info`、`nonce` 以及 ACK/NACK 机制守住最终一致性的。
+
+每当 Envoy 与 `istiod` 建立好 ADS 流之后，双方交互的基本报文是 `DiscoveryRequest`（代理发给控制面）和 `DiscoveryResponse`（控制面推给代理），它们的真实字段语义可以浓缩为下面这段协议交互片段：
+
+```protobuf
+// istiod -> Envoy：下发一批新集群配置
+DiscoveryResponse {
+  type_url: "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+  version_info: "2026-12-16T10:15:30Z/42",
+  nonce: "42a9e1b0-7c1d-4e55-9a21-001122334455",
+  resources: [ /* 序列化的 Cluster 对象列表 */ ]
+}
+
+// Envoy -> istiod：校验失败时回发 NACK，version_info 停留在旧版本，response_nonce 回执新序号
+DiscoveryRequest {
+  type_url: "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+  version_info: "2026-12-16T10:10:02Z/41",
+  response_nonce: "42a9e1b0-7c1d-4e55-9a21-001122334455",
+  error_detail: { code: 3, message: "cluster 'v2' has invalid outlier_detection config" }
+}
+```
+
+读懂上面这两段报文里的三个字段，你就真正掌握了 xDS 一致性协议的精髓：
+
+第一是 `nonce`（每次推送的唯一随机序号）防止乱序与过期覆盖。每当 `istiod` 推送一次新配置，都会生成一个全新的 `nonce`；Envoy 收到并处理完后，回发 `DiscoveryRequest` 时必须把刚才收到的 `nonce` 填进 `response_nonce`。
+
+我们可以顺着并发推送时的竞争窗口推演一遍 `nonce` 是怎么救命的：假如集群高频变更期间，`istiod` 先推送了第 41 版（`nonce=n4`），仅仅 `50 ms` 之后还没等 Envoy 的确认包飞回来，第 42 版（`nonce=n5`）又被推了出去；随后 Envoy 处理完第 41 版把 `response_nonce=n4` 的 ACK 发回控制面。`istiod` 收到这包确认后一比对，发现自己最新发出去的序号明明是 `n5` 而不是 `n4`，立刻就判断出第 41 版已经是个过期的陈旧应答，绝不会误以为 Envoy 已经同步到了最新状态，而是安心等待带有 `response_nonce=n5` 的确认回执到来才把该代理标记为 `SYNCED`。
+
+第二是 `version_info` 与 `error_detail` 共同构成的 NACK 拒绝回滚保护。当 Envoy 收到一份内部引用残缺或参数非法的配置时，Envoy 不会鲁莽地把正在运行的好配置覆盖掉导致全站断网，而是直接丢弃这批坏配置，保持自身 `version_info` 依然停留在上一版健康的 `"41"` 版本上继续转发存量流量，同时把 `response_nonce` 填成 `"42a9e1b0..."` 并在 `error_detail` 里写明具体错误原因发回给 `istiod`。这样一来，故障瞬间从静默丢失变成了控制面日志和指标里一条清晰可观测的 NACK 告警。
+
+这里也有一个协议实现上的重要细节值得留意：在收到一条包含非法规则的推送并发回 NACK 之后，如果控制面没有产生更新的配置版本，Envoy 只会针对这一个 `nonce` 回复一次 NACK 并继续安稳地跑在旧版本上，而不会陷入无休止的重试 NACK 风暴把 gRPC 信道打死。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
 sequenceDiagram
-    participant E as Envoy 边车
-    participant I as istiod
-    E->>I: 订阅 CDS（Cluster 列表）
-    I-->>E: 推送 Cluster 集合（nonce-1）
-    E->>I: ACK（response_nonce=nonce-1）
-    E->>I: 订阅 EDS（各 Cluster 的端点）
-    I-->>E: 推送端点列表（nonce-2）
-    E->>I: ACK（response_nonce=nonce-2）
-    Note over E,I: 滚动更新触发实例变化
-    I-->>E: 增量推送 EDS 变更（nonce-3）
-    E->>I: NACK（配置校验失败，附错误）
-    I-->>E: 修正后重新推送（nonce-4）
-    E->>I: ACK（response_nonce=nonce-4）
+    participant E as "Envoy Sidecar"
+    participant I as "istiod (ADS 单流)"
+
+    E->>I: "1. 订阅 CDS（version_info=''）"
+    I-->>E: "2. 按偏序先推 CDS（version=41, nonce=n1）"
+    E->>I: "3. 校验通过，发送 ACK（version=41, response_nonce=n1）"
+    I-->>E: "4. 接着推 EDS（version=41, nonce=n2）"
+    E->>I: "5. ACK（version=41, response_nonce=n2）"
+    I-->>E: "6. 再推 LDS 与 RDS（version=41, nonce=n3）"
+    E->>I: "7. ACK（version=41, response_nonce=n3）"
+
+    Note over E,I: "用户误提交一条引用非法参数的变更"
+    I-->>E: "8. 推送变更 CDS（version=42, nonce=n4）"
+    E->>I: "9. 校验失败 NACK（version 维持 41, response_nonce=n4, error_detail=...）"
+    Note over E: "Envoy 继续沿用第 41 版有效配置正常转发"
+    I-->>E: "10. 修正后重推（version=43, nonce=n5）"
+    E->>I: "11. 校验通过 ACK（version=43, response_nonce=n5）"
 ```
 
-### 5.3 ADS：一条流上解决乱序竞态
+图 3 基于单一 ADS 流按依赖偏序推送配置与 ACK/NACK 版本保护的协议时序
 
-五种类型各自的流足够传输配置，却带来一个协议设计者必须面对的竞态：不同类型的更新之间存在**依赖顺序**。最典型的是 Listener 引用 Cluster、HTTP 连接管理器引用路由配置——若代理先收到 LDS 的更新、其中引用的 Cluster 还没经 CDS 下发，配置在代理侧校验就会失败；RDS 与其所属 Listener 的关系同理。要让配置在代理侧永远自洽，推送必须满足"CDS 先于 EDS、CDS/RDS 先于 LDS"这类偏序。
+从上图中不难看出，在 ADS 加上 `nonce` 与 NACK 三重机制的严密防护下，任何一次配置下发要么在 Envoy 原子生效并推进版本号，要么被安全拦截在旧版本上并把确切错误吐回给控制面。
 
-逐条流各自维护顺序是不够的——两条独立 gRPC 流之间没有全局的先后保证，乱序仍会发生。解决方案是 ADS（Aggregated Discovery Service，聚合发现服务）：所有类型的订阅与推送都收拢到同一条 gRPC 流上，istiod 在单流内按依赖偏序串行提交所有更新。Istio 的边车一律经 ADS 与 istiod 通信，也就是说，你在生产环境看到的永远是"一条流管所有配置"。这个设计把协议正确性问题收束到单点上，是 xDS 能支撑大规模网格的关键一步——顺序一旦成为正确性的前提，就把它做成协议的义务，而不是实现的运气。
+不过，随着网格规模突破几千个服务、上万个 Pod，经典版 xDS 协议暴露出了另一层传输效率瓶颈，这就是「全量状态推送（State of the World，简称 SotW）」与「增量推送（Delta xDS）」的分野。
 
-补充一句 ADS 的适用边界：它是 Istio 场景的标配，却不是 xDS 的强制项。自管 Envoy 的团队（不经 istiod，直接对接自研控制面）可以选择非 ADS 的分离流，代价是自己维护类型间的推送顺序；Envoy 社区保留两种模式，是把"顺序保证"的复杂度明码标价交给使用方选择。Istio 替你选了 ADS——理解了第 5.3 节的竞态，就知道这个默认值的分量。
+在传统的 SotW 模式下，每当某一个资源类型（哪怕只有其中 1 个元素）发生变化时，控制面就必须在 `DiscoveryResponse` 里把这一整类资源当前全部有效的对象完整打包塞进去推给代理（或者在订阅模型里重推全量集群清单）。
 
-### 5.4 全量与增量：EDS 的流量经济学
+对于变化极少的 `LDS` 或 `CDS` 这通常还能接受，但对于每秒都在滚动变更的集群而言，假设一个大型网格里有 `3000` 个服务，每次只变更 1 个服务的配置却要反复序列化并向几千个代理广播全量列表，控制面的网卡出流量与每个代理侧的反序列化 CPU 都会白白烧掉。
 
-xDS 有两种推送粒度：全量（State of the World） 每次推送该类型的完整配置，增量（Incremental xDS） 只推送发生变化的资源。对 LDS/CDS 这类低频结构配置，全量推送的体积可以接受；但对 EDS——端点列表——全量的代价是灾难性的：一个千服务万实例的网格里，滚动更新一个 Deployment 会触发 EDS 变更，如果每次变更都推全量端点快照，istiod 的出口带宽与代理的解析 CPU 都会为"传输大量没变的数据"买单。增量 EDS 只下发增删的端点，把推送体积从"与网格规模成正比"压到"与变更规模成正比"——这就是 3.3 节"翻译分层"思想在协议层的落点：推送的粒度必须与变更的粒度对齐。
+于是 Envoy 在 v3 协议里正式标准化了 Delta xDS（增量 xDS，接口为 `DeltaAggregatedResources`），报文结构一眼就能看清它的减负逻辑：
 
-### 5.5 推送风暴与容量账
+```protobuf
+// Envoy 重连控制面时通过 initial_resource_versions 声明自己手头已有的资源版本
+DeltaDiscoveryRequest {
+  type_url: "type.googleapis.com/envoy.config.cluster.v3.Cluster",
+  initial_resource_versions: {
+    "outbound|9080|v1|reviews.default.svc.cluster.local": "v41"
+  }
+}
 
-把前面的机制串起来，可以算 istiod 的容量账了。触发推送的源有三类：实例变更（滚动更新、弹性伸缩，触发 EDS）、策略变更（VirtualService 发布，触发 RDS/LDS/CDS）、证书轮换（触发 SDS）。规模化的网格里，一次全集群滚动更新会让成百上千个 EDS 变更密集发生，istiod 要在防抖窗口内合并变更，再向每个代理各推一份——扇出量是"变更数 × 代理数"。万级代理的网格里，这笔扇出足以把配置不足的 istiod 压垮，表现就是配置下发延迟飙升、代理长时间拿不到新端点，滚动更新期间出现 503（no healthy upstream）。对应的工程手段按优先级排列：
+// istiod 仅推送发生新增、修改的资源与被删除的资源名，不再重传未变对象
+DeltaDiscoveryResponse {
+  resources: [ { name: "outbound|9080|v2|reviews.default.svc.cluster.local", version: "v42", resource: ... } ],
+  removed_resources: [ "outbound|8080||legacy-app.default.svc.cluster.local" ],
+  nonce: "delta-91c2a"
+}
+```
 
-1. Sidecar 作用域裁剪：从源头缩小每个代理的订阅面，推送量直接下降一个量级；
-2. **istiod 水平扩容**：多条连接分摊扇出，代价是对 apiserver 的 watch 压力上升（见第 6.5 节）；
-3. **滚动更新分批限速**：压平变更峰值，给防抖窗口留出合并空间。
+借助上面这种将 `resources`（仅含本次增改对象）与 `removed_resources`（仅含待移除对象名）拆开的增量语义，一次局部扩缩容或服务上下线的推送数据包体积，直接从与「全集群服务总量 `O(N)`」成正比压缩到了与「当次变更资源数 `O(delta)`」成正比；同时当 Envoy 断线重连到另一个 `istiod` 副本时，控制面依据 `initial_resource_versions` 就能只补推缺失或过期的差量部分。在现代大规模 Istio 生产部署中，开启 `PILOT_ENABLE_DELTA_ADS` 增量推送已经是压低控制面推送风暴的标准手段。
 
-三条手段都不复杂，复杂的是在故障发生前意识到它们是同一笔账的三个科目。压垮发生前，istiod 通常会先亮三个信号：15014 端口上的推送延迟指标抬升（从毫秒级爬向秒级）、代理侧 proxy-status 出现 STALE（推送长时间未确认）、滚动更新期间 no healthy upstream 的 503 零星出现。三个信号按此顺序出现，基本就是扇出账爆掉的完整剧本。
-
-### 5.6 排障实操：站在代理视角看配置
-
-xDS 的排障利器，是把"代理视角的配置"显式拉出来与声明比对。istioctl 提供了一组按对象类型切片的命令：
+在日常生产排障时，要验证这套 xDS 链路究竟同步到了哪一环，最直接的动作就是用 `istioctl` 站在代理的视角把三端状态当场核对一遍：
 
 ```bash
-# 全网格代理与 istiod 的同步状态：SYNCED 为一致，NOT SENT、STALE 都要警惕
-istioctl proxy-status
+$ istioctl proxy-status
+NAME                                    CLUSTER        CDS        LDS        EDS        RDS        ISTIOD
+productpage-v1-6c8f7d9b4c-x7k2p.default Kubernetes     SYNCED     SYNCED     SYNCED     SYNCED     istiod-7b9d8c4f5-k2x8m
+reviews-v2-5d8f9c6b7-m4p9q.default      Kubernetes     SYNCED     STALE      SYNCED     SYNCED     istiod-7b9d8c4f5-k2x8m
 
-# 看某个代理视角的路由表：VirtualService 被编译成了什么，一眼见底
-istioctl proxy-config routes deploy/productpage-v1 -n default
+$ istioctl proxy-config routes productpage-v1-6c8f7d9b4c-x7k2p -n default --name 9080
+NAME     DOMAINS                                VIRTUAL SERVICE
+9080     reviews, reviews.default + 1 more...   reviews-canary.default
 
-# 看集群与端点：subset 是否编译、端点是否纳入、EDS 推送是否到达
-istioctl proxy-config clusters deploy/productpage-v1 -n default
-istioctl proxy-config endpoints deploy/productpage-v1 -n default
+$ istioctl proxy-config endpoints productpage-v1-6c8f7d9b4c-x7k2p -n default --cluster "outbound|9080|v2|reviews.default.svc.cluster.local"
+ENDPOINT            STATUS      OUTLIER CHECK     CLUSTER
+10.244.2.11:9080    HEALTHY     OK                outbound|9080|v2|reviews.default.svc.cluster.local
 ```
 
-这组命令的价值在于**视角的彻底切换**：kubectl 看到的是"集群里声明了什么"，proxy-config 看到的是"这个代理真的会怎么转发"。多数"VirtualService 不生效"的工单，最终都终结在 `proxy-config routes` 的输出里——要么规则根本没被编译进路由表（命名空间作用域或 host 不匹配），要么编译了但匹配优先级被更具体的规则抢先。把 3.5 节的编译四步记在脑子里，再对着这组命令逐段核对，编译链路上断在哪一节，通常十分钟内有答案。
+先盯紧第一条命令 `proxy-status` 输出里的四列资源同步状态：`SYNCED` 代表 `istiod` 最新下发的 `nonce` 已经被这只 Envoy 用 ACK 确认生效；一旦你看见了 `STALE`，说明控制面已经发出了更新但迟迟没有等到该代理的 ACK（通常是 `istiod` 发生推送阻塞、代理 CPU 饥饿或发生 NACK）；而 `NOT SENT` 则代表这组配置压根还没推出去。
 
----
+紧接着第二和第三条 `proxy-config` 命令会直接拉取 Envoy 本地 `15000/config_dump` 管理端口里的真实生效快照，分别核对 `RDS` 路由规则和 `EDS` 最终算出来的 `v2` Pod IP 端点是不是真的处于 `HEALTHY` 状态。把「声明侧 `kubectl get`」与「控制面 `proxy-status`」以及「代理侧 `proxy-config`」三者一对照，任何一条配置失踪问题都能立刻被精确切分到「没编译出来」「没推送过去」还是「被代理 NACK 拒收」这三种根因之一。
 
-## 第 6 章 边界与反例：控制面失效时会发生什么
+## 控制面彻底宕机时，数据面到底会发生什么
 
-### 6.1 数据面的自治能力
+聊到这里，我们已经把 `istiod` 的演化、编译流水线与 xDS 协议全部拆了个底朝天。现在让我们用文章开头立下的那个核心工程检验标准来拷问一遍这套架构：**假如集群里的 `istiod` 控制面因为配置误删或者节点雪崩彻底宕机了，数据面上的成千上万个业务容器和 Envoy 到底会发生什么？**
 
-控制面与数据面分离的架构红利，最终要在故障时刻兑现。istiod 彻底宕机时，网格的行为逐项盘点如下：
+很多初学者只记住了一句半吊子结论：「控制面挂了不影响数据面流量」，结果真到了线上故障演练或者事故复盘时就彻底抓瞎——因为事实远比那句话精细得多，如果把控制面宕机后的真实表现按时间轴铺开，你会亲眼看到三个截然不同的退化阶段：
 
-| 场景 | 表现 | 依赖机制 |
-| :--- | :--- | :--- |
-| 存量流量转发 | 完全正常 | Envoy 按最后已知配置继续执行 |
-| 存量 mTLS 通信 | 短期正常 | 证书默认 24 小时有效期，到期前仍可解密验签 |
-| 滚动更新与扩缩容 | 端点变更不生效 | EDS 无法推送，新实例进不了负载均衡池 |
-| 新 Pod 注入 | 取决于 Webhook 失败策略 | Fail 拒绝创建，Ignore 裸奔创建 |
-| 证书到期后 | mTLS 失败 | CSR 与 SDS 都需要 istiod 在线 |
-| 策略变更 | 全部冻结 | 配置编译与推送中断 |
+第一阶段是宕机初期（约 `T+0` 到 `1 小时`以内）的稳态自治期。此时所有正在运行的服务间存量长连接、新建普通 HTTP 请求、既有 90/10 权重路由规则，以及基于既有有效证书的 mTLS 双向加密通信，全都能 100% 照常工作。
 
-这张表是"控制面可用性与数据面可用性解耦"的精确含义：解耦的是存量转发，不解耦的是变更能力。控制面宕机不会立刻断流，但会让网格失去"应变能力"——持续不了多久，"不能变的系统"在故障演练或业务高峰面前就会露出第三种失效形态。把控制面当成交换机里的控制板来对待——它挂了转发还在，但没有人会因此推迟修它——这个心智模型才算立住了。
+原因在前面已经交待得很清楚了：Envoy 转发数据包时从不实时请示控制面，它的内存中已经缓存了最后一份通过校验且生效的 `LDS`/`RDS`/`CDS`/`EDS` 与 `SDS` 证书快照，所有流量照旧走本地内存路由表和连接池高速穿行。
 
-证书的时效值得单独展开，因为它是失效清单里最隐蔽的一项。工作负载证书默认 24 小时有效期，签发依赖 istiod 在线；istiod 宕机一小时内，一切如常——证书还远未到期；宕机超过一天，存量证书陆续到期，CSR 无法续签，mTLS 连接开始批量失败，故障以"越过了某个时间门槛后逐渐蔓延"的形态出现。这类"延迟显形的失效"最难归因——故障发生时的告警（mTLS 握手失败）与真正的根因（一天前 istiod 宕机）隔着一整个时间轴，把证书有效期、istiod 恢复时间与告警阈值放进同一张时间线里推演，是网格运维演练的标准科目。
+第二阶段发生在宕机几分钟后且集群出现拓扑波动的变更冻结期。虽然现有流量还在转发，但整个网格已经彻底丧失了对集群变更的感知能力：如果此时刚好有某个下游服务因为流量激增触发了 HPA 自动扩容出 `10` 个新 Pod，或者某个旧 Pod 因为 OOM 被 kubelet 重建并换上了新的 Pod IP，由于 `istiod` 已经宕机，这些 `EndpointSlice` 变化再也无法通过 `EDS` 推送到上游调用方的 Envoy 里。
 
-### 6.2 一个值得推演的反例
+结果就是：新扩容的 10 个健康 Pod 一滴流量都分不到，而那个已经死亡的旧 Pod IP 却依然躺在各个上游 Envoy 的负载均衡池里，直到上层业务打过去报错触发 Envoy 被动异常点检测将它临时剔除——在这几秒到十几秒的检测窗口里，线上直接就会冒出一波 `503 UF` 或 `503 UC` 报错。与此同时，任何新提交的 `VirtualService` 灰度发布或紧急限流规则全部彻底冻结，无法下发。
 
-用第 1.3 节的一致性问题做一个反事实推演：如果没有 ADS 与 nonce，滚动更新期间会发生什么？实例 A 下线、实例 B 上线，两次 EDS 推送在两条流上乱序到达某代理——代理先应用了"B 上线"，再应用了"A 下线"，若 A 的下线推送因网络抖动丢失，代理的负载均衡池里就长期挂着一个已死的端点，部分请求持续撞向它，错误率小幅但顽固地抬升，而任何单点的日志都看不出问题。这类"陈旧配置"故障在协议设计上被 nonce 与 ACK/NACK 消灭了——重推、纠错、版本对齐都有章法。协议的每一条设计都能对应一类它要消灭的故障，这是读协议的正确姿势。反过来说，当你接手一个自研配置分发系统时，不妨拿 xDS 当对照清单逐项检查：乱序有没有兜底、错误有没有回执、版本有没有协商——三个问题任何一个答不上来，那份系统里就埋着同类故障的种子。
+不仅如此，新 Pod 能不能被创建出来，完全取决于安装网格时 `MutatingAdmissionWebhook` 上配置的那一行 `failurePolicy` 策略：如果设为严格的 `Fail`（阻止无边车 Pod 绕过安全基线），`kube-apiserver` 调用 `istiod` `:15017` 注入接口超时失败后，会直接拒绝创建全集群任何带注入标签命名空间下的新 Pod，导致业务连紧急手动扩副本都扩不出来；而如果设为容错降级的 `Ignore`，新 Pod 倒是能强行启动，可因为里面没注入 `istio-proxy` 也没有 mTLS 证书，去调用网格里开启了 `STRICT` mTLS 的老服务时照样握手失败报错（在过渡期开启 `PERMISSIVE` 兼容模式虽然能保住明文连通性，却也暂时降级了零信任防线，详细策略会在 [[云原生/服务网格/05 安全——mTLS、认证与授权策略|05 安全]] 中进一步展开）。
 
-### 6.3 一页速查：配置链路故障定位清单
+第三阶段则是藏在时间轴深处、也是整个控制面宕机事件里最具有毁灭性的一颗定时炸弹——**宕机超过 24 小时后的工作负载证书过期悬崖。**
 
-把本文所有机制收拢成一份排障清单，配置类故障按序逐项核对，绝大多数在第五步之前见分晓：
+为了贯彻零信任安全理念，Istio 默认由 `istiod` CA 给每个业务 Pod 签发的 SPIFFE 工作负载证书有效期只有短短 `24 小时`（通常在有效期过半或约 12 至 19 小时左右由 `istio-agent` 主动向 `istiod` 发起 CSR 自动续签）。
 
-1. 声明是否存在且合法：kubectl get 对应 CRD，校验 Webhook 是否拒绝过提交；
-2. 声明的作用域是否覆盖目标代理：命名空间、exportTo、Sidecar 作用域三处都可能收窄可见性；
-3. proxy-status 里该代理是否 SYNCED：NOT SENT 看连接，STALE 看推送延迟；
-4. proxy-config 里编译产物是否存在：routes、clusters、endpoints 逐层核对；
-5. 代理是否 NACK 过：istiod 日志查 error_detail，字段级错误会在这里现形；
-6. 注入是否真的发生：READY 是否 2/2、劫持规则是否写入（第 01 篇的三个误区）；
-7. 证书链是否健康：SDS 是否拿到证书、有效期是否临近（6.1 节的时间线）；
-8. 以上全部正常而行为仍异常：进入数据面内部，Envoy 的过滤链与连接池（下一篇的主题）。
+如果运维团队看到 `istiod` 宕机后觉得「反正业务流量目前没受影响，明天白天上班再修」，那么在前二十个小时里，监控面板上确实可能风平浪静；可一旦时间越过 `24 小时` 大关，全集群成千上万只 Envoy 手里持有的工作负载证书就会像多米诺骨牌一样批量失效，新建立的 mTLS 连接与续签握手在一瞬间全面崩塌，引发全网范围的雪崩断流。
 
-### 6.4 多集群一笔带过
+在日常巡检或故障演练时，你甚至不需要拆开证书文件，直接通过 `istioctl` 就能一眼看到某只边车代理当前所持有的工作负载证书究竟还剩多少寿命：
 
-跨集群场景下控制面的形态有两类：主从模式（primary-remote，多集群共用一套 istiod）与多主模式（multi-primary，每集群自持一套 istiod、经东西向网关同步身份与服务发现）。前者运维简单但控制面成为跨集群单点，后者故障域隔离更彻底但配置一致性要靠纪律维持。这个话题展开是独立的一章，本专栏从简，两种拓扑的取舍先记一张表：
+```bash
+$ istioctl proxy-config secret productpage-v1-6c8f7d9b4c-x7k2p -n default
+RESOURCE NAME     TYPE           STATUS     VALID CERT     SERIAL NUMBER                        NOT AFTER                NOT BEFORE
+default           Cert Chain     ACTIVE     true           29384710928374651928374651928374     2026-12-17T10:15:30Z     2026-12-16T10:13:30Z
+ROOTCA            CA             ACTIVE     true           10293847561029384756102938475610     2036-12-13T10:00:00Z     2026-12-16T10:00:00Z
+```
 
-| 维度 | 主从（primary-remote） | 多主（multi-primary） |
-| :--- | :--- | :--- |
-| 控制面数量 | 一套，跨集群服务 | 每集群一套 |
-| 故障域 | 控制面是全局单点 | 集群间天然隔离 |
-| 配置一致性 | 单点声明，天然一致 | 需要纪律与工具维持 |
-| 适用阶段 | 起步与容灾演练 | 大规模与多地部署 |
+盯紧输出里 `default` 这一行最后的 `NOT BEFORE` 与 `NOT AFTER` 时间戳，两者之间不多不少正好相差 `24 小时`。一旦控制面失联时间逼近这个截止线而 `STATUS` 迟迟无法刷新为下一轮签发证书，距离全网 mTLS 握手全面报错就已经进入倒计时了。
 
-多集群网格的价值在故障隔离与地域容灾，代价是拓扑与身份体系的复杂度，规模不到时不必着急上车。
+为了让你把这三个阶段的故障现象、底层原因和影响面刻在脑子里，我把 `istiod` 宕机随时间推进的退化轨迹画成了下面这张状态演变图，并整理了一张核对表。
 
-> [!info] 核心概念：控制面排障的两端视角
-> 配置不生效的排查永远从两端同时下手：代理端用 Envoy 管理端口的 `config dump` 看"代理认为自己有什么配置"，istiod 端用调试端点与推送日志看"控制面认为它该有什么配置"，两端一比对，问题就锁定在"没翻译对"（istiod 编译错误）、"没推出去"（连接与扇出问题）还是"没接受"（NACK 校验失败）三者之一。这个三分法几乎覆盖全部配置类故障，比任何逐条尝试都省时间。
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart LR
+    CRASH["istiod 控制面彻底宕机"] --> P1["T+0 分钟：稳态自治期<br/>Envoy 依赖内存最后一份快照<br/>存量路由与既定 mTLS 转发正常"]
+    P1 --> P2["T+数分钟：拓扑与变更冻结期<br/>EDS 中断：新扩容 Pod 无流量<br/>CRD 策略冻结 / 新 Pod 注入受阻"]
+    P2 --> P3["T+24 小时：证书到期断流悬崖<br/>默认 24h SPIFFE 证书陆续过期<br/>CSR 无法续签导致全网 mTLS 握手失败"]
 
-### 6.5 istiod 的水平扩展与它的边界
+    classDef err fill:#44475a,stroke:#ff5555,color:#f8f8f2
+    classDef ok fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+    classDef warn fill:#44475a,stroke:#ffb86c,color:#f8f8f2
 
-istiod 无状态，副本扩容在机制上很直白：多个副本共同挂在同一个 Service 之后，各代理的 gRPC 连接被负载均衡到不同副本，每个副本独立从 apiserver 监听全量状态、独立服务自己连上的那批代理。一致性由无状态性保证——所有副本读到的是同一份 apiserver 状态，代理连到哪个副本，得到的认知都一样。
+    class CRASH,P3 err
+    class P1 ok
+    class P2 warn
+```
 
-但这条扩展路径有三个不显眼的边界。其一，副本越多，对 apiserver 的 watch 连接越多——每个 istiod 都要监听全部 CRD 与端点，apiserver 与 etcd 的压力随 istiod 副本数线性增长，控制面的扩展瓶颈会从 istiod 本身转移到 apiserver；其二，推送扇出虽被分摊，单次全局变更仍要经所有副本各自推给各自的代理，总扇出量不变，扩容缓解的是单点的连接数与带宽，不是总量；其三，证书签发依赖共享的 CA 根密钥，多副本以 Secret 形式挂载同一密钥，密钥的暴露面随副本数增加。扩容买得到头顶空间，买不到无限——规模再往上，出路是第 3.3 节的作用域裁剪与多集群分片，而不是无止境堆副本。
+图 4 istiod 控制面彻底宕机后数据面随时间推移的三阶段真实退化轨迹
 
----
+从上图中不难看出，「控制面可用性与数据面可用性解耦」从来不是一张可以高枕无忧的免死金牌，它保住的只是「既定拓扑下的短期稳态转发」，绝不代表控制面不重要。
 
-## 第 7 章 小结：一台编译器与它的容错哲学
+| 能力维度 | 宕机初期（1 小时内） | 拓扑波动期（扩缩容或重调度） | 宕机超过 24 小时后 | 背后的决定机制 |
+| :--- | :--- | :--- | :--- | :--- |
+| 既有路由与流量转发 | 完全正常 | 存量实例可正常转发 | 若开启 mTLS 则批量断流 | Envoy 依赖本地内存中的历史 xDS 快照 |
+| 新扩 Pod 纳入均衡池 | 尚无变化 | 完全失效（新实例无流量） | 失效 | 依赖 `istiod` Watch `EndpointSlice` 并推送 EDS |
+| 旧 Pod 崩溃 IP 摘除 | 尚无变化 | 延迟摘除（伴随短暂 503） | 失效 | 失去 EDS 主动摘流，只能靠 Envoy 被动探测 |
+| 新 Pod 自动注入创建 | 尚无变化 | 视 Webhook `failurePolicy` 而定 | 视 `failurePolicy` 而定 | `Fail` 阻塞新建，`Ignore` 导致新 Pod 裸奔无边车 |
+| mTLS 双向身份认证 | 正常校验放行 | 老 Pod 间正常 | 批量失败引发全网雪崩 | 默认 24 小时短证书到期，CSR 签发依赖 `istiod` |
 
-行文至此可以把本文合拢：控制面与数据面的分离不是发明，而是把 Kubernetes 的声明式调谐范式平移到流量域；Istio 在 0.1 到 1.5 之间经历了一次"拆分过头再合并"的自我修正，用自身历史证明了拆分粒度只能由变更边界裁决；istiod 的本质是一台策略编译器，输入是 CRD 与服务发现，输出是经 xDS 逐代理生效的转发配置；xDS 用五种发现类型对齐变更粒度，用 nonce 与 ACK/NACK 维护一致性，用 ADS 把顺序竞态收束到单流；而控制面失效时的行为清单，划清了这套架构"自治"与"依赖"的精确边界。
+为了让你提前做好应急预案，我建议在真实生产环境里围绕控制面稳定性建立两条底线习惯。第一条是把工作负载证书剩余寿命和 `istiod` xDS 推送错误率直接接入核心告警（例如重点盯住 `citadel_server_root_cert_expiry_timestamp`、`pilot_xds_pushes` 失败计数以及 `pilot_xds_expired_nonce` 指标），绝不允许让 `istiod` 在无人察觉的情况下失联超过几小时；第二条是在演练控制面故障恢复时，明确记录下 `MutatingWebhookConfiguration` 里 `istio-sidecar-injector` 的当前 `failurePolicy` 状态，防止因为控制面暂时不可用导致核心业务连紧急重启 Pod 都遭到 API Server 拦截。
 
-上一篇说边车是"驻扎在每一跳的执行者"，本文补上了它的另一面：执行者的价值取决于决策链路的可靠性。xDS 协议的全部复杂性——nonce、NACK、ADS、增量推送——都是为了一个朴素的承诺：任何时刻，任何一个代理上的配置，都与其他代理严格一致且语义保真。分布式系统里"一致"两个字从状态机复制讲到配置分发，做的其实是同一件事。而 istiod 的所有设计选择——无状态、监听 apiserver、防抖合并、作用域裁剪——则是在"一致性"这个硬承诺之上，给"规模"留出的每一分回旋余地。
+更进一步讲，当一次严重事故中的 `istiod` 控制面被重新拉起恢复上线后，运维恢复动作同样有讲究：成千上万台原本断开的 Envoy 会几乎在同一时间向新启动的 `istiod` 发起 ADS 重连和全量订阅请求，极易形成一次「重连惊群」风暴。
 
-但编译器的输出只是纸面上的指令，真正的执行发生在数据面——Envoy 的线程模型如何扛住每一跳的流量、过滤链如何组织、连接池如何管理，这是下一篇 [[03 Envoy代理——线程模型、Filter链与连接管理]] 的主题。
+此时在恢复验证阶段，应当优先通过控制面 `:15014/metrics` 观测推送队列积压时长与连接建立速率，同时确保新拉起的 `istiod` 副本已经完整走完首轮 `List-Watch` 缓存同步再开放外部接流；随后借助 `istioctl proxy-status` 确认所有在控制面停机期间新扩缩容的 Pod 陆续从 `NOT SENT`、`STALE` 收敛回 `SYNCED`，最后核实此前滞留的 `VirtualService` 变更以及濒临过期的 SDS 证书都已经顺利完成全网刷新。
 
----
+只有当全网 `SYNCED` 比例归百且新 Pod 证书序列号全部更新完成时，控制面故障恢复才算真正画上句号。
+
+既然 `istiod` 这么关键，在生产环境里我们当然会给它部署多副本、配上防驱逐预算（PDB），甚至配置水平自动扩缩容。不过，这里最后还必须给你点破一条很多平台团队在扩大集群规模时都会撞上的隐藏边界：**`istiod` 的水平扩容并不是无限免费的。**
+
+原因在于我们前面聊过的无状态架构设计：多副本 `istiod` 挂在同一个 Service 后面，虽然确实把全集群成千上万个 Envoy 的 gRPC 长连接和推送扇出网卡流量平均分摊到了多台机器上，但每一台新加进来的 `istiod` 副本，都必须独立跟 `kube-apiserver` 建立全量 `List-Watch` 长连接并各自在内存里维护一套全集群状态快照。
+
+也就是说，当你把 `istiod` 从 `3` 个副本盲目扩到 `30` 个副本时，虽然单个 `istiod` 不再 OOM 了，可 `kube-apiserver` 与底层 etcd 承接的 Watch 序列化和广播压力却足足翻了十倍，控制面瓶颈只是从 `istiod` 转移到了 API Server 身上；如果此时再遇到跨机房或超大集群，就需要进一步考虑多集群部署模型——相比于多个集群共享同一套中心控制面的主从模式（`primary-remote`），每座集群各自运行一套独立 `istiod` 并通过东西向网关同步服务发现与根信任的多主模式（`multi-primary`），能够真正把控制面的故障爆炸半径锁死在单座集群内部。
+
+因此，治理千级以上服务大集群的真正正道，永远是先用 `Sidecar` CRD 做好作用域裁剪、启用 `EndpointSlice` 与 Delta xDS 增量推送，并在超大规模场景下结合多主架构拆分控制面故障域，而不是靠无止境堆砌单集群控制面副本硬扛。
+
+## 总结
+
+在今天这篇文章中，我为你详细讲解了 Istio 控制面与数据面职责分离的架构逻辑，以及从早期四组件拆分到单体 `istiod`、再到 xDS 协议族的完整运行机制。
+
+回顾全篇脉络，我们先从控制面与数据面截然相反的物理法则出发，看清了 Istio 在 0.1 到 1.4 版本强行把控制面拆成 Pilot、Mixer、Citadel、Galley 所引爆的延迟倍增与运维雪崩，并在 1.5 版本果断修正为单体无状态 `istiod` 加代理内联遥测的深刻教训；接着我们把 `istiod` 拆解为一台声明式编译器，还原了它如何通过 `List-Watch` 监听 CRD 与 `EndpointSlice`、借助防抖窗口构建 `PushContext` 不可变快照，并通过 `Sidecar` 作用域裁剪压低扇出规模；随后，我们深入解析了 LDS、RDS、CDS、EDS、SDS 五类 xDS 协议资源、用单条 ADS 流保证依赖偏序、借 `nonce` 与 NACK 守住版本回滚防线，以及 Delta xDS 如何将增量推送压缩到 `O(delta)` 复杂度；最后通过三阶段故障退化曲线，明确了控制面宕机时「短期自治但长期受制于拓扑变更与 24 小时证书有效期」的真实工程边界。
+
+说到底，控制面编译器再精密、xDS 协议保证再严密，它下发出来的依然只是一份张贴在墙上的路线图；真正把每条路由、每次重试、每个连接池并发上限落到数据包身上执行的，依然是数据面那只 C++ 编写的 Envoy 代理。而在下一篇文章 [[云原生/服务网格/03 Envoy代理——线程模型、Filter链与连接管理|03 Envoy代理——线程模型、Filter链与连接管理]] 中，我们就直接钻进 Envoy 的源码架构里，看看这个单进程代理究竟靠什么样的多线程模型与四级过滤管线，用极低内存和尾延迟扛住整座集群的洪峰流量。
 
 ## 参考资料
 
-1. Istio 官方文档：Architecture 与 istiod 概念页. https://istio.io/latest/docs/ops/deployment/architecture/
-2. Istio 官方文档：Sidecar 注入与生命周期. https://istio.io/latest/docs/setup/additional-setup/sidecar-injection/
-3. Envoy 官方文档：xDS 协议（v3 Discovery API 与 Aggregated Discovery Service）. https://www.envoyproxy.io/docs/envoy/latest/api-docs/xds_protocol
-4. Matt Klein. The Universal Data Plane API. 2017-09. https://medium.com/@mattklein123/the-universal-data-plane-api-d15cec7a
-5. Istio. Istio 1.5 发布公告（Pilot/Citadel/Galley 合并为 istiod，Mixer 废弃）. 2020-03. https://istio.io/latest/news/releases/1.5.x/announcing-1.5/
-6. Envoy 官方博客/文档：Incremental xDS 说明.
-7. CNCF. Istio 加入 CNCF（2022-04）与毕业（2023-07）公告.
-
----
-
-> [!note] 思考题
-> 1. 第 2 章的"变更边界"法则解释了 istiod 的合并。请用它检视你所在团队的一个微服务拆分决策：哪些服务之间存在共享状态视图与同步变更节奏？它们是否本不该拆开？
-> 2. 控制面宕机后，存量流量正常而"滚动更新冻结"。请推演：此时上游流量压力增大需要紧急扩容，你会用什么手段在不依赖 istiod 的前提下让新实例承接流量？这个预案是否应该写进网格的运行手册？
-> 3. ADS 把所有发现类型收拢到一条 gRPC 流。请推演：万级代理、每代理一条 ADS 流的规模下，istiod 的连接与扇出压力该如何建模？水平扩容多个 istiod 副本时，配置一致性靠什么保证？（提示：状态真相在 apiserver，istiod 无状态。）
-
+1. Istio Official Documentation, *Architecture & Istiod Overview*: https://istio.io/latest/docs/ops/deployment/architecture/
+2. Istio Official Blog, *Introducing Istiod: Simplifying the Control Plane* (Istio 1.5, 2020-03): https://istio.io/latest/blog/2020/istiod/
+3. Envoy Official Documentation, *xDS REST and gRPC Protocol (SotW, Incremental/Delta xDS, ADS)*: https://www.envoyproxy.io/docs/envoy/latest/api-docs/xds_protocol
+4. Matt Klein, *The Universal Data Plane API* (2017-09): https://blog.envoyproxy.io/the-universal-data-plane-api-d15cec7a
+5. Kubernetes Official Documentation, *EndpointSlices*: https://kubernetes.io/docs/concepts/services-networking/endpoint-slices/
+6. Istio Source Code, `pilot/pkg/model/push_context.go` & `pilot/pkg/xds/`: https://github.com/istio/istio

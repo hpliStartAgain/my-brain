@@ -644,7 +644,7 @@ cat /sys/fs/cgroup/<cgroup>/cpu.stat
 # throttled_usec 87654321
 ```
 
-`cpu.stat` 里的 `nr_throttled` 是排查这类问题的关键指标。它的存在意义在于：配额不足与调度延迟导致的性能下降，在应用层看起来可能一模一样，只有从 cgroup 侧才能区分。这部分内容在 [[云原生/Docker/03 Cgroups 资源限制与控制]] 里有完整展开。
+`cpu.stat` 里的 `nr_throttled` 是排查这类问题的关键指标。它的存在意义在于：配额不足与调度延迟导致的性能下降，在应用层看起来可能一模一样，只有从 cgroup 侧才能区分。这部分内容在 [[云原生/容器运行时与镜像原理/02 资源约束与压力感知——从 Cgroups v1 到 Cgroups v2 统一层级与 PSI|03 Cgroups 资源限制与控制]] 里有完整展开。
 
 ### 9.3 三个常见误区
 

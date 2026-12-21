@@ -245,7 +245,7 @@ treeIndex 是一棵 `google/btree` 的泛型 B 树，键是用户键的字节串
 
 源码注释里有一组很好的例子：对一个 key 依次 `put(1.0)`、`put(2.0)`、`tombstone(3.0)`、`put(4.0)`、`tombstone(5.0)`，得到的 `generations` 是 `{empty}`、`{4.0, 5.0(t)}`、`{1.0, 2.0, 3.0(t)}`，最新的一段在最前面。执行 `compact(2)` 后变成 `{empty}`、`{4.0, 5.0(t)}`、`{2.0, 3.0(t)}`，每段只留压缩点之后最近的一个版本；`compact(6)` 后只剩 `{empty}`，此时这个 `keyIndex` 应从树里删掉。
 
-为什么必须两层，而不是把它们合并成「一层 B 树，键是用户键，值是版本列表」？合并在逻辑上是可行的，etcd 也确实这么做（`keyIndex` 里就有版本列表）。问题的关键在于「一次事务的原子性」和「按 revision 回放」这两件事需要不同的访问路径。一次 Txn 里的多个写共享同一个 main revision、sub 从 0 递增，如果只按用户键索引，就无法回答「revision 100 这一刻，哪些键被写了」——而这正是 watch 回放和快照导出的核心需求。反过来若只按 revision 索引，就无法高效回答「键 K 的所有版本」。treeIndex 解决前者（按 key 找版本），`key` 桶的顺序解决后者（按 revision 扫全量），两个视角在 revision 这一点上对齐。站内 [[云原生/Kubernetes/Kubernetes架构深度剖析/07 etcd 深度剖析：Raft 共识、MVCC 与 Watch 机制|etcd 深度剖析]] 从另一个角度讲过这套模型，可以拿来交叉印证。
+为什么必须两层，而不是把它们合并成「一层 B 树，键是用户键，值是版本列表」？合并在逻辑上是可行的，etcd 也确实这么做（`keyIndex` 里就有版本列表）。问题的关键在于「一次事务的原子性」和「按 revision 回放」这两件事需要不同的访问路径。一次 Txn 里的多个写共享同一个 main revision、sub 从 0 递增，如果只按用户键索引，就无法回答「revision 100 这一刻，哪些键被写了」——而这正是 watch 回放和快照导出的核心需求。反过来若只按 revision 索引，就无法高效回答「键 K 的所有版本」。treeIndex 解决前者（按 key 找版本），`key` 桶的顺序解决后者（按 revision 扫全量），两个视角在 revision 这一点上对齐。站内 [[云原生/Kubernetes核心原理与架构/07 状态存储与乐观并发——Kubernetes 如何使用 etcd、ResourceVersion 与 Watch Cache|etcd 深度剖析]] 从另一个角度讲过这套模型，可以拿来交叉印证。
 
 ### 4.2 读路径：从 revision 到字节
 
@@ -339,7 +339,7 @@ flowchart TD
 
 Kubernetes 场景下的经验值，社区讨论中常见的是 `periodic` 配合 1h 到 8h 的窗口，或者 `revision` 配合几十万的计数。这个范围背后的权衡并不复杂：窗口越短，磁盘占用越小，但控制器重启时越可能撞上 `ErrCompacted` 而被迫重新 List；窗口越长，watch 续订越稳，磁盘增长得越快。官方文档给的建议是「同一批键频繁更新时用短窗口（1h 或 30m），更新稀疏时用长窗口（24h、48h、72h），通用的默认约 10h」——这个默认值本身就是「大多数集群的写入速率与控制器行为在同一个量级」的折中。
 
-不过得说清楚：8h 从来不是官方背书的「Kubernetes 最佳实践」。它之所以被反复提起，是因为既够长、能覆盖大多数控制器重启的时间，又够短、不至于在库里留下几百 GB 历史。Kubernetes 官方文档那一页只强调「必须开启自动压缩」，并没有给统一窗口；把 8h 当起点再按实际增长曲线调整，比抄数字可靠。站内 [[云原生/Kubernetes/kubernetes之API Server/05 List-Watch 机制与 Informer 框架|List-Watch 与 Informer]] 从客户端一侧解释了这条线的另一端：控制器每次重启时从哪里续订，决定了窗口的下限。
+不过得说清楚：8h 从来不是官方背书的「Kubernetes 最佳实践」。它之所以被反复提起，是因为既够长、能覆盖大多数控制器重启的时间，又够短、不至于在库里留下几百 GB 历史。Kubernetes 官方文档那一页只强调「必须开启自动压缩」，并没有给统一窗口；把 8h 当起点再按实际增长曲线调整，比抄数字可靠。站内 [[云原生/Kubernetes核心原理与架构/08 List-Watch 与 Informer 架构——Reflector、DeltaFIFO、Indexer 与控制器工作队列|List-Watch 与 Informer]] 从客户端一侧解释了这条线的另一端：控制器每次重启时从哪里续订，决定了窗口的下限。
 
 ### 5.4 压缩与 watch 的耦合
 

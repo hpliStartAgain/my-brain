@@ -1,8 +1,8 @@
 ---
 title: 04 注册中心——ZooKeeper、Nacos 与服务发现模型
 date: 2026-12-05
-tags: [Dubbo, 中间件, 微服务, ZooKeeper, 服务发现]
-keywords: [ZooKeeper, Nacos, 应用级服务发现, MetadataService, Distro]
+tags: [Dubbo, 中间件, 微服务, ZooKeeper]
+keywords: [ZooKeeper, Nacos, 应用级服务发现, MetadataService, Distro, 服务发现]
 aliases: []
 ---
 # 04 注册中心——ZooKeeper、Nacos 与服务发现模型

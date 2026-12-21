@@ -1,8 +1,8 @@
 ---
 title: "容器网络原理——veth、bridge、iptables 与 eBPF"
 date: 2026-11-19
-tags: [Linux, eBPF, Docker, CNI]
-keywords: [veth, bridge, iptables, Network Namespace, VXLAN, MTU, Netfilter, conntrack]
+tags: [Linux, eBPF]
+keywords: [veth, bridge, iptables, Network Namespace, VXLAN, MTU, Netfilter, conntrack, Docker, CNI]
 aliases: []
 ---
 
@@ -16,7 +16,7 @@ aliases: []
 
 把这些部件称为"原语"是准确的：它们各自只回答一个很小的问题，而且回答得很克制。命名空间只回答"给谁看"，不回答"怎么连"；veth 只回答"怎么连"，不回答"连到哪"；bridge 只回答"多个口怎么互通"，不回答"地址从哪来"；netfilter 只回答"在哪个点改包"，不回答"该不该改"；VXLAN 只回答"怎么把二层搬到三层上"，不回答"什么时候该搬"。容器网络的复杂度，几乎全部来自这些原语的组合方式与拼接处，而不是来自任何单件工具本身。
 
-这也解释了为什么同样叫容器网络，小规模与大规模会走向完全不同的实现：规模小的时候，把五件工具按教科书顺序串起来最省心，出问题也看得见；规模上去以后，每件工具的内部成本（线性匹配、全量重写、封装开销、广播域）开始超过它带来的便利，人们才转向绕开它们的数据面。本篇只谈 Linux 这一侧，Kubernetes 的 Service 与 kube-proxy 数据面、CNI 插件选型、NetworkPolicy 的语义分别属于 [[云原生/Kubernetes/Kubernetes架构深度剖析/14 Service 与 kube-proxy：iptables IPVS eBPF 数据面演进]] 与 [[云原生/Kubernetes/Kubernetes架构深度剖析/15 CNI 网络模型与数据面对比：Flannel Calico Cilium]] 的话题，这里不再展开。
+这也解释了为什么同样叫容器网络，小规模与大规模会走向完全不同的实现：规模小的时候，把五件工具按教科书顺序串起来最省心，出问题也看得见；规模上去以后，每件工具的内部成本（线性匹配、全量重写、封装开销、广播域）开始超过它带来的便利，人们才转向绕开它们的数据面。本篇只谈 Linux 这一侧，Kubernetes 的 Service 与 kube-proxy 数据面、CNI 插件选型、NetworkPolicy 的语义分别属于 [[云原生/Kubernetes核心原理与架构/16 Service、EndpointSlice 与 kube-proxy——从 iptables、IPVS 到 nftables 与 eBPF LB|14 Service 与 kube-proxy：iptables IPVS eBPF 数据面演进]] 与 [[云原生/Kubernetes核心原理与架构/15 Kubernetes 网络模型与 CNI 跨主机通信——从 Flannel、Calico 到 Cilium eBPF|15 CNI 网络模型与数据面对比：Flannel Calico Cilium]] 的话题，这里不再展开。
 
 ---
 

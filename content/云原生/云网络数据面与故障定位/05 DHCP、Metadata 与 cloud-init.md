@@ -1,815 +1,611 @@
 ---
 title: "05 DHCP、Metadata 与 cloud-init"
-date: 2026-09-26
-tags: [故障排查]
-keywords: [DHCP, Metadata, cloud-init, 启动依赖]
-aliases: []
+date: 2026-12-16
+tags: [云原生, 网络, OpenStack, 虚拟化, 故障排查]
+keywords: [DHCP, DORA, qdhcp, dnsmasq, Option 121, Metadata, 169.254.169.254, HMAC-SHA256, cloud-init, ConfigDrive, 启动依赖]
+aliases: [DHCP与Metadata和cloud-init, 虚机启动网络依赖排查]
 ---
 
 # 05 DHCP、Metadata 与 cloud-init
 
 **摘要：**
 
-虚机启动后的前几十秒里，有三个环节依次依赖：拿到网络地址、拿到配置元数据、完成系统初始化。三者是串联的，因此第一个环节失败会表现为「系统启动异常」，而真正的故障在网络上。本文从这条依赖链出发，讲清 DHCP 的交互过程与常见失败、Metadata 服务的访问路径与鉴权、cloud-init 的各个阶段与幂等性、以及链式失败如何表现为「看起来不像网络问题」的症状。全文回答两个问题：虚机启动异常时该从哪里查起，以及这三个环节各自有哪些典型失败。文中的命令与观察方式取自 2026 年 9 月的现场记录，涉及具体数值处标注口径；DHCP 与 Metadata 在路径中的位置见本专栏 01 篇，连接状态与过滤见 04 篇。
+虚拟机刚开机的前六十秒，往往是最容易出现「症状与根因彻底错位」的一段黑盒时间：业务侧报障说 SSH 公钥没注入、主机名还是默认的 `localhost`、初始化脚本没有执行完，表面看像操作系统或镜像制作故障，顺着启动链反向追查却发现真正的断点卡在网络命名空间里的一条 DHCP 静态路由、一段被错误卸载的 UDP 校验和，或者新扩容节点上的 `metadata_proxy_shared_secret` 签名错配。本文沿同一套 Neutron ML2/OVS 拓扑，把虚拟机启动依赖拆解成「DHCP 获取地址与下发 Option → Metadata 经 `qdhcp`/`qrouter` 代理与 HMAC-SHA256 鉴权取数 → `cloud-init` 四阶段状态机与幂等信号文件」这条串联链，同时覆盖控制面 `ACTIVE` 假象、多网卡路由竞争、私建 DHCP 防欺骗、`l2population` 广播可达性、HAProxy 与 Unix Socket inode 失联、`network_data.json` 与 `oslo_cache` 缓存、`http_proxy` 与 SSRF 安全边界以及黄金镜像清理陷阱，并结合真实的 `tcpdump` DORA 报文、`dhclient` 退避日志、`ip netns exec qdhcp-...` 里的 `dnsmasq` 静态参数与校验和规则、`curl -sv http://169.254.169.254/...` 状态码、签名伪代码、`cloud-init analyze show` 输出、状态 JSON 核验及金丝雀巡检脚本，讲清每一跳的报文真相、并发瓶颈与三段式实战排查顺序，同时对照 `ConfigDrive` 与 OVN 本地代答的替代边界，帮助你在排障现场迅速区分共享基础设施故障、批量并发雪崩与单机镜像配置缺陷。
 
----
+## 启动前六十秒的串联依赖链：为什么 DHCP 故障常伪装成系统配置失败
 
-## 第 1 章 一条串联的依赖链
+今天我和你分享的主题是：虚拟机启动前六十秒里依次运转的 DHCP、Metadata（元数据）与 `cloud-init` 这条串联依赖链，以及当它某一环断裂时，我们该怎么用真实报文、命名空间进程和系统日志把根因精准揪出来。
 
-三个环节的关系是「串联」，理解这一点是排查的前提。
+在上一篇文章 [[云原生/云网络数据面与故障定位/04 安全组、conntrack、NAT 与连接异常|04 安全组、conntrack、NAT 与连接异常]] 中，我们已经讲清了运行期的一条连接为什么会被安全组拦截、被 `nf_conntrack` 超时遗忘，或者因为 SNAT 端口耗尽而失败。
 
-### 1.1 三个环节的顺序
+不过，对于一台刚刚从镜像拉起来的全新虚拟机来说，在它真正开始对外承接业务流量之前，必须先跨过一道更早的启动门槛：先从网络拿到 IP 地址、默认路由与静态路由，再拿回属于自己的实例元数据（主机名、SSH 公钥、`user-data`），最后由客户机操作系统内部的初始化程序把这些信息逐项写进系统配置。
 
-第一个环节是「拿到地址」：虚机通过 DHCP 获取 IP 地址、网关与 DNS 等信息。没有地址，后面都无从谈起。
+这道门槛之所以在生产里频频误导排查方向，核心原因在于它是一条严格串联的依赖链：如果第一环 DHCP 拿错了 Option `121` 静态路由，虚拟机表面上其实「有网、也能 ping 通业务网关」，可紧接着第二环去请求 `169.254.169.254` 就会超时，第三环 `cloud-init` 等不到元数据只好放弃退出——最终呈现在用户眼前的症状是「主机名没生效、SSH 公钥登不进去」，几乎没人能一眼想到病根竟然躺在 `qdhcp` 命名空间的 `dnsmasq` 配置文件里。
 
-第二个环节是「拿到元数据」：虚机从元数据服务获取实例相关的信息（如实例标识、公钥、用户数据）。这一步依赖第一个环节提供的网络。
+我们可以先借用日常生活里的「酒店入住流程」做个直观理解：DHCP 就像去前台领房卡，连门都进不去后面就无从谈起；Metadata 就像顺手拿走那张写着房间号、网络密码和注意事项的入住须知；`cloud-init` 则是进门之后按照须知把灯、空调和网络设备逐一配置就绪。
 
-第三个环节是「完成初始化」：初始化程序根据元数据执行配置（设置主机名、注入公钥、执行用户脚本）。这一步依赖第二个环节的数据。
+当然，这个类比有一条必须划清的边界：人办入住时每一步都睁着眼睛看得清清楚楚，一旦没拿到须知自己立刻就会发现；可虚拟机开机的全过程在十几秒到几十秒之间由内核、DHCP 客户端、命名空间代理和 `systemd` 全自动接力完成，中间环节默认不向控制台吐出显眼的告警，因此「可见性」才是排查启动依赖链的核心难点。
 
-三者的顺序不可颠倒，因此任何一环失败都会让后续环节无法完成。
+如果把虚拟机从 QEMU 拉起到业务就绪的这前六十秒拆开按时间轴排布，你会看到五次清晰的跨边界交接：首先是计算节点上的 `nova-compute` 等到 `ovs-agent` 发来 `network-vif-plugged` 异步回调（这部分控制面握手我们在 [[云原生/OpenStack/06 Neutron 架构——ML2、OVS 与网络命名空间|06 Neutron 架构]] 里拆解过）后才真正启动虚拟 CPU；接着 Guest OS 内核加载 `virtio-net` 驱动并拉起 DHCP 客户端；随后通过 `tap` 和 `br-int` 完成 DHCP 交互并写入网卡 IP 与路由；再往后 `cloud-init` 启动网络阶段并向 `169.254.169.254` 发起 HTTP 请求；最后 `cloud-init` 写入主机名、SSH 公钥并执行用户脚本，直到写入 `boot-finished` 文件才算真正交棒给业务进程。
 
-### 1.2 为什么这个顺序重要
+也就是说，平台监控里常说的「弹性扩容可用时间 SLO」，绝不能只算控制面把虚拟机状态翻成 `ACTIVE` 的那几秒，而必须把「创建调度 + DHCP 交互 + 元数据拉取 + `cloud-init` 脚本执行」这四段耗时完整加起来。这里面其实还藏着一个和 Kubernetes 类似的经典误解：OpenStack 把虚拟机标成 `ACTIVE`，仅仅等同于 libvirt 已经把 QEMU 进程拉起来、并没有卡在 `vif_plugging_timeout`，它压根不知道客户机里有没有拿到 IP、连没连上 `169.254.169.254`、以及初始化脚本是不是早就退出报错了——这就像容器变成 `Running` 并不代表 `readinessProbe` 已经放行流量一样。
 
-因为它决定了「症状」与「根因」的错位。
+另外，当一台业务虚机同时挂载了两张以上网卡（比如 `eth0` 走业务子网、`eth1` 走存储或内部心跳子网）时，启动依赖链里会多出一类极易被忽略的干扰项：默认路由竞争。如果两张网卡所在子网各自配了 DHCP 服务器且同时向虚机推送了 Option `3` 默认网关或 Option `121` 静态路由，Guest OS 往往会让后完成握手的那张网卡抢走默认路由，结果原本该走 `eth0` 的 `169.254.169.254` 请求或者外部 SSH 回包被误送进没有出口的 `eth1`，在单网卡经验里看起来就像「偶发性网络不通」。
 
-第一个环节失败：症状是「虚机没有网络」，与根因一致，容易定位。
+更隐蔽的一点在于镜像引导栈的差异：老旧的 CentOS 7、现代的 Ubuntu `Netplan` 以及超轻量的 Alpine 镜像在 `udev` 网卡命名（`eth0` 还是 `ens3`）、内置 DHCP 客户端（`dhclient`、`systemd-networkd` 还是 `busybox udhcpc`）乃至 `initramfs` 阶段是否提前发起网络请求上各不相同，排查前花五秒钟确认清楚镜像家族和网络管理组件，能帮你避开一大半刻舟求剑式的误判。
 
-第二个环节失败：症状是「初始化未完成」（如主机名未设置、公钥未注入），但根因可能在网络（元数据服务不可达）。
+为了让整篇文章里的每一条抓包、流表、命名空间进程和日志都前后咬合，我们沿用和上一篇完全一致的 Neutron ML2/OVS 实验环境：租户网络 `net-prod-app`（UUID 为 `a1b2c3d4-5566-4788-99aa-bbccddeeff00`），子网 `10.10.20.0/24`（网关 `10.10.20.1`，MTU 为 `1450`），DHCP 端口 `tap5e6f7a8b-12` 的 IP 是 `10.10.20.2`；刚刚创建启动的虚机 `app-01` 实例 UUID 是 `e4f5a6b7-8899-4011-a2b3-c4d5e6f70819`，项目 UUID 是 `99887766-5544-4322-a100-ffeeddccbbaa`，网卡 MAC 为 `fa:16:3e:1a:2b:02`，控制面为它预分配的固定 IP 是 `10.10.20.15`。
 
-第三个环节失败：症状是「初始化报错或部分完成」，根因可能在元数据内容、脚本逻辑或系统环境。
-
-「症状与根因错位」是这条链最难的地方——排查时必须沿着链反向追，而不是在症状出现的地方找原因。
-
-### 1.3 本篇的定位
-
-01 至 04 篇讲路径、转发、报文大小与连接，本篇讲「启动依赖」这一维。
-
-读完本篇应当能回答：启动异常的排查顺序、三个环节各自的典型失败、以及如何区分「链上某一环失败」与「该环自身的问题」。
-
-### 1.4 一张依赖链示意图
+下面这张流程图把这台 `app-01` 从上电启动到业务就绪的完整串联链、失败域归属以及每环断掉后的伪装症状画在了一起。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
 flowchart LR
-    S["虚机启动"] --> D["DHCP：拿到地址"]
-    D --> M["元数据：拿到配置"]
-    M --> I["初始化：完成配置"]
-    I --> R["业务就绪"]
-    D -.->|失败| F1["无网络"]
-    M -.->|失败| F2["配置未生效"]
-    I -.->|失败| F3["部分生效"]
-    classDef a fill:#44475a,stroke:#8be9fd,color:#f8f8f2
-    classDef c fill:#44475a,stroke:#ffb86c,color:#f8f8f2
-    class S,D,M,I,R a
-    class F1,F2,F3 c
+    BOOT["1. QEMU 上电启动<br/>ovs-agent 已配好 tap 流表"] --> DHCP["2. DHCP（共享服务）<br/>qdhcp 命名空间 dnsmasq<br/>DORA 四步 + Option 26/121"]
+    DHCP --> META["3. Metadata（共享服务）<br/>169.254.169.254:80 -> HAProxy<br/>-> Unix Socket -> metadata-agent<br/>-> nova-metadata-api"]
+    META --> CI["4. cloud-init（单机独立）<br/>local -> network -> config -> final<br/>读取 user-data 并写入系统配置"]
+    CI --> READY["5. 业务就绪<br/>主机名、SSH 公钥、脚本完成"]
+    DHCP -.->|"断裂伪装"| S1["无 IP / 无网关 / 缺静态路由"]
+    META -.->|"断裂伪装"| S2["能 ping 通，但主机名与公钥未注入"]
+    CI -.->|"断裂伪装"| S3["元数据已拿到，但部分脚本报错"]
+
+    classDef ok fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef shared fill:#44475a,stroke:#f1fa8c,color:#f8f8f2
+    classDef fin fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+    classDef fail fill:#44475a,stroke:#ff5555,color:#f8f8f2
+
+    class BOOT,CI ok
+    class DHCP,META shared
+    class READY fin
+    class S1,S2,S3 fail
 ```
 
-图里最关键的是三条虚线：每一环失败都有对应的症状。排查时「由症状反查环节」，比「从症状处深挖」高效得多——这也是本篇的核心方法。
+图 1 虚拟机启动前六十秒的三环串联依赖链、共享故障域与伪装症状映射
 
-### 1.5 一个类比与它的边界
+从上图中不难看出两条在生产排障里价值极高的判断坐标。
 
-可以用「入住流程」来类比这条依赖链。
+第一条坐标是故障域的边界：前两环涉及的 `qdhcp`、`dnsmasq`、`haproxy`、`neutron-metadata-agent` 和 `nova-metadata-api` 全都是多台虚机共用的共享服务，一旦它们宕机、阻塞或者密钥漂移，故障特征一定是「老虚机全都稳如泰山，唯独最近新建启动的一批虚机集体翻车」；相反，第三环 `cloud-init` 跑在各自虚机的 Guest OS 内部，如果全集群只有单台虚机报错，优先怀疑的才是那台虚机自己的 `user-data` 脚本、镜像定制或者端口安全组差异。
 
-DHCP 像「领房卡」：没有房卡就进不了房间。元数据像「领入住须知」：须知里写着房间号、网络密码等信息。初始化像「按须知布置房间」：根据须知设置各种配置。
+第二条坐标是可见性的高低排序：DHCP 有标准的 UDP `67/68` 报文交互，在虚机侧与宿主机侧同时抓包一锤定音，可见性最好；Metadata 是一次标准的 HTTP 请求响应，用 `curl -sv` 看状态码即可定域，可见性居中；而 `cloud-init` 是嵌套多个阶段和缓存标记的自动状态机，若镜像精简导致日志被截断，排障成本最高。
 
-类比的价值在于「它解释了为什么症状与根因会错位」：如果没领到须知，房间布置就会不完整。但表象是「房间没布置好」，而不是「没领到须知」。
+具体到日常取证点位上，第一环 DHCP 的证据分散在虚机 `eth0`、计算节点 `tap` 和网络节点 `qdhcp` 命名空间的 `tcpdump` 与 `/var/lib/neutron/dhcp/<net-id>/` 文件里，典型客户端超时在 `30` 至 `60` 秒；第二环 Metadata 的证据横跨虚机 `curl` 响应、命名空间 `haproxy` 监听、宿主机 `neutron-metadata-agent.log` 和控制节点 `nova-metadata-api.log`，单次请求超时通常为几秒到几十秒；第三环 `cloud-init` 的证据则完全落在虚机内部 `/var/log/cloud-init.log`、`/var/log/cloud-init-output.log` 和 `/var/lib/cloud/instances/<uuid>/` 目录里，默认的 `DataSourceOpenStack` 轮询窗口长达 `120` 秒。把这三份时间尺度和落点印在脑海里，下次面对工单你就不会再把一分钟的 DHCP 退避误当成镜像引导死机。
 
-类比的边界在于「入住流程是人执行的，可以看到每一步」：而虚机的启动过程是自动的，中间步骤不显式呈现。因此「可见性」是本篇的核心问题——这也是为什么日志与抓包在排查中如此重要。
+**排障的第一铁律不是直接钻进报错日志最厚的地方，而是沿着依赖链从「可见性最好、属于共享域」的上游环节依次往下验明正身。**
 
-### 1.6 三个环节的可见性
+## 抓包拆解 DHCP 全过程：从 DORA 四步报文、qdhcp 命名空间到 dnsmasq 静态租约
 
-三个环节的可见性不同，这决定了排查的难度。
+搞清楚了全局坐标，我们立刻从可见性最好、最容易拿到抓包铁证的第一环 DHCP 开始拆解。
 
-DHCP 的可见性最好：它有明确的报文交互，可以在虚机侧与宿主机侧抓包。因此「交互是否走完」是一个可直接观察的问题。
+按照 RFC 2131 规范，一台虚拟机合法拿到 IP 地址必须完整走完四个交互步骤，业内通常缩写为 DORA：`DHCPDISCOVER`（客户端广播寻找服务端）、`DHCPOFFER`（服务端提供地址与参数）、`DHCPREQUEST`（客户端声明选定该地址）和 `DHCPACK`（服务端正式确认并记入租约）。排查时千万别看到抓包里飘过一条 DHCP 报文就草率宣布「DHCP 通着」，因为大量故障恰恰死在只有 `DISCOVER` 却没有 `OFFER`，或者服务端明明发了 `OFFER` 而客户端却迟迟不回 `REQUEST`。
 
-元数据的可见性中等：它是一次请求响应，可以在虚机侧发起并观察结果。但「服务端为什么返回这个内容」需要看服务端。
-
-初始化的可见性最差：它是多阶段的自动过程，中间步骤只体现在日志里。如果日志不完整（如被截断或未开启），排查会很困难。
-
-可见性的差异带来一个实践含义：排查应当「从可见性好的环节开始」。先确认 DHCP 与元数据是否正常，再去啃初始化的日志——这与 01 篇「先用低成本手段缩小范围」是同一原则。
-
-### 1.7 依赖链与故障域
-
-依赖链与故障域的关系值得说明，因为它决定了「一次故障影响多少虚机」。
-
-DHCP 与元数据服务是「共享服务」：它们的故障会影响多台虚机（所有正在启动的）。因此它们是「共享故障域」。
-
-初始化是「每台虚机独立执行」：它的失败只影响单台虚机（除非是镜像本身的问题）。
-
-这个区分的实践含义是：「多台虚机同时异常」指向共享服务，「单台虚机异常」指向独立环节或该虚机本身。
-
-这与 [[SRE/CVM集群可靠性工程/05 共享故障域——网络、存储和控制面同时异常时的恢复顺序|05 共享故障域]] 是同一思路：先判断影响面，再判断是共享还是独立。
-
-它也解释了 5.4 节实例的价值：「只影响新建虚机」这个特征把范围限定到了「启动时依赖的共享服务」上。
-
-## 第 2 章 DHCP 的交互与失败
-
-第一个环节是拿到地址。
-
-### 2.1 交互过程
-
-DHCP 的交互是四步：发现（客户端广播寻找服务端）、提供（服务端回应可用的地址）、请求（客户端请求使用某个地址）、确认（服务端确认分配）。
-
-四步完成后，客户端才真正获得地址。因此「看到发现报文」不等于「拿到地址」——必须看到确认。
-
-这个区分很重要：排查时只看「有没有 DHCP 报文」会得出错误结论，必须看交互是否走完四步。
-
-### 2.2 服务端的位置
-
-DHCP 服务通常运行在网络命名空间里（与 01 篇「内部端口」相关）。它通过网络命名空间接入租户网络，为虚机提供地址。
-
-因此「DHCP 不可用」的常见原因是「命名空间里的服务异常」，而不是「网络不通」。这与 01 篇「宿主机需要显式接入」是同一机制。
-
-判断方法：看命名空间是否存在、服务是否在运行、内部端口是否正常。
-
-### 2.3 常见失败
-
-失败一：交互未走完。表现为「有发现报文但没有确认」，原因可能是服务端异常或中间过滤。
-
-失败二：地址池耗尽。表现为「交互走完但分配失败」，原因可能是地址池不足或分配冲突。
-
-失败三：配置项缺失。表现为「拿到地址但没有网关或 DNS」，原因可能是服务端配置不完整。
-
-三类失败的表现不同：第一类是「不通」，第二类是「无可用资源」，第三类是「信息不完整」。
-
-### 2.4 观测方法
+我们在网络节点上直接钻进 `qdhcp-a1b2c3d4-5566-4788-99aa-bbccddeeff00` 命名空间，在 `tap5e6f7a8b-12` 接口抓取 `app-01` 启动瞬间的完整四报文交互。
 
 ```bash
-# 查看虚机侧的地址与 DHCP 租约
-ip addr show
-cat /var/lib/dhcp/*.leases 2>/dev/null | head
-
-# 查看宿主机侧的命名空间与 DHCP 服务
-ip netns list
-ip netns exec <ns> ps aux | head
-
-# 在虚机侧抓 DHCP 报文
-tcpdump -i <iface> -nn 'udp port 67 or udp port 68' -c 10
+$ ip netns exec qdhcp-a1b2c3d4-5566-4788-99aa-bbccddeeff00 tcpdump -i tap5e6f7a8b-12 -nn -vvv -c 4 'udp port 67 or udp port 68'
+09:12:03.101244 IP 0.0.0.0.68 > 255.255.255.255.67: BOOTP/DHCP, Request from fa:16:3e:1a:2b:02, length 300
+    DHCP-Message (53), length 1: Discover
+    Parameter-Request (55), length 10: Subnet-Mask, Default-Gateway, Domain-Name-Server, MTU, Classless-Static-Route
+09:12:03.102118 IP 10.10.20.2.67 > 10.10.20.15.68: BOOTP/DHCP, Reply, length 324
+    Your-IP 10.10.20.15
+    DHCP-Message (53), length 1: Offer
+    Server-ID (54), length 4: 10.10.20.2
+    Lease-Time (51), length 4: 86400
+    Subnet-Mask (1), length 4: 255.255.255.0
+    Default-Gateway (3), length 4: 10.10.20.1
+    Domain-Name-Server (6), length 4: 10.10.20.2
+    MTU (26), length 2: 1450
+    Classless-Static-Route (121), length 12: (169.254.169.254/32:10.10.20.2),(default:10.10.20.1)
+09:12:03.103095 IP 0.0.0.0.68 > 255.255.255.255.67: BOOTP/DHCP, Request from fa:16:3e:1a:2b:02, length 312
+    DHCP-Message (53), length 1: Request
+    Requested-IP (50), length 4: 10.10.20.15
+    Server-ID (54), length 4: 10.10.20.2
+09:12:03.103910 IP 10.10.20.2.67 > 10.10.20.15.68: BOOTP/DHCP, Reply, length 324
+    Your-IP 10.10.20.15
+    DHCP-Message (53), length 1: ACK
 ```
 
-观测的要点是「同时看虚机侧与服务端侧」。只看一侧无法判断是「请求没发出」还是「服务没响应」——这与 01 篇「跨视角对照」是同一方法。
+这段不到一毫秒跑完的四报文抓包里，藏着三个直接影响后面两环生死的细节，请你把目光紧紧锁在 `DHCPOFFER` 的选项列表上。
 
-### 2.5 一个 DHCP 实例
+第一个细节是 Option `26`（`MTU: 1450`）。它直接把 [[云原生/云网络数据面与故障定位/03 Overlay 网络——VXLAN-Geneve、MTU 与分片|03 Overlay 网络]] 里算清的那 `50` 字节 VXLAN 封装开销写进了虚机网卡；如果这里漏发了 `1450`，或者某些极简自定义镜像里的 DHCP 客户端没有在 Option `55`（`Parameter-Request`）里主动索要 `MTU`，虚机网卡就会停留在默认 `1500`，一跑大报文马上退化成「小包通、大包断」。
 
-设想一次「虚机启动后没有网络」的问题。
+第二个细节是 Option `121`（RFC 3442 无类静态路由）写着 `(169.254.169.254/32:10.10.20.2),(default:10.10.20.1)`——它才是决定虚机能不能找到元数据服务的那张「导航图」。而且按 RFC 3442 规范，只要报文里携带了 Option `121`，大多数标准 DHCP 客户端就会直接忽略独立的 Option `3`（默认网关）；所以服务端下发 Option `121` 时必须顺手把 `default:10.10.20.1` 一并打进去。反过来在精简镜像（例如某些基于 Alpine 或旧版 `busybox udhcpc` 的测试镜像）里，默认回调脚本压根不解析 `staticroutes` 环境变量，就会出现「抓包里清清楚楚有这条静态路由，进虚机敲 `ip route` 却完全看不到 `169.254.169.254`」的隐蔽兼容故障；而 `isc-dhclient` 只有在 `/etc/dhcp/dhclient.conf` 里显式请求了 `rfc3442-classless-static-routes` 且自带 `exit-hooks` 脚本时才会正确写入路由，遇到自定义镜像时务必第一时间核对这一行。
 
-第一步，在虚机侧确认状态：查看地址是否分配。如果没有地址，进入第二步。
-
-第二步，在虚机侧抓包：确认 DHCP 报文是否发出。如果看到发现报文但没有确认，说明交互未走完。
-
-第三步，在宿主机侧查服务：查看命名空间与服务状态。如果服务未运行或异常，即为根因。
-
-第四步，查地址池：如果服务正常但分配失败，查地址池是否耗尽。
-
-四步的顺序是「虚机侧到服务端侧」。这与 01 篇「分段法」是同一方法：从一端向另一端追，用「有与无」定位断点。
-
-这个实例的典型结论是「DHCP 服务异常」，而症状是「虚机没有网络」——症状与根因在同一环内，因此这类问题相对容易定位。
-
-### 2.6 DHCP 的一个边界
-
-DHCP 有一个边界值得说明：它只负责「分配」，不负责「路由」。
-
-这意味着「拿到地址」不等于「能通信」：地址、掩码、网关、DNS 都是配置项，任何一项错误都会导致通信异常。
-
-因此「DHCP 成功」的判据不是「有地址」，而是「地址与所有配置项都正确」。只看地址会漏掉「网关错误」这类问题。
-
-这一点与 2.3 节「配置项缺失」相关：配置项缺失是「没有」，配置项错误是「有但不对」。后者更隐蔽——因为「有配置」会让人以为没问题。
-
-这与 03 篇「配置值不等于实际值」是同一类观察：「有配置」与「配置正确」是两件事。
-
-### 2.7 DHCP 的一个性能视角
-
-DHCP 除了「通与不通」，还有「快与慢」这一维，值得说明。
-
-DHCP 的耗时由两部分构成：交互本身的往返时间，以及等待与重试的时间（如果首次请求没有响应）。
-
-「首次请求无响应」会导致重试，重试间隔通常是指数增长的。因此「一次丢包」可能导致几十秒的延迟——这解释了「虚机启动偶尔很慢」的现象。
-
-这个视角的实践含义是：「启动慢」可能不是系统问题，而是 DHCP 的一次重试。判断方法是看 DHCP 报文的时序——如果有重试，耗时就能被解释。
-
-这与 03 篇「分片导致的效率下降」是同一类观察：同样的「慢」，原因可能完全不在系统本身。
-
-### 2.8 DHCP 的一个检查清单
-
-- 虚机侧是否有地址。
-- 地址与掩码是否正确。
-- 网关是否正确。
-- DNS 配置是否正确。
-- 交互是否走完四步。
-- 地址池是否充足。
-- 服务是否运行且正常。
-
-七项里，前三项与后四项是两个层次：前三项看「结果是否正确」，后四项看「过程是否正常」。
-
-排查顺序应当是「先看结果，再看过程」：结果正确则不必查过程；结果错误则按过程逐项查——这与 07 篇「先确认现象再深挖」是同一顺序。
-
-## 第 3 章 Metadata 服务的访问路径
-
-第二个环节是拿到元数据。
-
-### 3.1 访问路径
-
-虚机访问元数据服务的路径是「一个固定的地址」，这个地址通常通过 DHCP 的配置项下发。
-
-因此「元数据服务不可达」的第一步是确认「那个地址是否被正确下发」。如果 DHCP 没有下发该配置，虚机就不知道去哪取元数据。
-
-这与 2.3 节「配置项缺失」直接相关：元数据地址的缺失是「配置项缺失」的一种，表现为「有网络但取不到元数据」。
-
-### 3.2 服务的实现方式
-
-元数据服务有两种常见实现：通过网络命名空间内的代理，或通过宿主机上的服务配合网络规则。
-
-两种实现的排查点不同：前者看命名空间与服务，后者看网络规则与宿主机服务。
-
-因此排查前先确认实现方式——这与 01 篇「先确认实现形态」是同一要求。
-
-### 3.3 鉴权与安全
-
-元数据服务通常带某种形式的鉴权：通过请求的来源信息判断「这个请求来自哪台虚机」，从而只返回该虚机自己的元数据。
-
-这个机制的意义是「防止虚机读取他人的元数据」。如果鉴权失效，会出现「读到错误数据」而不是「读不到」——这类问题比「读不到」更危险。
-
-因此元数据服务的安全配置应当被单独验证，而不只是验证「能否访问」。
-
-### 3.4 常见失败
-
-失败一：地址未下发。表现为「虚机不知道去哪取」，与 DHCP 配置相关。
-
-失败二：服务不可达。表现为「有地址但连不上」，可能是服务异常或路径问题。
-
-失败三：鉴权失败。表现为「连上了但被拒绝」或「读到错误数据」。
-
-失败四：内容异常。表现为「取到了但内容不对」，可能是元数据生成或缓存问题。
-
-四类失败的排查点依次是「DHCP 配置、服务状态、鉴权配置、内容生成」。
-
-### 3.5 观测方法
+第三个细节则是让无数云平台运维抓狂的「启动慢得像蜗牛」和 UDP 校验和卸载（Checksum Offloading）缺陷。先看一眼虚拟机控制台里经常跳出的 `dhclient` 指数退避重试日志：
 
 ```bash
-# 从虚机侧访问元数据服务（地址以现场配置为准）
-curl -s -m 5 http://<metadata-addr>/ | head
-
-# 查看虚机侧的 DHCP 下发配置
-cat /etc/resolv.conf
-ip route show
-
-# 在宿主机侧查看相关服务与命名空间
-ip netns list
+$ journalctl -u dhclient -n 6 --no-pager
+Dec 21 09:12:03 app-01 dhclient[412]: DHCPDISCOVER on eth0 to 255.255.255.255 port 67 interval 3
+Dec 21 09:12:06 app-01 dhclient[412]: DHCPDISCOVER on eth0 to 255.255.255.255 port 67 interval 8
+Dec 21 09:12:14 app-01 dhclient[412]: DHCPDISCOVER on eth0 to 255.255.255.255 port 67 interval 14
+Dec 21 09:12:28 app-01 dhclient[412]: DHCPDISCOVER on eth0 to 255.255.255.255 port 67 interval 19
+Dec 21 09:12:47 app-01 dhclient[412]: DHCPDISCOVER on eth0 to 255.255.255.255 port 67 interval 16
+Dec 21 09:13:03 app-01 dhclient[412]: No DHCPOFFERS received.
 ```
 
-观测的要点是「先确认地址是否下发，再确认是否可达，最后确认内容是否正确」。三步对应 3.4 节的前三类失败。
+可以看到，哪怕仅仅是首个包丢了一次或者流表晚落位了两秒钟，DHCP 客户端也会按照随机抖动后的指数退避（从几秒拉长到十几秒、甚至整整卡死 `60` 秒）反复重试；如果我们在虚机侧抓包看到 `tcpdump -vvv` 对服务端发来的 `DHCPOFFER` 打印出了 `bad udp cksum 0x1a2b -> 0x9c4d`，那就彻底实锤是虚拟网卡校验和卸载缺陷了。
 
-### 3.6 一个元数据实例
+为什么会出现坏校验和呢？因为 `dnsmasq` 在 `qdhcp` 命名空间的 `tap` 设备上发出 UDP 回包时，Linux 内核默认开启了 `tx-checksum-ip-generic` 卸载功能，内核协议栈误以为底层物理网卡会替它补算最终校验和，于是先随手塞了个伪头部局部校验和发出去；可惜虚拟 `tap`/`veth` 并没有硬件网卡帮忙收尾，数据包送进虚机 `virtio-net` 后，走 raw socket 直接读帧的老版本 `dhclient` 算一遍校验和对不上，便当场悄无声息地把 `DHCPOFFER` 扔掉了。
 
-设想一次「虚机有网络但取不到元数据」的问题。
-
-第一步，确认地址是否下发：查看虚机侧的配置，确认元数据地址是否存在。如果不存在，问题在 DHCP 配置。
-
-第二步，确认是否可达：从虚机侧访问该地址。如果不可达，问题在服务或路径。
-
-第三步，确认鉴权：如果可达但被拒绝，检查鉴权配置。
-
-第四步，确认内容：如果可达且返回正常，检查内容是否符合预期。
-
-四步的顺序是「下发、可达、鉴权、内容」。它对应 3.4 节的四类失败——按顺序查，能避免跳跃。
-
-这个实例的关键是「第一步最容易被跳过」：排查者往往直接去访问地址，而没确认「地址本身是否被下发」。如果地址未下发，访问失败是必然的，但根因在 DHCP。
-
-### 3.7 元数据的一个边界
-
-元数据服务有一个边界：它返回的是「实例创建时的快照」，不是「实时状态」。
-
-这意味着「元数据里的信息可能已经过时」：例如实例的地址在运行中被改变，元数据里可能仍是旧值。
-
-这个边界解释了一类现象：「元数据里显示的地址与实际地址不一致」。它不是元数据服务的故障，而是「快照语义」的必然。
-
-实践含义是：不要用元数据作为「实时状态」的来源。实时状态应当从控制面查询——这与 4.3 节「初始化只做一次」是同一性质的边界。
-
-### 3.8 元数据服务的一个性能视角
-
-元数据服务也有性能维度，且它的影响面比 DHCP 更大。
-
-元数据服务通常是「多台虚机共享一个服务」：因此它的响应时间会受并发请求数影响。
-
-在批量创建虚机的场景下：大量虚机同时请求元数据，服务可能变慢或超时。表现为「部分虚机启动异常或很慢」。
-
-这个视角的实践含义是：批量创建时的启动异常，应当考虑元数据服务的并发压力。判断方法是看「异常虚机是否集中在批量创建期间」。
-
-这与 02 篇「连接跟踪容量压力」是同一类问题：共享服务的容量是有限的，并发高峰会暴露这个限制。
-
-### 3.9 元数据的一个检查清单
-
-- 元数据地址是否下发。
-- 从虚机侧是否可达。
-- 请求是否被接受（鉴权）。
-- 返回内容是否包含预期信息。
-- 服务是否运行。
-- 服务并发压力是否过高。
-- 内容是否与当前状态一致（注意快照语义）。
-
-七项里，最后一项是「边界检查」：它确认「不一致」是否属于正常的快照语义。
-
-没有这一项，会把「正常的不一致」当成故障——这与 3.7 节「快照语义」是同一要求。
-
-### 3.10 元数据与安全的一个提醒
-
-元数据与安全的关系值得单独提醒，因为它涉及一个常见的安全隐患。
-
-元数据服务返回的信息可能包含敏感内容：例如访问凭据、内部地址、或初始化脚本中的密钥。因此元数据的访问控制至关重要。
-
-如果鉴权失效，后果是「虚机可以读取他人的元数据」：这可能让攻击者获得其他实例的凭据。这类问题的危害远大于「读不到」。
-
-因此元数据服务的鉴权应当被单独验证，而不是只验证「能否访问」。验证方法是从一台虚机尝试读取「不属于它的」元数据，确认被拒绝。
-
-这个提醒与本专栏的定位一致：我们讲的是「排查与机制」，但机制的安全边界同样需要被知晓——因为「排查」的前提是「系统按预期工作」。
-
-## 第 4 章 cloud-init 的阶段与幂等性
-
-第三个环节是完成初始化。
-
-### 4.1 各阶段
-
-初始化的典型阶段是：本地阶段（系统启动早期，配置网络等基础项）、网络阶段（依赖网络，获取元数据并配置系统）、配置阶段（执行用户数据中的配置与脚本）、以及收尾阶段（完成后的一次性动作）。
-
-各阶段的依赖不同：本地阶段不依赖网络，网络阶段依赖网络与元数据。
-
-因此「初始化失败」需要先确认「失败在哪个阶段」——本地阶段失败与网络阶段失败的根因完全不同。
-
-### 4.2 幂等性与重试
-
-初始化通常设计为幂等：同一份配置多次执行，结果应当一致。这是「虚机重建后行为一致」的基础。
-
-但幂等不等于「可以随意重跑」：某些动作（如执行用户脚本）可能被设计为「只执行一次」，重跑时会被跳过。
-
-因此「重跑初始化」不一定会重现原问题——这与 06 篇「可重复检验」是同一类考量。
-
-### 4.3 数据来源与缓存
-
-初始化的数据来源是元数据服务。如果元数据在虚机启动后被修改，虚机内的配置不会自动更新（除非重新获取）。
-
-这一点常被误解为「配置没生效」：实际是「初始化只做一次，之后不自动同步」。
-
-因此「修改元数据后需要重建或手动触发」是一个应当被知晓的行为——它不是缺陷，而是「初始化」这个动作的性质。
-
-### 4.4 常见失败
-
-失败一：网络阶段超时。表现为「初始化卡住或超时」，根因在元数据可达性。
-
-失败二：用户脚本报错。表现为「部分配置完成，部分未完成」，根因在脚本本身。
-
-失败三：依赖缺失。表现为「脚本找不到命令或文件」，根因在镜像或环境。
-
-失败四：配置冲突。表现为「配置了但不生效」，根因可能是与其他配置机制冲突。
-
-四类失败的排查点依次是「元数据可达性、脚本逻辑、镜像环境、配置优先级」。
-
-### 4.5 观测方法
+为了堵死这个经典的虚拟化暗坑，Neutron 的 DHCP Agent 特意在每个 `qdhcp` 命名空间的 `mangle` 表里塞了一条补算规则，你可以登录网络节点直接检查它在不在，并顺手核对 `ethtool -k` 卸载属性：
 
 ```bash
-# 查看初始化日志
-cat /var/log/cloud-init.log 2>/dev/null | tail -50
-cat /var/log/cloud-init-output.log 2>/dev/null | tail -30
+$ ip netns exec qdhcp-a1b2c3d4-5566-4788-99aa-bbccddeeff00 iptables -t mangle -S POSTROUTING
+-P POSTROUTING ACCEPT
+-A POSTROUTING -p udp -m udp --dport 68 -j CHECKSUM --checksum-fill
 
-# 查看初始化状态
-cloud-init status --long 2>/dev/null
+$ ip netns exec qdhcp-a1b2c3d4-5566-4788-99aa-bbccddeeff00 ethtool -k tap5e6f7a8b-12 | grep tx-checksumming
+tx-checksumming: on
 ```
 
-观测的要点是「先看状态、再看日志、最后定位阶段」。状态给出「是否完成」，日志给出「卡在哪」，阶段给出「根因方向」。
+看到 `--dport 68 -j CHECKSUM --checksum-fill` 这一行，心里才算踏实：它强迫内核在 UDP `68` 端口回包离开 `qdhcp` 前把真正的软件校验和算完填好。如果你下次在虚机侧 `tcpdump -vvv` 里看到下面这行刺眼的校验和报错，几乎不需要再查别处，直接奔着网络节点补验 `mangle` 规则和虚拟网卡卸载开关就行：
 
-### 4.6 一个初始化实例
+```bash
+09:12:03.102480 IP (tos 0x0, ttl 64, id 1284, proto UDP (17), length 352)
+    10.10.20.2.67 > 10.10.20.15.68: [bad udp cksum 0x3b1f -> 0xa821!] BOOTP/DHCP, Reply, length 324
+```
 
-设想一次「初始化部分完成」的问题。
+此外，有时你还会遇到一种与 `mangle` 无关、却同样让人困惑的 DHCP 异常：某个租户在子网里的一台测试虚机里私自装了个 `dnsmasq` 进程试图给同网段发 IP，结果却发现邻居虚机压根不受影响（或者反过来，在某些关闭了端口安全的网络里真的发生了 IP 劫持）。这是因为正常开启了 Port Security 的 Neutron 计算节点会在 `br-int` 与 `iptables_hybrid` 的出向链里显式拦截从普通虚机端口发出的 DHCP Server 回包（UDP 源端口 `67`），只允许 `device_owner=network:dhcp` 的合法端口向外应答；这也是排查「为何测试环境私建 PXE/DHCP 服务器不生效」时最先要核对的防欺骗规则。
 
-第一步，确认状态：查看初始化的整体状态（完成、部分完成、失败）。第二步，查日志：找到报错的具体位置。
+与此同时，在 Guest OS 一侧的 `/etc/dhcp/dhclient.conf` 里，还要留意 `supersede`、`prepend` 或删减版 `request` 列表带来的静默覆盖。个别从外部机房迁上云的遗留镜像模板里，老管理员曾经在 `dhclient.conf` 里硬编码了 `supersede domain-name-servers 192.168.100.1;` 或者删掉了 `interface-mtu`、`rfc3442-classless-static-routes` 请求项，结果 `dnsmasq` 乖乖发出了正确的 DNS、MTU `1450` 和 Option `121`，客户机却一字不收全部扔进垃圾桶——遇到「网络节点抓包满分、虚机里配置不对」的反差现象时，一定要进虚机翻一眼 `dhclient.conf` 和 NetworkManager 的连接配置。
 
-第三步，定位阶段：确认报错发生在哪个阶段。如果是网络阶段，回到元数据环节查。
+接下来我们继续钻进 `qdhcp` 命名空间内部，看一看接口 IP、`dnsmasq` 启动参数以及它背后的三份明文数据文件。
 
-第四步，查脚本：如果是配置阶段，检查用户脚本的逻辑与依赖。
+```bash
+$ ip netns exec qdhcp-a1b2c3d4-5566-4788-99aa-bbccddeeff00 ip addr show dev tap5e6f7a8b-12
+18: tap5e6f7a8b-12: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1450 qdisc noqueue state UNKNOWN group default qlen 1000
+    link/ether fa:16:3e:77:88:99 brd ff:ff:ff:ff:ff:ff
+    inet 10.10.20.2/24 brd 10.10.20.255 scope global tap5e6f7a8b-12
+    inet 169.254.169.254/32 scope link tap5e6f7a8b-12
 
-四步的顺序是「状态、日志、阶段、脚本」。它与 4.4 节的四类失败对应。
+$ ip netns exec qdhcp-a1b2c3d4-5566-4788-99aa-bbccddeeff00 ps -ef | grep dnsmasq
+nobody  19402  1  0 08:00 ?  00:00:03 dnsmasq --no-hosts --no-resolv --pid-file=/var/lib/neutron/dhcp/a1b2c3d4-.../pid --dhcp-hostsfile=/var/lib/neutron/dhcp/a1b2c3d4-.../host --dhcp-optsfile=/var/lib/neutron/dhcp/a1b2c3d4-.../opts --dhcp-leasefile=/var/lib/neutron/dhcp/a1b2c3d4-.../leases --dhcp-range=set:subnet-1111,10.10.20.0,static,255.255.255.0,86400s --bind-interfaces --interface=tap5e6f7a8b-12
+```
 
-这个实例的典型结论是「用户脚本报错」，症状是「部分配置未生效」。处置方向是修复脚本，而不是重建虚机——这与 07 篇「先定位再处置」是同一原则。
+请盯紧 `ps -ef` 里那个极其关键的参数：`--dhcp-range=set:subnet-1111,10.10.20.0,static,255.255.255.0,86400s`。
 
-### 4.7 初始化的一个边界
+**很多人误以为 Neutron 里的 `dnsmasq` 像家用路由器那样自己挑空闲 IP 发出去，其实完全不是——那个 `static` 关键词表明 IP 分配权百分之百攥在 `neutron-server` 的数据库手里，`dnsmasq` 只是一个严格照着 `host` 文件发牌的静态应答机。**
 
-初始化有一个边界：它的执行结果依赖「镜像内的实现」。
+我们直接打开 `/var/lib/neutron/dhcp/a1b2c3d4-5566-4788-99aa-bbccddeeff00/` 目录下的 `host`、`opts` 和 `leases` 三个文件逐行核验一遍：
 
-不同镜像可能使用不同的初始化实现，因此阶段划分、日志位置、行为细节都可能不同。
+```bash
+$ cat /var/lib/neutron/dhcp/a1b2c3d4-5566-4788-99aa-bbccddeeff00/host
+fa:16:3e:1a:2b:01,host-10-10-20-12.openstacklocal,10.10.20.12
+fa:16:3e:1a:2b:02,host-10-10-20-15.openstacklocal,10.10.20.15
 
-这意味着「按某个镜像的经验排查另一个镜像」可能失效。因此排查前先确认镜像使用的实现——这与 01 篇「先确认实现形态」是同一要求。
+$ cat /var/lib/neutron/dhcp/a1b2c3d4-5566-4788-99aa-bbccddeeff00/opts
+tag:subnet-1111,option:mtu,1450
+tag:subnet-1111,option:classless-static-route,169.254.169.254/32,10.10.20.2,0.0.0.0/0,10.10.20.1
+tag:subnet-1111,option:router,10.10.20.1
+tag:subnet-1111,option:dns-server,10.10.20.2
 
-一个实用做法是「把镜像的初始化实现记录在文档里」：这样排查时不必临时确认。文档的价值在于「减少临时确认的成本」——这与 03 篇「MTU 能力要形成文档」是同一思路。
+$ cat /var/lib/neutron/dhcp/a1b2c3d4-5566-4788-99aa-bbccddeeff00/leases
+1766394723 fa:16:3e:1a:2b:01 10.10.20.12 host-10-10-20-12 *
+1766394723 fa:16:3e:1a:2b:02 10.10.20.15 host-10-10-20-15 *
+```
 
-### 4.8 初始化耗时的一个视角
+把这三份文件摆在眼前，线上最常见的四类 DHCP 悬案立刻就能一眼看穿。
 
-初始化的耗时往往被低估，因为它包含多个阶段与可能的等待。
+第一类悬案是消息队列积压引发的 `no address available`：一旦 RabbitMQ 堆积或者某台网络节点的 `neutron-dhcp-agent` RPC 处理延迟，`app-01` 的 MAC `fa:16:3e:1a:2b:02` 还没来得及被写进 `host` 文件并发送 `SIGHUP` 重载，`dnsmasq` 日志里就会吐出一行 `DHCPDISCOVER(tap5e6f7a8b-12) fa:16:3e:1a:2b:02 no address available`，压根不回包。这里顺便解释一个工程细节：Neutron 在新增或删除普通虚机端口时只会原子替换 `host` 文件并向 `dnsmasq` 发送 `SIGHUP` 热加载，并不会重启进程（避免打断正在进行的其他租户握手）；可如果你改了子网级 `opts` 或遇到 `dnsmasq` 僵死，就必须核对 PID 启动时间以及文件 `mtime` 来确认新配置到底有没有被真正吃进去。下面这段常见的服务端日志对比，可以直接用来判别 `dnsmasq` 究竟是在正常发牌还是因为文件滞后拒答：
 
-耗时来源有三：阶段之间的等待（如等待网络就绪）、脚本执行时间（用户脚本可能很长）、以及重试与超时（某个步骤失败后的重试）。
+```bash
+Dec 21 09:12:01 net-01 dnsmasq-dhcp[19402]: read /var/lib/neutron/dhcp/a1b2c3d4-.../host
+Dec 21 09:12:03 net-01 dnsmasq-dhcp[19402]: DHCPDISCOVER(tap5e6f7a8b-12) fa:16:3e:1a:2b:02
+Dec 21 09:12:03 net-01 dnsmasq-dhcp[19402]: DHCPOFFER(tap5e6f7a8b-12) 10.10.20.15 fa:16:3e:1a:2b:02
+Dec 21 09:12:08 net-01 dnsmasq-dhcp[19402]: DHCPDISCOVER(tap5e6f7a8b-12) fa:16:3e:1a:2b:99 no address available
+```
 
-三者的占比差异很大：简单的初始化可能只需几秒，复杂的可能几分钟。
+可以看到，第一行记录了 `SIGHUP` 触发的热加载动作，第二至三行是正常的分配链路，而最后一行针对未知 MAC 的 `no address available` 则直接指明了「端口还没同步到这台网络节点的 `host` 文件」；另外，如果发现虚机拿着老租约来要旧地址被服务端退回，日志里还会出现 `DHCPNAK`，提示客户端丢弃旧租约重新广播申请。
 
-这个视角的实践含义是：评估「虚机多久可用」时，必须把初始化耗时计入。只算「虚机创建时间」会低估实际可用时间。
+第二类悬案是高可用双 Agent（`dhcp_agents_per_network = 2`）脑裂竞态，以及跨节点广播可达性断裂。网络同时由两台网络节点提供 DHCP 时，如果其中一台节点的 `host` 文件正常而另一台滞后，或者其中一台的 `opts` 漏了 `169.254.169.254/32`，两台 Agent 各自发回不同的 `DHCPOFFER`，虚机先抓到哪一份全看运气——这就解释了为什么同一批创建的十台虚机里，偏偏随机有两三台连不上元数据。反过来，如果 `DHCPDISCOVER` 根本没抵达 `qdhcp` 命名空间，还要顺着计算节点 `br-tun` 的 `table=22` 查一下多播/泛洪隧道表项——有时两台宿主机之间的单播隧道完全正常，唯独新扩容的那台网络节点 VTEP 还没被 `l2population` 写入计算节点的 `table=22` 列表，导致所有二层广播包（`ff:ff:ff:ff:ff:ff`）发不到 `qdhcp` 手里。
 
-这与 [[SRE/CVM集群可靠性工程/07 备份恢复演练——RPO、RTO、数据校验与应用可用性|07 备份恢复演练]] 的「恢复时间要算状态重建」是同一关切：「创建完成」不等于「业务可用」。
+第三类悬案是 `tap5e6f7a8b-12` 缺了别名地址 `169.254.169.254/32`：说明 `dhcp_agent.ini` 里没有打开 `enable_isolated_metadata = true`，后面第二环必然全军覆没。
 
-### 4.9 初始化的一个检查清单
+第四类悬案最容易被忽略——租约续期（T1 / T2）引发的「运行半天后突然失联」：上面的租约时长是 `86400` 秒（`24` 小时），按 RFC 2131 规定，客户端会在租期过半的 `T1`（`43200` 秒，即 `12` 小时）向 `10.10.20.2` 单播续租，如果没回应则在 `T2`（`87.5%`，即 `75600` 秒）发起广播续租。如果 `qdhcp` 服务白天挂了没人监控发现，所有在线老虚机其实并不会立刻断网，直到 `12` 至 `24` 小时后租约到期才集体丢掉 IP 引发雪崩；另外，在克隆带旧租约文件（`/var/lib/dhcp/dhclient.leases`）的虚机重启时，客户机可能会主动申请旧 IP 并遭到服务端回发 `DHCPNAK` 强制重走一遍 DORA，或者在 `arping` 冲突检测里白白卡顿一两秒。
 
-- 初始化整体状态。
-- 日志中的报错位置。
-- 报错所在阶段。
-- 用户脚本的退出状态。
-- 脚本依赖的命令与文件。
-- 初始化实现是否与预期一致。
-- 是否与其他配置机制冲突。
+还有一处藏在 BOOTP 报文头里的细微字段也常在特殊镜像里作怪，那就是广播标志位（`Flags: 0x8000` 与 `0x0000`）。当客户机还没把 `10.10.20.15` 正式绑上 `eth0` 时，某些较新的网络驱动要求服务端在 `DHCPOFFER` 里按二层单播直投目标 MAC 并填 `yiaddr`，而部分老旧客户机则会置位 `Broadcast` 标志要求发往 `255.255.255.255:68`；核对 `tcpdump` 里的目的 IP 和 MAC 是否与客户机期待的回复方式一致，往往能解释「服务端已经回包却依然收不到」的最后百分之一疑难杂症。
 
-七项里，最后两项最容易被忽略：「实现是否一致」涉及镜像差异，「是否冲突」涉及配置优先级。
+顺手点出 `leases` 文件里第一列 Unix 时间戳 `1766394723` 的实战价值：它直接记录了这台虚机的租约过期时刻；只要在网络节点拿 `date -d @1766394723` 换算一下并减去租期 `86400` 秒，就能精准还原出这台虚机究竟有没有走完 `DHCPACK`、以及上一次成功续租到底发生在几分几秒——哪怕虚机控制台进不去，也能隔空验明正身。
 
-两者都不体现在「初始化是否成功」上，但会导致「成功了但配置不生效」——这类现象比「失败」更难排查。
+顺便画一条协议边界：本节讲的端口 `67/68` 与 DORA 流程只适用于 IPv4；如果你的子网启用了 IPv6，地址分配机制可能走的是基于 ICMPv6 `RA`（Router Advertisement）的 SLAAC，或者走 UDP `546/547` 的 DHCPv6（分有状态与无状态），排查命令和选项编码完全是另一套规则。
 
-## 第 5 章 链式失败的表现
+我把正常 DORA 四步与两类典型截断分支画成了下面这张时序图，抓包时可以直接对着核对。
 
-三个环节串联，因此失败会「向后传递」，形成有辨识度的表现。
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+sequenceDiagram
+    participant VM as "虚机 app-01 (fa:16:3e:1a:2b:02)"
+    participant OVS as "计算节点 tap + br-int"
+    participant DNSM as "网络节点 qdhcp dnsmasq"
 
-### 5.1 三种典型表现
+    VM->>OVS: "1. DHCPDISCOVER (0.0.0.0:68 -> 255.255.255.255:67)"
+    OVS->>DNSM: "经 local_vlan / VXLAN 广播抵达 tap5e6f7a8b-12"
+    alt "MAC 尚未写入 static host 文件"
+        DNSM--xVM: "记录 no address available，无回复<br/>（客户端指数退避重试）"
+    else "MAC 匹配 host 文件"
+        DNSM->>VM: "2. DHCPOFFER (Your-IP=10.10.20.15, Opt 26/121)<br/>经 mangle CHECKSUM --checksum-fill"
+        opt "若缺 checksum-fill 或被安全组拦"
+            VM--xVM: "dhclient 丢弃 bad udp cksum 包，再次重发 DISCOVER"
+        end
+        VM->>DNSM: "3. DHCPREQUEST (Requested-IP=10.10.20.15)"
+        DNSM->>VM: "4. DHCPACK（写入 leases，租期 86400s）"
+    end
+```
 
-表现一：虚机完全没有网络。指向第一个环节（DHCP）。
+图 2 Neutron `qdhcp` 命名空间下 DHCP DORA 正常四步与两类典型失败分支
 
-表现二：有网络但配置未生效（主机名未设置、公钥未注入）。指向第二个环节（元数据）。
+需要特别补充一句：虽然 Neutron 默认安全组会自动放行端口的 DHCP 出入向（UDP `67/68`），但在定制精简安全组、或者 `port_security` 异常时，依然可能在计算节点 `br-int` 上就把 `0.0.0.0:68` 的广播包拦死；排查时严格遵循「虚机内 → 计算节点 `tap` → 网络节点 `qdhcp`」逐段抓包，断点立刻无所遁形。
 
-表现三：配置部分生效（部分脚本执行成功）。指向第三个环节（初始化）。
+## 揭开 169.254.169.254 的面纱：Metadata 访问路径、两套代理拓扑与 HMAC 签名鉴权
 
-三种表现的指向明确，因此「看表现就能定位到环节」——这与 01 篇「按现象定位段」是同一方法。
+虚机 `app-01` 顺利拿到 `10.10.20.15/24`、默认网关 `10.10.20.1`、MTU `1450` 以及 Option `121` 静态路由之后，第一环就算圆满收工了。
 
-### 5.2 为什么容易被误判
+紧接着，启动第二环碰上了一个非常精妙的多租户架构难题：集群里有五百个租户同时跑着彼此隔离、甚至网段全都是 `10.10.20.0/24` 的私有子网，平台到底靠什么让每一台刚刚上电的虚拟机，在不带任何登录凭据、甚至压根没有外网网关的前提下，统一访问同一个固定 IP `169.254.169.254:80`，却只拿得到「属于自己那一份」的公钥和密钥呢？
 
-误判一：把「配置未生效」当成配置管理问题。实际是元数据环节失败。
+这里的 `169.254.169.254` 是 RFC 3927 规定的 IPv4 链路本地地址（Link-Local Address），标准路由器绝不会把它转发到公网；而在经典 OpenStack Neutron 里，流量究竟在哪里被接住并送往管理网上的 `nova-metadata-api`，其实存在两套并存的代理拓扑。
 
-误判二：把「初始化卡住」当成系统问题。实际是网络问题。
+第一套拓扑是孤立网络 / DHCP 代理模式：当子网没有接任何三层路由器（或者管理员显式配置了 `force_metadata = true`）并且 `dhcp_agent.ini` 开启了 `enable_isolated_metadata = true` 时，Option `121` 把 `169.254.169.254/32` 指向 `10.10.20.2`，这个地址直接绑在 `qdhcp` 命名空间的 `tap5e6f7a8b-12` 上，里面的 `neutron-ns-metadata-proxy`（底层实际运行的是轻量级 `haproxy` 进程）直接监听 `169.254.169.254:80`。
 
-误判三：把「公钥未注入」当成手动配置遗漏。实际是元数据未取到。
+第二套拓扑是挂路由器模式：当子网已经挂载到虚拟路由器 `qrouter-3c9f01b2-88aa-4e11-b2c3-aabbccddeeff` 时，虚机的默认路由本就指向 `qrouter`，请求到达 `qrouter` 后会命中 `PREROUTING` 里的一条 `iptables` NAT `REDIRECT` 规则，被原地重定向到监听在 `9697` 端口的 `haproxy` 代理。
 
-三个误判的共同点是「在症状出现的地方找原因」。正确的方法是「沿着链反向追」——从症状定位环节，再从环节定位根因。
+顺带提一句历史演进与容器化陷阱：早年 OpenStack 曾直接在每个 `qdhcp` 和 `qrouter` 命名空间里拉起一个独立的 Python `neutron-ns-metadata-proxy` 进程，单进程动辄吃掉 `30` 至 `50 MiB` 内存，几百个租户网络光闲置就能白白吞噬十几 GB 内存；后来上游改用轻量级 `haproxy` 替掉了 Python 代理，内存开销和并发延迟都大幅下降。不过，在 Kolla-Ansible 这类把 `dhcp-agent`、`l3-agent` 和 `metadata-agent` 拆进不同容器的现代部署里，宿主机上的 `/var/lib/neutron/` 必须以共享挂载方式挂进全部三个容器——如果 `metadata-agent` 容器重启后重建了 Unix Socket 文件（换了新的 inode），而某个老 `haproxy` 进程仍攥着旧 inode，虚机访问元数据就会瞬间满屏 `HTTP 503`，表面看两个容器明明全都 `Up`。下面两条命令能让你十秒内抓出这种 inode 错位现场：
 
-### 5.3 反向追的方法
+```bash
+$ stat -c '%i %n' /var/lib/neutron/metadata_proxy
+40265812 /var/lib/neutron/metadata_proxy
 
-第一步，确认「症状属于哪个环节」（用 5.1 节的三种表现）。
+$ ip netns exec qdhcp-a1b2c3d4-5566-4788-99aa-bbccddeeff00 ls -l /proc/19518/fd | grep metadata_proxy
+lrwx------ 1 root root 64 Dec 21 09:10 9 -> /var/lib/neutron/metadata_proxy (deleted)
+```
 
-第二步，确认「该环节的输入是否正常」：元数据环节的输入是网络，初始化环节的输入是元数据。
+看一眼末尾括号里的 `(deleted)`，证据确凿得无话可说：旧 `haproxy`（PID `19518`）手里握着的文件描述符依然指向已经被 `metadata-agent` 重启替换掉的旧 Socket，此时只需平滑重建对应代理进程或统一检查容器卷挂载传播属性，服务就会立刻恢复。
 
-第三步，确认「该环节自身是否正常」：服务是否运行、配置是否正确、日志是否报错。
+还有一个排查 `HTTP 500` 与 `HTTP 403` 时经常混为一谈的认证边界：`metadata_proxy_shared_secret` 漂移导致的是 `nova-metadata-api` 直接拒绝请求并返回 `HTTP 403 Forbidden`（日志落在 `nova-metadata-api.log` 里）；而 `neutron-metadata-agent` 自身用来向 Neutron API 反查 `port -> instance_id` 的 Keystone 服务账号密码过期、或者 `nova_metadata_host` / `nova_metadata_port` / `endpoint_type` 写错，则在 `neutron-metadata-agent.log` 里报出 `401 Unauthorized` 或连接拒绝，最终反馈给虚机的往往是 `HTTP 500 Internal Server Error`。把「Agent 查 Neutron 的 Keystone 认证」和「Agent 调 Nova 的 HMAC 签名」拆成两段核对，能省去至少一半无效翻日志的时间。
 
-三步的顺序是「从症状到环节、从输入到自身」。它避免了「在症状处深挖」的常见错误。
+还有一个在开启 DVR（分布式虚拟路由）后极容易跑错地方的拓扑差异：绑定在 DVR 路由器上的子网，每台计算节点本地的 `qrouter-*` 都会就近拉起自己的 `haproxy` 并连向**本台计算节点**上的 `neutron-metadata-agent`；因此，一旦集群里只有某一台计算节点 `compute-07` 的 `metadata_proxy_shared_secret` 没同步好，表现出来的故障就是「全国大部分虚机都正常，偏偏落在 `compute-07` 上的新建虚机拿不到公钥」——按传统集中式经验只去网络节点查日志，查到下班也找不到原因。
 
-### 5.4 一个链式失败实例
+我们可以用下面这两条命令同时验证这两套拓扑在命名空间里的真实落地状态：
 
-设想一次「元数据服务异常导致多台虚机启动异常」的问题。
+```bash
+# 孤立网络 qdhcp：haproxy 直接绑定 169.254.169.254:80
+$ ip netns exec qdhcp-a1b2c3d4-5566-4788-99aa-bbccddeeff00 ss -tlnp | grep 169.254
+LISTEN 0      128    169.254.169.254:80       0.0.0.0:*    users:(("haproxy",pid=19518,fd=6))
 
-现象：多台新创建的虚机启动后配置未生效，但网络正常。影响面是「新建的虚机」，已运行的虚机不受影响。
+# 挂路由器 qrouter：PREROUTING 把去往 169.254.169.254:80 的包重定向到本地 9697 端口
+$ ip netns exec qrouter-3c9f01b2-88aa-4e11-b2c3-aabbccddeeff iptables -t nat -S | grep 169.254
+-A neutron-l3-agent-PREROUTING -d 169.254.169.254/32 -i qr-+ -p tcp -m tcp --dport 80 -j REDIRECT --to-ports 9697
+```
 
-这个影响面特征很关键：它指向「启动时依赖的环节」，而不是「运行时依赖的环节」。元数据与初始化都是启动时依赖。
+不管数据包进了 `qdhcp` 还是 `qrouter`，`haproxy` 接住它之后立刻面临一个隔绝难题：这两座命名空间都孤立在租户网络平面里，根本连不上管理网上的 `nova-metadata-api`（`:8775`）。Neutron 在这里用了一招非常经典的 Linux 进程跨界技巧——Unix Domain Socket（默认位于宿主机 `/var/lib/neutron/metadata_proxy`）。它不受 Network Namespace 隔离，只受文件系统权限约束，让运行在租户命名空间里的 `haproxy` 能直接把 HTTP 请求递交到运行在宿主机根命名空间里的 `neutron-metadata-agent`。
 
-定位方法：从虚机侧访问元数据地址，确认是否可达。如果多台虚机都不可达，说明服务或路径问题。
+我把从虚机发出 `curl http://169.254.169.254/openstack/latest/meta_data.json` 到 `nova-metadata-api` 返回响应的五跳数据与认证头注入流程画成了下面这张结构图。
 
-这个实例的价值在于「影响面特征直接缩小了范围」：「只影响新建虚机」这一点就排除了运行时的问题——这与 06 篇「影响半径」是同一思路。
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart LR
+    VM["虚机 app-01<br/>src=10.10.20.15<br/>GET /openstack/latest/meta_data.json"] -->|"HTTP :80"| HAP["qdhcp/qrouter 内 HAProxy<br/>追加 X-Forwarded-For: 10.10.20.15<br/>与 X-Neutron-Network-ID"]
+    HAP -->|"Unix Domain Socket<br/>/var/lib/neutron/metadata_proxy"| MA["宿主机 neutron-metadata-agent<br/>查 Neutron API 解析<br/>(network_id, IP) -> instance_id"]
+    MA -->|"HTTP :8775<br/>附带 X-Instance-ID / X-Tenant-ID<br/>与 HMAC-SHA256 签名头"| NOVA["nova-metadata-api<br/>校验 shared_secret 签名"]
+    NOVA --> DB[("Nova DB<br/>读取实例创建期元数据快照")]
 
-### 5.5 链式失败的一个对照表
+    classDef vm fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef proxy fill:#44475a,stroke:#f1fa8c,color:#f8f8f2
+    classDef auth fill:#44475a,stroke:#ff79c6,color:#f8f8f2
+    classDef store fill:#44475a,stroke:#50fa7b,color:#f8f8f2
 
-| 症状 | 指向环节 | 首要检查 | 次要检查 |
+    class VM vm
+    class HAP,MA proxy
+    class NOVA auth
+    class DB store
+```
+
+图 3 虚机访问 `169.254.169.254` 的五跳元数据代理与跨命名空间鉴权链
+
+我们直接查看宿主机上生成的 HAProxy 配置文件和正在运行的代理参数，就能看到刚才图里画的每一条转发规则：
+
+```bash
+$ cat /var/lib/neutron/ns-metadata-proxy/a1b2c3d4-5566-4788-99aa-bbccddeeff00.conf | grep -E "bind|X-Neutron|forwardfor|server "
+    bind 169.254.169.254:80
+    http-request add-header X-Neutron-Network-ID a1b2c3d4-5566-4788-99aa-bbccddeeff00
+    option forwardfor
+    server metadata /var/lib/neutron/metadata_proxy
+```
+
+读懂这四行配置，你马上就能看穿多租户元数据鉴权的三道防线——以及为什么哪怕任何一环松动都会变成严重安全漏洞。
+
+第一道防线在租户网卡侧：虚机 `app-01` 就算自己手动往 HTTP 请求里塞一条伪造的 `X-Forwarded-For: 10.10.20.12` 试图偷看隔壁虚机的 SSH 公钥也无济于事，因为 `option forwardfor` 是在末尾追加真实的三层源 IP（`10.10.20.15`）供 Agent 读取最后一个可信地址（即从右向左取最末端追加的客户端来源，忽略客户端前置伪造值），而底层 Neutron Port Security 防欺骗流表死死锁住了 `app-01` 发出的 IP 包源地址必须是 `10.10.20.15`。
+
+顺带还要交代一下 `haproxy` 代理进程本身的高可用托管机制：在网络节点上，`neutron-dhcp-agent` 和 `neutron-l3-agent` 会通过内置的 `ProcessMonitor` 周期性巡检各个命名空间里拉起的 `haproxy` 与 `dnsmasq` 进程存活状态。要是某个 `haproxy` 意外被 OOM 杀掉或者遭人工误杀，`ProcessMonitor` 通常需要等到下一个监控周期（默认 `60` 秒）才会把它重新拉起来——这段短暂的真空期内，所有新开机访问 `169.254.169.254` 的虚机都会直接撞上 `Connection refused`，因此日常千万别在排查时随手 `kill` 命名空间里的代理进程。
+
+第二道防线在 `neutron-metadata-agent`：为了分辨重叠网段里同样叫 `10.10.20.15` 的两台不同租户虚机，Agent 必须把 `X-Neutron-Network-ID`（挂路由器模式下则是 `X-Neutron-Router-ID`）和客户端真实源 IP 组合起来去查 Neutron 控制面端口表，反查出唯一的 `device_id`（即 `instance_id`）和 `project_id`。这里顺便藏着一个经典踩坑场景：如果某台虚机访问 `169.254.169.254` 的流量在到达代理之前先被某台自建网关或错误的 `iptables` 规则做了 SNAT，`X-Forwarded-For` 就会变成网关 IP 而非虚机固定 IP，Agent 反查不到对应端口就会直接吐出 `HTTP 404 Not Found`。
+
+第三道防线则是决定生死的密码学签名校验：`neutron-metadata-agent` 在向管理网 `nova-metadata-api`（`:8775`）发起请求前，会用双方预共享的 `metadata_proxy_shared_secret` 对 `instance_id` 做一次 `HMAC-SHA256` 签名（逻辑等价于下面这段 Python 片段），填进 `X-Instance-ID-Signature` 请求头；`nova-metadata-api` 收到后用同一把密钥重算并做常量时间比对：
+
+```python
+import hmac, hashlib
+
+# neutron-metadata-agent 侧签发（镜像 nova/api/metadata/handler.py 校验逻辑）
+def sign_instance_id(shared_secret: str, instance_id: str) -> str:
+    return hmac.new(
+        shared_secret.encode("utf-8"),
+        instance_id.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+# nova-metadata-api 侧使用 hmac.compare_digest 防时序攻击，不匹配即返回 HTTP 403
+```
+
+**一旦滚动升级或配置漂移导致某台网络节点的 `metadata_proxy_shared_secret` 与控制节点不一致，所有经过该节点的虚机都会集体收到 `HTTP 403 Forbidden`；反过来，若贪图省事关闭签名校验或把 `:8775` 暴露给业务网，任何虚机都能伪造 `X-Instance-ID` 横向拖走全云其他租户的敏感元数据。**
+
+当请求成功通过三道防线后，`nova-metadata-api` 会返回类似下面这样的 OpenStack 原生版本 JSON（注意它同时也提供 EC2 兼容路径 `/latest/meta-data/instance-id`）：
+
+```json
+{
+  "uuid": "e4f5a6b7-8899-4011-a2b3-c4d5e6f70819",
+  "hostname": "app-01.novalocal",
+  "project_id": "99887766-5544-4322-a100-ffeeddccbbaa",
+  "availability_zone": "az1",
+  "public_keys": { "ops-key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI..." }
+}
+```
+
+在排障现场，当你从虚机内部执行 `curl -sv --max-time 5 http://169.254.169.254/openstack/latest/meta_data.json` 时，不同的报错形态与 HTTP 状态码各自精准指向不同的断裂跳数，我把它们整理成了下面这张速查表。
+
+| `curl` 观察到的现象 / HTTP 状态码 | 断点所在跳数 | 首选排查日志与配置核对 | 常见真实根因 |
 | :--- | :--- | :--- | :--- |
-| 无网络 | DHCP | 交互是否走完 | 地址池与服务 |
-| 有网络但取不到元数据 | DHCP 配置 | 地址是否下发 | 服务可达性 |
-| 有元数据但配置未生效 | 初始化 | 阶段与日志 | 镜像实现 |
-| 部分配置生效 | 初始化 | 脚本日志 | 依赖与环境 |
-| 只影响新建虚机 | 启动依赖环节 | 元数据与初始化 | 运行时无关 |
+| `Network is unreachable` / `connect timed out` | 虚机路由或 `qdhcp`/`qrouter` 入口 | 查虚机 `ip route get 169.254.169.254`；查 `qdhcp` IP 与 `ss -tlnp` | 缺 Option `121` 路由、`enable_isolated_metadata` 未开、`haproxy` 未启动或被安全组拦截 |
+| `HTTP 403 Forbidden` | `neutron-metadata-agent` → `nova-metadata-api` | 查 `nova-metadata-api.log` 搜索 `does not match the expected value` | 两端 `metadata_proxy_shared_secret` 不一致 |
+| `HTTP 404 Not Found` | `neutron-metadata-agent` 反查端口 | 查 `neutron-metadata-agent.log` 的 `Cannot find instance` | 端口未绑 `device_id`，或请求先经过 SNAT 改写了源 IP 导致反查落空 |
+| `HTTP 500 Internal Server Error` | `neutron-metadata-agent` 或 `nova-metadata-api` 内部 | 查两组件异常堆栈及 Keystone / MariaDB 连通性 | Agent 认证凭据过期（`401`）、数据库抖动或元数据序列化异常 |
+| `HTTP 502/503/504` | HAProxy → Unix Socket → Agent | 查 `metadata_backlog`、`metadata_workers` 与进程状态 | `neutron-metadata-agent` 崩溃卡死，或批量开机打满队列与数据库连接 |
 
-五行的对应关系是「症状到环节到检查项」。它把 5.1 节的三类表现细化为可执行的检查。
+在语义与安全边界上，还有三条提醒必须时刻绷紧。第一，元数据返回的是实例创建期的静态快照（运行期间修改安全组、绑定新 IP 或改控制面名字并不会自动同步回老快照），绝不要把 `169.254.169.254` 当成实时状态监控源。
 
-最后一行特别有价值：「只影响新建虚机」这个特征本身就排除了运行时问题——这是影响面特征在启动场景的应用。
+第二，如果虚机里的 Web 应用存在 SSRF（服务端请求伪造）漏洞，攻击者就可以借应用进程之手请求本机的 `http://169.254.169.254/` 窃取 `user-data` 里遗留的明文密码或初始化令牌，因此在工程实践里应避免把长期有效的核心密钥明文塞进 `user-data`（公有云如 AWS IMDSv2 还引入了必须先 `PUT /latest/api/token` 拿短期令牌并限制 IP 跳数为 `1` 的防护机制来缓解 SSRF 风险）。
 
-### 5.6 链式失败的一个排查顺序
+第三，千万别忘了企业内网镜像里常见的全局环境变量陷阱——`http_proxy` 与 `no_proxy`。一旦镜像模板或者业务容器里配了 `http_proxy=http://proxy.corp.local:3128`，却漏掉了把 `169.254.169.254` 写进 `no_proxy`，虚机内 `curl` 或 `cloud-init` 就会把元数据请求傻乎乎地发给办公网代理服务器，结果代理返回 `502` 或 `403`，让你在 `qdhcp` 和 `metadata-agent` 里翻遍日志却连一条请求记录都看不到。
 
-链式失败的排查可以统一为四步。
+另外再补一条 OpenStack API 路径差异说明：`nova-metadata-api` 除了兼容 AWS EC2 风格的 `/latest/meta-data/*` 之外，还提供带日期版本号的 OpenStack 原生路径（如 `/openstack/latest/meta_data.json`、`/openstack/latest/network_data.json` 与 `/openstack/latest/vendor_data2.json`）。对于带 VLAN 子接口、多网卡绑定（bond）或者禁用 DHCP 的静态 IP 虚机，单靠 DHCP 选项压根下发不了完整拓扑，真正喂给 `cloud-init` 写网卡配置的就是这份 `network_data.json`；而在并发访问高峰下，如果 `neutron-metadata-agent` 没有开启 `oslo_cache` Memcached 缓存，同一台虚机启动时连发 `6` 到 `12` 个子路径请求会每次都重复回查 Neutron API 与数据库，把性能放大成十倍压力。
 
-第一步，确认症状属于哪一类（无网络、有网络未生效、部分生效）。第二步，确认该环节的输入是否正常（网络、元数据）。
+## 读懂 cloud-init 的四阶段状态机：日志分层、幂等频率与 ConfigDrive 替代边界
 
-第三步，确认该环节自身的服务与配置。第四步，确认是否为「并发压力」导致的偶发失败。
+前两环顺利交棒后，虚机 `app-01` 终于把 `meta_data.json`、`user_data` 和 `vendor_data` 完整拿进了内存，接下来便轮到第三环 `cloud-init` 接管执行。
 
-四步的顺序是「分类、输入、自身、并发」。前三步是常规路径，第四步针对「批量场景下的偶发异常」。
+不少工程师排查 `cloud-init` 时喜欢一头扎进几千行的 `/var/log/cloud-init.log` 里从头盲翻，结果越看越晕。其实，你只要先记住 `cloud-init` 由 `systemd` 驱动的四个启动阶段，就能立刻判断报错到底跟网络有没有关系。
 
-第四步容易被忽略：在批量创建场景下，「偶发异常」往往不是「某个环节坏了」，而是「某个环节压力大了」——这与 5.4 节的实例是同一类判断。
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart LR
+    GEN["Generator 阶段<br/>判断镜像是否启用 cloud-init"] --> LOCAL["1. Local 阶段<br/>cloud-init-local.service<br/>无网络：读本地数据源 ConfigDrive<br/>写入网卡配置（Netplan/ifcfg）"]
+    LOCAL --> NET["2. Network 阶段<br/>cloud-init.service<br/>依赖 DHCP 就绪：探测 OpenStack<br/>请求 169.254.169.254 拉元数据"]
+    NET --> CFG["3. Config 阶段<br/>cloud-config.service<br/>写主机名、建用户、注入 SSH 公钥<br/>执行 cloud-config 声明"]
+    CFG --> FIN["4. Final 阶段<br/>cloud-final.service<br/>执行用户脚本 user-data<br/>生成 sem 信号标记并写 result.json"]
 
-## 第 6 章 一次启动异常的定位
+    classDef s fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef net fill:#44475a,stroke:#ff79c6,color:#f8f8f2
+    classDef endn fill:#44475a,stroke:#50fa7b,color:#f8f8f2
 
-下面用一个实例把前面的概念串起来。
+    class GEN,LOCAL,CFG s
+    class NET net
+    class FIN endn
+```
 
-### 6.1 现象
+图 4 `cloud-init` 基于 systemd 的四阶段启动状态机与依赖关系
 
-某虚机启动后，主机名未按预期设置，且注入的公钥不可用，但网络正常。
+如上图所示，真正依赖 DHCP 与 `169.254.169.254` 的是第 2 个 `Network` 阶段；一旦跨进 `Config` 和 `Final` 阶段，元数据其实早已经缓存到了本地磁盘 `/var/lib/cloud/instance/` 目录下，此时再报错就应该查脚本、软件源或系统依赖，别再往 `qdhcp` 上浪费时间。
 
-### 6.2 分层定位
+另外，镜像里的 `/etc/cloud/cloud.cfg.d/` 配置项 `datasource_list`（例如 `[ ConfigDrive, OpenStack, Ec2, None ]`）决定了 `cloud-init` 开机时按什么顺序挨个试探数据源。如果某个通用镜像里不小心把不相关的 `Ec2`、`GCE` 或 `Azure` 数据源都留在了列表前面，每次开机哪怕 OpenStack 元数据很健康，也会额外白白浪费几十秒的探测超时。
 
-第一步，归类：属于 5.1 节「有网络但配置未生效」，指向第二个环节（元数据）。
+登录一台启动异常或者开机极慢的虚机后，最有效的诊断组合是先跑下面两条原生命令，再按需翻日志：
 
-第二步，确认输入：网络正常（已确认），因此输入正常。问题在元数据环节自身。
+```bash
+$ cloud-init status --long
+status: error
+boot_status_code: enabled-by-generator
+last_update: Mon, 21 Dec 2026 09:14:05 +0000
+detail: DataSourceOpenStack [net,ver=2]
+errors:
+	- ('scripts-user', ProcessExecutionError("Unexpected error while running command.\nCommand: ['/var/lib/cloud/instance/scripts/part-001']\nExit code: 1"))
+recoverable_errors: {}
 
-第三步，查元数据可达性：从虚机侧访问元数据地址，确认是否可达。如果不可达，说明服务或路径问题。
+$ cloud-init analyze show | head -n 16
+-- Boot Record 01 --
+Starting stage: init-local
+|`->no cache found @00.01200s +00.00200s
+|`->found local data from DataSourceNone @00.01800s +00.00300s
+Finished stage: (init-local) 00.28100 seconds
 
-第四步，查元数据内容：如果可达，确认返回的内容是否包含预期信息。如果内容异常，说明生成或鉴权问题。
+Starting stage: init-network
+|`->restored from cache with run check: DataSourceNone @01.10200s +00.00100s
+|`->setting up datasource @01.21000s +00.00400s
+|`->reading and applying user-data @121.48200s +00.01500s
+Finished stage: (init-network) 122.04500 seconds
+```
 
-### 6.3 结论与处置
+把这两段输出盯仔细，它们各自用极少的字符直接把你送到了病根旁边。
 
-结论可能是「元数据服务不可达」或「元数据内容异常」。
+第一段 `cloud-init status --long` 显示 `detail: DataSourceOpenStack [net,ver=2]`，这等于直接宣布前两环已经全通，而报错发生在 `Final` 阶段的 `scripts-user` 脚本（`part-001` 退出码 `1`）；此时你必须去读 `/var/log/cloud-init-output.log` 看用户脚本打印的标准输出与报错信息，而不是去 `/var/log/cloud-init.log` 翻框架调度日志。
 
-处置方向分别是「修复服务或路径」与「修复内容生成或鉴权」。
+第二段 `cloud-init analyze show` 则是专治「虚机开机好慢」的透视镜：`init-local` 才用了 `0.28` 秒，但 `init-network` 在 `setting up datasource` 到 `reading and applying user-data` 之间硬生生停顿了整整 `120` 秒。如果你要把初始化结果接进自动化交付流水线或金丝雀拨测程序里，其实不用正则硬抠终端文本，直接读取 `cloud-init` 自动写入内存文件系统的 `/run/cloud-init/status.json` 与 `/run/cloud-init/result.json` 会稳妥得多——里面以结构化字段精准列出了四个阶段各自是否出现 `errors` 以及最终数据源名称。我们接着在 `/var/log/cloud-init.log` 里一搜，就能抓到这 `120` 秒究竟消耗在哪里：
 
-这个实例的关键是「没有在主机名与公钥上找原因」：它们只是症状，根因在元数据环节。
+```bash
+$ grep -E "DataSourceOpenStack|169.254.169.254|max_wait|failed" /var/log/cloud-init.log | tail -n 3
+2026-12-21 09:12:04,512 - url_helper.py[WARNING]: Calling 'http://169.254.169.254/openstack/latest/meta_data.json' failed [0/120s]: request error [HTTPConnectionPool(host='169.254.169.254', port=80): Max retries exceeded (Caused by ConnectTimeoutError)]
+2026-12-21 09:14:04,520 - DataSourceOpenStack.py[WARNING]: Giving up on OpenStack metadata service after 120s
+```
 
-### 6.4 定位方法的可迁移部分
+看到了吗？`url_helper.py` 忠实地顶着超时反复重试 `169.254.169.254`，一直等到耗尽 `120` 秒 `max_wait` 才无奈放弃——这正是为什么很多用户在控制面里看虚机早已 `ACTIVE`，等它真正跑完初始化却足足花了两分钟。
 
-这次定位可以提炼成三个动作：先按症状定环节、再查该环节的输入、最后查该环节自身。
+除了日志分工和超时配置，提交 `user-data` 时的文件格式头同样是一颗常踩的暗雷：`cloud-init` 靠首行魔数（Magic Header）来决定怎么解析内容——`#cloud-config` 开头代表声明式 YAML 模块配置，`#!/bin/bash` 开头代表交给 `scripts-user` 直接运行的 Shell 脚本，如果既想写 YAML 配置又想执行自定义脚本，则必须打包成 MIME multipart 格式。很多工程师在 API 里传了一段标准 YAML 却漏掉了最顶上的 `#cloud-config`，或者多打了一个缩进空格，结果 `cloud-init` 压根不报错，只在日志里轻轻记一句 `Unhandled non-multipart`，整份配置就这样人间蒸发了。下面是一段规范且自包含的 `#cloud-config` 最小样例，你可以重点对照首行魔数、用户公钥和 `runcmd` 顺序：
 
-第一个动作的关键是「用三种典型表现定位环节」；第二个动作的关键是「确认上游是否正常」；第三个动作的关键是「查服务、配置与日志」。
+```yaml
+#cloud-config
+hostname: app-01
+preserve_hostname: true
+ssh_authorized_keys:
+  - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleKeyForOps app-ops
+runcmd:
+  - [ sh, -c, "echo ready > /var/tmp/app-boot.flag" ]
+```
 
-三个动作合起来，把「启动异常」从一个笼统描述变成一条可执行的路径。这与 01 篇「分段法」是同一方法在启动维度的应用。
+这段配置在 `Config` 阶段写入主机名并注入公钥（因为加上了 `preserve_hostname: true`，后续重启也不会再被重置），再在 `Final` 阶段的 `runcmd` 里执行启动标记命令；要注意，如果你在 `runcmd` 里直接塞进长耗时下载或需要外网源的装包命令，不仅会拖长业务就绪时间，一旦遇到无外网网关的隔离环境还会让整个 `cloud-final.service` 标红报错。
 
-### 6.5 一个反例
+此外，在真实生产交付里，你还会反复碰到 `cloud-init` 自动渲染网络配置文件（Ubuntu 的 `/etc/netplan/50-cloud-init.yaml`、RHEL/CentOS 的 `/etc/sysconfig/network-scripts/ifcfg-eth0`）与人工改动冲突的问题：运维手动改好了静态 IP、DNS 或 MTU，第二天虚机重启，`cloud-init` 跑完 `init-local` 顺手又把它覆盖回创建时的老配置。要想把网络管理权彻底收回 Guest OS 手工控制，标准做法是在 `/etc/cloud/cloud.cfg.d/99-disable-network-config.cfg` 里显式写入 `network: {config: disabled}`；同样地，如果磁盘扩容后发现根分区跟着自动撑大了或者没撑大，那也是 `Config`/`Final` 阶段的 `growpart` 与 `resizefs` 模块在起作用，它们与 SSH 主机密钥重生成（`ssh_genkeytypes`）都受同一套 `sem/` 频率机制管控。
 
-一个常见的反例：把「虚机启动后配置未生效」当成「初始化脚本写错了」，反复修改脚本，问题依旧。
+还有两类让人摸不着头脑的 Guest OS 内部冲突也值得提前备忘。第一类是 DNS 覆盖：例如 `systemd-resolved` 与 `NetworkManager` 同时管理 `/etc/resolv.conf`，重启后手动追加的内网 DNS 记录消失；第二类则是安全策略默认锁门：即便 Metadata 全部返回了 `200 OK`，要是镜像默认开启了 `disable_root: true` 或 `ssh_pwauth: false`，而用户偏偏拿着 `root` 账号和密码试图登录，收到的依然是刺眼的 `Permission denied (publickey)`。
 
-问题在于「没有确认元数据是否正常」：如果元数据取不到，脚本再怎么改也不会执行——因为初始化会在网络阶段就超时。
+除了日志分工之外，`cloud-init` 还有一个让老工程师也经常栽跟头的机制：模块执行频率（Frequency）和信号量标记（Semaphore）。
 
-正确的做法是先确认元数据可达性：从虚机侧访问元数据地址，确认能取到数据。如果取不到，先解决元数据问题。
+我们可以直接看一眼 `/var/lib/cloud/instances/e4f5a6b7-8899-4011-a2b3-c4d5e6f70819/` 目录里留下的运行时痕迹：
 
-这个反例的启示是：修改之前先确认输入。这与 [[SRE/CVM集群可靠性工程/07 备份恢复演练——RPO、RTO、数据校验与应用可用性|07 备份恢复演练]] 的「恢复前先确认基础」是同一原则——在输入不满足的前提下做任何修改都是无效的。
+```bash
+$ ls -la /var/lib/cloud/instances/e4f5a6b7-8899-4011-a2b3-c4d5e6f70819/ /var/lib/cloud/instances/e4f5a6b7-8899-4011-a2b3-c4d5e6f70819/sem/
+/var/lib/cloud/instances/e4f5a6b7-8899-4011-a2b3-c4d5e6f70819/:
+boot-finished  cloud-config.txt  datasource  obj.pkl  user-data.txt  vendor-data.txt  sem/
 
-### 6.6 一个排查清单
+/var/lib/cloud/instances/e4f5a6b7-8899-4011-a2b3-c4d5e6f70819/sem/:
+config_scripts_user  config_set_hostname  config_ssh
+```
 
-- 症状属于哪一类（无网络、有网络未生效、部分生效）。
-- 该环节的输入是否正常。
-- 该环节的服务是否运行。
-- 该环节的配置是否正确。
-- 是否有并发压力。
-- 是否为「链上传递」而非该环自身问题。
+目录里的 `obj.pkl` 缓存着首次抓回来的数据源对象，而 `sem/` 下的信号量文件精确控制着每个模块的幂等频率：
 
-六项覆盖了从症状到根因的完整路径。前一项是分类，后五项是逐层确认。
+- `per-once`（全局仅运行一次）：标记文件放在 `/var/lib/cloud/sem/` 下，即使更换了实例 ID 也不再重复执行；
+- `per-instance`（每台实例仅运行一次，像 `config_scripts_user` 用户脚本和 `config_ssh` 均属此类）：只要 `sem/config_scripts_user` 已经落进目录，哪怕上一次脚本中途退出报错、或者你后来改了 `user-data`，单纯重启 `cloud-init` 服务也会直接跳过不跑；
+- `per-always`（每次系统重启都会执行）：如部分网络检查与状态报告模块。
 
-清单的用途是「避免在症状处深挖」：它强制把注意力从「症状」转到「环节」——这也是本篇最想传达的方法。
+所以，在测试环境修好了元数据服务、想要强制重跑一遍 `cloud-init` 验证结果时，只敲 `systemctl restart cloud-init` 是不会生效的，必须先执行 `cloud-init clean --logs` 清理缓存与信号量标记再重启或重跑阶段（如果只想在排查时单独复测 `Final` 阶段里的用户脚本而不想惊动磁盘和网卡配置，也可以配合清除单个 `sem/config_scripts_user` 标记后执行 `cloud-init modules --mode=final`）。但线上业务机千万慎用全量 `clean`，因为它可能会重新调整磁盘、重置 SSH 主机密钥甚至覆盖已经被人工改动过的 `/etc/hostname`——顺带一提，如果发现每次重启主机名都被还原回创建期名称，检查 `cloud.cfg` 里的 `preserve_hostname: true` 是否被设成了 `false`。
 
-## 第 7 章 排查清单与顺序
+这一机制顺手引出了制作公有/私有云「黄金基础镜像」时最致命的一条铁律：从一台已经跑起来并定制完软件的虚机直接拍快照做模板之前，**务必先执行 `cloud-init clean --seed --logs` 并清空 `/etc/machine-id` 与旧的 SSH 主机密钥**。如果忘了做这一步，快照里就死死留着母机的 `instance-id`、`obj.pkl` 缓存和 `sem/config_scripts_user` 标记，随后由这张模板克隆出来的每一台新虚机不仅可能跳过全部 `user-data` 注入，还会撞上完全相同的 SSH 主机指纹和 DHCPv6/DHCP DUID 客户端标识。
 
-把前面的方法整理成可执行的清单。
+还需要交代两套在生产架构选型中经常拿来和经典 `qdhcp` + `169.254.169.254` 对照的重要路线边界。
 
-### 7.1 排查顺序
+第一套是 `ConfigDrive`（配置驱动盘）：如果某些物理隔离、严禁在二层跑 DHCP 代理，或者对开机首包极度敏感的环境不愿依赖网络元数据服务，创建虚机时可以打开 `config_drive = true`，由 Nova 直接生成一块只读 ISO9660/vfat 小磁盘（卷标 `config-2`）挂载进虚机；`cloud-init` 在无需网络的 `Local` 阶段挂载它（比如 `mount -o ro /dev/sr0 /mnt` 后即可直接读取下面的目录布局），彻底斩断了元数据网络依赖。
 
-第一步，确认症状属于哪个环节（无网络、有网络未生效、部分生效）。
+```bash
+$ ls -R /mnt/openstack/latest/
+/mnt/openstack/latest/:
+meta_data.json  network_data.json  user_data  vendor_data2.json
+```
 
-第二步，确认该环节的输入是否正常（网络、元数据）。
+可以看到，配置驱动盘里的 JSON 文件结构和网络 Metadata 服务返回的内容一模一样，但它依然是创建期静态快照（改了 `user-data` 或密钥必须重建或重新挂载），而且每台虚机多出的这块虚拟盘在部分跨宿主机热迁移路径上（尤其是早年未放共享存储的 `iso9660` 格式）会增加额外约束。
 
-第三步，确认该环节自身是否正常（服务、配置、日志）。
+第二套则是 ML2/OVN 原生架构（我们将在 [[云原生/云网络数据面与故障定位/07 OVN——NB-SB 数据库、逻辑流到实际转发|07 OVN]] 中完整展开）：经典 Neutron ML2/OVS 把 DHCP 与 Metadata 都堆在少数几台网络节点的 `qdhcp`、`qrouter` 命名空间里，一旦并发飙升或网络节点宕机就会牵连整批新虚机；而 OVN 直接在北向数据库 `DHCP_Options` 表里声明子网网关、MTU 与 Option `121` 等属性，由每台计算节点本地的 `ovn-controller` 用 OpenFlow `put_dhcp_opts` 动作直接代答 DHCP 请求——广播包甚至连宿主机网卡都不需要离开；同时在每台承载着对应网络虚机的计算节点上，由 `ovn-metadata-agent` 拉起轻量的 `ovnmeta-<network-uuid>` 命名空间就近代理元数据，把故障半径大幅收缩到了单台计算节点。当然，随之而来的代价是排障命令从 `dnsmasq` 文件切换到了 `ovn-nbctl list dhcp_options` 与 `ovnmeta-*` 核验。
 
-第四步，确认是否为「链上传递」还是「该环自身」问题。
+## 启动异常的三段式实战排查：从批量超时、403 签名错配到单台脚本报错
 
-### 7.2 三个环节的检查项
+前面三章拆散了所有齿轮，现在我们把它们重新拧成一套在生产值班室里拿到工单就能立刻执行的「三段式反向排查实战线」，顺手走完三类最具代表性的真实事故。
 
-| 环节 | 检查项 | 关键证据 |
-| :--- | :--- | :--- |
-| DHCP | 交互是否走完四步 | 抓包与租约 |
-| DHCP | 地址池与配置项 | 服务端配置 |
-| 元数据 | 地址是否下发 | 虚机侧配置 |
-| 元数据 | 服务是否可达与内容 | 访问结果 |
-| 初始化 | 失败在哪个阶段 | 状态与日志 |
-| 初始化 | 脚本与依赖 | 脚本日志 |
+先看下面这张贯穿共享故障域与单机故障域的分诊决策树。
 
-六项覆盖了三个环节的主要检查点。按环节顺序检查，能避免跨环节跳跃。
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart TD
+    S["报障：虚机启动异常<br/>（主机名默认 / 公钥失效 / 脚本未跑）"] --> D{"影响面：多台新建同时挂，<br/>还是仅单台异常？"}
+    D -->|"多台新建同时挂<br/>（老虚机正常）"| SHARED["锁定共享启动服务<br/>（严禁盲目重建虚机）"]
+    D -->|"仅单台异常"| SINGLE["先查该虚机 Port/SG/镜像差异<br/>与 cloud-init status --long"]
+    SHARED --> Q1{"虚机有正确 IP、MTU<br/>与 169.254.169.254 路由吗？"}
+    Q1 -->|"否"| F1["回溯第一环 qdhcp<br/>抓 DORA + 查 host/opts/mangle<br/>与 dnsmasq no address available"]
+    Q1 -->|"是"| Q2{"curl 169.254.169.254<br/>返回 HTTP 200 吗？"}
+    Q2 -->|"超时 / 不可达"| F2["查 qdhcp/qrouter haproxy 监听<br/>Unix Socket 与安全组/路径"]
+    Q2 -->|"403 / 404 / 50x"| F3["查 metadata-agent 与 nova-metadata-api<br/>比对 shared_secret 与并发队列"]
+    Q2 -->|"200 且内容正确"| F4["回到虚机查 cloud-init 阶段<br/>看 output.log 脚本退出码与依赖"]
+    SINGLE --> Q1
 
-### 7.3 一个排查记录模板
+    classDef q fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef shared fill:#44475a,stroke:#ffb86c,color:#f8f8f2
+    classDef fix fill:#44475a,stroke:#50fa7b,color:#f8f8f2
 
-记录应当包含：症状表现（三种之一）、定位到的环节、输入状态（网络、元数据）、该环节的证据（日志、抓包、访问结果）、以及结论与处置。
+    class S,D,Q1,Q2 q
+    class SHARED,SINGLE shared
+    class F1,F2,F3,F4 fix
+```
 
-五项里，「定位到的环节」是核心：它把「症状」与「根因」之间的映射关系记录下来，供后来者直接复用。
+图 5 虚机启动异常的三段式反向定位与共享/单机故障域分流树
 
-### 7.4 一个排查实例
+如上图所示，我们直接跟着四个极具代表性的现场案例走完一整套标准排查流程。
 
-设想一次「虚机启动后主机名是默认值」的问题。
+场景一：扩容网络节点后的 `HTTP 403` 签名错配。某天上午刚给集群扩容了一台新网络节点并迁移了部分租户网络，几分钟后业务流水线告警——新创建的十几台虚机全部报「SSH 公钥登不进去」，但平台里已经运行的老虚机完全正常，而且新虚机从 VNC 控制台看已经拿到了 `10.10.20.15` 且能 ping 通网关。
 
-第一步，归类：属于「有网络但配置未生效」，指向元数据环节。
+第一步，听到「多台新建挂、老虚机正常」，立刻锁定共享启动服务，并且第一时间劝住业务方不要盲目删掉重开——根因没修好，重建一百台照样失败一百台，还把现场证据和 IP 分配记录全搅乱了。
 
-第二步，查输入：确认网络正常。如果网络异常，先解决网络。
+第二步，通过 VNC 控制台登录其中一台异常虚机 `app-01`，依次验证输入端 DHCP 路由与 Metadata HTTP 响应：
 
-第三步，查元数据可达性：从虚机侧访问。如果不可达，定位到服务或路径。
+```bash
+$ ip route show
+default via 10.10.20.1 dev eth0 proto dhcp metric 100
+10.10.20.0/24 dev eth0 proto kernel scope link src 10.10.20.15 metric 100
+169.254.169.254 via 10.10.20.2 dev eth0 proto dhcp metric 100
 
-第四步，查元数据内容：如果可达，确认返回内容里是否有主机名相关信息。如果没有，说明内容生成问题。
+$ curl -sv --max-time 5 http://169.254.169.254/openstack/latest/meta_data.json
+*   Trying 169.254.169.254:80...
+* Connected to 169.254.169.254 (169.254.169.254) port 80 (#0)
+> GET /openstack/latest/meta_data.json HTTP/1.1
+< HTTP/1.1 403 Forbidden
+```
 
-第五步，查初始化日志：如果元数据正常，确认初始化是否读取并应用了该信息。
+十秒之内，第一环 DHCP 就被彻底洗清了——`169.254.169.254 via 10.10.20.2` 和默认路由都在，连 TCP 三次握手都建起来了；真正的断点直接暴露在了 `< HTTP/1.1 403 Forbidden` 上。反过来，如果 `ip route show` 里压根看不到 `169.254.169.254` 这条静态路由，也别急着怪网络节点，顺手看一眼虚机里的 `/var/lib/dhcp/dhclient.eth0.leases`（或 NetworkManager 租约记录）里有没有原样收到 `option rfc3442-classless-static-routes`：收到了却没写进路由表，说明锅在 Guest OS 客户端解析脚本；压根没收到，才说明锅在网络节点 `opts` 文件或 `dnsmasq`。
 
-五步的顺序是「归类、输入、可达、内容、应用」。它覆盖了从症状到根因的完整链条——这也是 7.1 节「排查顺序」的具体化。
+第三步，我们顺着 `403` 登上控制节点查 `nova-metadata-api.log`，再对比新网络节点的 `/etc/neutron/metadata_agent.ini`，一行日志就彻底结案：
 
-### 7.5 三个环节的检查清单
+```bash
+$ grep -i "signature\|metadata" /var/log/nova/nova-metadata-api.log | tail -n 2
+2026-12-21 09:12:04.118 WARNING nova.api.metadata.handler [-] X-Instance-ID-Signature: f9a2... does not match the expected value.
 
-把三个环节的检查项整理成一份清单。
+$ grep metadata_proxy_shared_secret /etc/neutron/metadata_agent.ini
+metadata_proxy_shared_secret = <REDACTED_WRONG_VALUE>
+```
 
-DHCP 部分：交互是否走完四步、地址池是否充足、配置项是否完整且正确。
+原来新扩容节点模板漏同步了一项变量，导致 `metadata_proxy_shared_secret` 和控制节点 `nova.conf` 对不上；所有被调度到这台新网络节点 `qdhcp` 上的新建租户网络全部撞上了 `403`，而 `cloud-init` 忠实重试超时后放弃注入公钥，把纯粹的签名错配伪装成了「SSH 登录故障」。在运维群里比对密钥一致性时，切记用 `sha256sum` 摘要而不是直接把明文密码粘进工单；修正密钥并平滑重启 `neutron-metadata-agent` 后，新虚机立刻恢复 `HTTP 200 OK`。
 
-元数据部分：地址是否下发、服务是否可达、鉴权是否通过、内容是否符合预期。
+场景二：批量创建 `200` 台虚机时的共享元数据并发雪崩。平时单台开机请求一趟 `169.254.169.254` 只要 `30` 毫秒，可当自动化编排在同一个五秒窗口里一口气拉起 `200` 台虚机时，按每台开机拉取 `8` 个元数据子路径计算，瞬间就会产生 `1600` 次 HTTP 请求（峰值超过 `320 req/s`），把网络节点默认偏小的 `metadata_workers`、`metadata_backlog` 以及下游 `nova-metadata-api` 工作进程与 MariaDB 连接池同时排满。
 
-初始化部分：状态如何、日志报错在哪、阶段是哪一步、脚本与依赖是否正常。
+此时 `neutron-metadata-agent.log` 和 HAProxy 端会冒出大量超时与队列拒接，虚机里看到的是 `HTTP 502/504`，紧接着 `cloud-init` 又开始指数重试制造重试风暴——治理手段同样不是重启虚机，而是合理调大 `metadata_workers`、`metadata_backlog` 和 `nova_metadata_workers`，为端口反查启用 `oslo_cache` Memcached/Redis 缓存（例如设置合理的 `expiration_time` 把重复子请求挡在 DB 外面），并在自动化交付编排器里加设分批创建节流阈值。
 
-三部分共十一条检查项。按顺序执行，能覆盖从症状到根因的完整链条。
+场景三：仅单台异常的 `cloud-init` 脚本依赖失败。假设平台其余 `199` 台虚机都正常，偏偏 `app-01` 的业务探针始终不通过且 `/var/lib/cloud/instance/boot-finished` 迟迟不出现；我们跳过 DHCP 与 Metadata，直接在 `app-01` 查 `/var/log/cloud-init-output.log`，发现它的 `user-data` 脚本一上来就跑 `apt-get update && apt-get install -y nginx`，因为子网没有挂外部 SNAT 网关、镜像配了错误的 `http_proxy` 或者 Option `6` DNS 写错，导致 `apt-get` 卡死超时退出码 `100`——此时修的是 `user-data` 的镜像预装依赖或 DNS/出口网关，而不是去怀疑平台初始化引擎。
 
-清单的价值在于「它把三个环节的检查统一到一个顺序里」：避免在环节之间跳跃——这与 04 篇「排查清单」是同一形态。
+场景四：镜像模板忘了清理导致的克隆虚机「跳过初始化」。某次交付新镜像后，无论创建多少台虚机，抓包验证 DORA 四步一秒完成、`curl 169.254.169.254` 也稳定返回 `HTTP 200 OK`，可新虚机的 `user-data` 就是不执行且所有虚机的主机名和 SSH 指纹全都一模一样——进机器 `ls -la /var/lib/cloud/instances/` 一看，里面赫然躺着几天前那台母机的实例目录和 `sem/config_scripts_user`，这正是做快照前忘了执行 `cloud-init clean --seed --logs` 留下的典型后遗症。
 
-### 7.6 一个反例
+为了让你把日常值班与容量核对收拢成可执行的标准动作，我把三环的核心入口、预期信号和长期监控基线汇总进了下面这张总表。
 
-一个常见的反例：为了「尽快恢复」，直接把异常虚机重建，结果新虚机同样异常。
+| 启动症状 | 首要怀疑环节 | 最小核验命令 | 预期健康信号 | 常见根因与治理方向 |
+| :--- | :--- | :--- | :--- | :--- |
+| 完全无 IP 或开机卡数十秒 | DHCP（`qdhcp` / `dnsmasq`） | `tcpdump -i tap... 'udp port 67 or 68'`；`iptables -t mangle -S` | 四步 DORA 在 `1` 秒内完成且含 `--checksum-fill` | `host` 文件同步滞后、缺校验和补算、双 Agent 竞态或安全组拦截 |
+| 有 IP 但大包断或无默认路由 | DHCP Option 下发 | `ip addr show`、`ip route show` 与 `cat .../opts` | 网卡 `MTU 1450`，含 `default` 与 `169.254.169.254/32` | Option `26` 未下发、Option `121` 漏带 `0.0.0.0/0` 或客户端不解析 |
+| 有网络但主机名与公钥均未生效 | Metadata 代理与鉴权 | `curl -sv --max-time 5 http://169.254.169.254/...` | 返回 `HTTP 200 OK` 且 UUID 与本实例一致 | `haproxy` 未起、Unix Socket 阻塞、`shared_secret` 错配或并发 `504` |
+| 元数据 `200` 但部分脚本失效 | `cloud-init` `Config`/`Final` | `cloud-init status --long` 与 `/var/log/cloud-init-output.log` | `status: done`，`errors` 为空 | 用户脚本报错、镜像缺命令、缺外网 DNS 或与其他配置服务冲突 |
+| 改完元数据后重启服务无变化 | `cloud-init` 幂等标记 | `ls /var/lib/cloud/instances/*/sem/` | 理解 `per-instance` 仅首轮运行 | 元数据属创建期快照；测试重跑须先清理缓存标记而非盲重启 |
 
-问题在于「根因未解决」：如果根因在共享服务（如元数据不可用），重建的虚机同样会失败。
+在长期运维上，建议把三组早于工单爆发的轻量监控挂进采集体系，并在每次新节点上线扩容前先跑一遍预检与金丝雀探针虚机。比如下面这组只读预检命令，就适合直接嵌进网络节点或 DVR 计算节点扩容后的上线验收清单里——它不打印任何明文密钥，却能在十秒内同时核验密钥摘要一致性、代理进程存活以及 DHCP 关键选项完整性：
 
-正确的做法是先定位根因：确认是共享服务问题还是单台虚机问题。如果是共享服务，重建无效。
+```bash
+# 1. 不回显明文，仅对比 shared_secret 的 SHA256 摘要（与控制节点 nova.conf 结果比对）
+$ awk -F= '/^metadata_proxy_shared_secret/{gsub(/[ \t]/,"",$2); printf "%s",$2}' /etc/neutron/metadata_agent.ini | sha256sum
 
-这个反例的启示是：恢复动作应当在定位之后。盲目重建不仅无效，还会产生大量失败实例，增加排查噪声——这与 07 篇「先定位再处置」是同一原则。
+# 2. 核验指定 qdhcp 命名空间内 169.254.169.254:80、Option 121 与校验和补算规则
+$ ip netns exec qdhcp-a1b2c3d4-5566-4788-99aa-bbccddeeff00 ss -tlnp | grep 169.254.169.254:80
+$ ip netns exec qdhcp-a1b2c3d4-5566-4788-99aa-bbccddeeff00 iptables -t mangle -S POSTROUTING | grep checksum-fill
+$ grep -E "option:(mtu|classless-static-route)" /var/lib/neutron/dhcp/a1b2c3d4-5566-4788-99aa-bbccddeeff00/opts
+```
 
-## 第 8 章 实验：验证依赖链的传递
+除了节点上线预检，长期运行的监控大盘还应持续采集三项指标：一是每台网络节点 `qdhcp-*` 内 `dnsmasq` 与 `haproxy` 进程存活率；二是 `neutron-metadata-agent` 的 HTTP `403/404/5xx` 错误率与 P99 响应延迟（这能赶在业务批量交付前第一时间揪出密钥漂移、Socket inode 失联或并发瓶颈）；三是金丝雀虚机端到端「创建 → DORA 耗时 → `169.254.169.254` `200 OK` → `cloud-init status` 返回 `done` → 销毁」的全链路拨测指标，真正把「虚拟化能开机」变成「业务开箱即用」。
 
-依赖链的传递可以用受控实验验证。
+在事故复盘环节里，养成用三句话区分问题性质的习惯也非常有用：受影响面覆盖所有新建虚机、且抓包/HTTP 明确断在共享服务上的，归为平台共享基础设施故障；只在百台级并发扩容窗口出现 `502/504` 的，归为共享代理并发容量与重试风暴问题；而网络与元数据全部 `200 OK`、只有单台或某一张特定镜像复现的，则直接转交 Guest OS 镜像规范与 `user-data` 模板治理——如此分责，既不让平台团队替业务脚本背锅，也不让业务团队在错位的 `cloud-init` 报错里白白耗费整个下午。
 
-### 8.1 实验设计
+## 总结
 
-变量：在某一个环节制造可控失败（如阻断元数据访问、或不下发某个配置项）。度量：观察症状表现是否与预期一致。
+在今天这篇文章中，我为你详细讲解了虚拟机启动前六十秒内 DHCP、Metadata 与 `cloud-init` 这条串联依赖链的底层工作机制，以及为什么网络侧的一处小配置错误常常会伪装成「系统初始化失败」或「SSH 登录不上」。
 
-实验的价值在于「建立症状与环节的对应关系」。有了这个对应关系，排查时就能「由症状直接定位环节」。
+回顾整条推演主线，我们先确立了控制面 `ACTIVE` 假象、多网卡路由竞争、「前两环属共享服务域、第三环属单机独立域」以及按可见性由高到低排查的坐标；随后抓包拆解了 `qdhcp` 命名空间里的 RFC 2131 DORA 四步交互、决定元数据寻址与 MTU 的 Option `121`/`26` 及精简客户端兼容性、引发启动卡顿的 `dhclient` 指数退避与 UDP 校验和卸载（`mangle CHECKSUM --checksum-fill`）、`dnsmasq` 的 `static` 静态应答与 `SIGHUP` 热加载、`br-tun` `table=22` 广播可达性以及 `T1`/`T2` 续期风险。
 
-### 8.2 实验的边界
+接着我们钻进 `169.254.169.254` 代理链路，还原了 `qdhcp`/`qrouter` 里 HAProxy 经 Unix Domain Socket 连接 `neutron-metadata-agent` 并附带 `HMAC-SHA256` 签名访问 `nova-metadata-api` 的五跳模型、DVR 本地代理定位、`http_proxy` 与 SSRF 安全边界；最后剖析了 `cloud-init` 的四阶段 systemd 状态机、`analyze show` 耗时定位、`#cloud-config` 魔数与 `sem/` 幂等信号量、黄金镜像清理铁律、`ConfigDrive` 与 OVN `put_dhcp_opts`/`ovnmeta-*` 路线，并通过密钥错配、并发雪崩、脚本依赖失败与脏快照四个现场案例收束了整套排查方法。
 
-结论的边界有三：绑定实现（不同实现的阶段划分与表现可能不同）、绑定镜像（不同镜像的初始化行为不同）、绑定配置（DHCP 与元数据的配置差异会影响表现）。
-
-把边界写进结论，是本专栏实验方法的统一要求。
-
-### 8.3 实验的一个记录模板
-
-实验记录应当包含：制造失败的环节、预期症状、实际症状、差异原因、以及边界（适用的实现与镜像）。
-
-「预期与实际的差异」这一项最有价值：如果实际症状与预期不符，说明还有未理解的机制。这个差异本身就是发现。
-
-记录的价值在于「它建立了症状与环节的对应表」：这张表可以直接用于生产排查——这也是把实验结论转化为运维能力的路径。
-
-### 8.4 实验的一个简化流程
-
-如果资源有限，可以用简化流程建立「症状与环节」的对应关系。
-
-方法：选一台测试虚机，在启动过程中人为阻断某一个环节（如临时阻断元数据访问），观察症状表现。重复几次，记录对应关系。
-
-简化流程的优势是「直接建立对应表」：不必理解全部机制，就能得到可用的排查依据。
-
-劣势是「样本少」：单次观察可能受其他因素影响。因此建议对每个环节各做两三次。
-
-这个流程的产出是一张「症状到环节」的对照表，它可以作为 5.5 节表格的本地版本——本地版本比通用版本更贴合现场。
-
-### 8.5 实验的一个延伸
-
-依赖链实验可以延伸一步：验证「并发压力」对共享服务的影响。
-
-方法：在测试环境同时创建多台虚机，观察元数据与 DHCP 服务的响应时间与失败率。逐步增加并发数，找到「开始出现失败」的水平。
-
-这个延伸的价值在于「它把『共享服务容量』变成了一个可测的量」。有了这个量，就能判断「批量创建的合理规模」——这与 02 篇「容量规划」是同一思路。
-
-延伸实验的产出是「并发与失败率的关系」。它可以直接用于容量规划与告警阈值设定，而不只是一次性结论。
-
-## 第 9 章 误判与反例
-
-第一，在症状出现的地方找原因。症状在初始化，根因可能在网络。
-
-第二，只看「有没有 DHCP 报文」。必须看交互是否走完四步。
-
-第三，把「配置未生效」当成配置管理问题。可能是元数据环节失败。
-
-第四，把「初始化卡住」当成系统问题。可能是网络问题。
-
-第五，认为「重跑初始化」能重现问题。某些动作只执行一次。
-
-第六，把「修改元数据后未生效」当成缺陷。初始化只做一次，不自动同步。
-
-第七，只验证「元数据能否访问」。还要验证鉴权与内容正确性。
-
-第八，忽略元数据地址的 DHCP 下发。地址未下发会导致「有网络但取不到」。
-
-第九，把「读到错误元数据」当成小问题。它比「读不到」更危险。
-
-第十，不区分「链上传递」与「该环自身」问题。两者的处置方向不同。
-
-第十一，跳过「地址是否下发」直接访问元数据。地址未下发时访问必然失败，但根因在 DHCP。
-
-第十二，把「只影响新建虚机」当成随机现象。它指向启动时依赖的环节，是有价值的线索。
-
-第十三，把「配置项存在」当成「配置项正确」。存在与正确是两件事，后者需要逐项核对。
-
-第十四，把「启动慢」当成系统问题。DHCP 的一次重试就可能导致几十秒延迟，应当先看时序。
-
-第十五，在批量创建期间用「重建」作为恢复手段。共享服务问题下重建无效，只会增加排查噪声。
-
-第十六，把依赖链实验只做一次。镜像与实现会变化，症状与环节的对应关系需要定期复核。
-
-## 第 10 章 边界与反例
-
-第一，实现差异较大。DHCP、元数据与初始化的实现随平台而异。
-
-第二，元数据地址与鉴权方式因平台而异。以现场配置为准。
-
-第三，初始化阶段划分随版本变化。以现场版本为准。
-
-第四，实验结论绑定镜像与配置。跨镜像外推容易出错。
-
-第五，初始化行为可能被镜像定制。默认行为未必适用。
-
-第六，把元数据服务当成「只要能访问就行」。鉴权与内容正确性同样需要验证。
-
-第七，在排查启动异常时重建虚机。重建会丢失现场，且不解决根因。
-
-第八，把元数据当成实时状态来源。它返回的是创建时的快照，实时状态应从控制面查询。
-
-第九，忽略初始化耗时。评估「虚机多久可用」时必须计入初始化时间，不能只算创建时间。
-
-第十，把「正常的不一致」当成故障。元数据是创建时的快照，与当前状态不一致可能属正常。
-
-第十一，把共享服务与独立环节的处置方式混用。共享服务需要修复服务，独立环节可能需要修复单台配置。
-
-第十二，把「服务正常」当成「服务容量充足」。服务正常不等于能承受并发高峰，容量需要单独评估。
-
-行文至此，把本篇落点收在两条原则上。其一，架构即权衡——把「地址、元数据、初始化」分成三个独立环节换来了职责清晰与可替换性，代价是引入了串联依赖，一环失败会向后传递。其二，复杂性不会消失只会转移——把「手动配置」换成「自动初始化」，把复杂度从「人工操作」转移到了「依赖链的可见性」上。下一篇从「单点机制」转向「实验方法」：如何用受控实验区分单向不通、小包通大包不通与跨宿主机不通这三类网络故障。相邻的 DHCP 与元数据交互时序见 [[云原生/OpenStack/06 Neutron 架构——ML2、OVS 与网络命名空间|06 Neutron 架构]]，报文路径的分段方法见本专栏 01 篇。
-
----
-
-## 速查卡：启动异常的定位
-
-这张表把启动异常的症状与指向的环节对应起来，用于快速定向。使用时的顺序是「先按症状定环节，再查该环节的输入，最后查该环节自身」。
-
-三条纪律值得写在表前：第一，不要在症状出现的地方找原因（症状在初始化，根因可能在网络）；第二，先看可见性好的环节（DHCP 与元数据有明确交互，初始化只有日志）；第三，用影响面区分共享与独立（多台异常指向共享服务，单台异常指向独立环节）。
-
-最后一点：这条依赖链的核心问题是「可见性」。三个环节都是自动执行的，中间步骤不显式呈现，因此建立「症状到环节」的对应表，比理解每一个机制细节更重要——前者直接可用于排查，后者需要时间积累。
-
-补充一句关于批量场景的提醒：批量创建时的偶发异常，应当优先怀疑共享服务的并发压力。元数据服务与 DHCP 服务都是共享的，并发高峰会暴露它们的容量限制。
-
-再补一句关于评估的提醒：「虚机创建完成」不等于「业务可用」。创建、地址、元数据、初始化四个环节都完成，业务才就绪——评估可用时间时应当把整条链计入。
-
-再补一句关于文档的提醒：把「镜像的初始化实现」与「元数据地址与鉴权方式」记录在文档里。这两项在排查时最常需要确认，而文档能省下临时确认的成本。
-
-最后补一句关于变更的提醒：修改初始化脚本之前，先确认元数据可达。在输入不满足的前提下做任何修改都是无效的——这也是本篇最重要的实践纪律。
-
-| 症状 | 指向环节 | 关键证据 |
-| :--- | :--- | :--- |
-| 虚机完全没有网络 | DHCP | 抓包与租约 |
-| 有网络但配置未生效 | 元数据 | 地址下发与访问结果 |
-| 配置部分生效 | 初始化 | 状态与脚本日志 |
-| 初始化卡住或超时 | 元数据的可达性 | 访问结果与超时 |
-| 公钥或主机名未生效 | 元数据内容 | 返回内容 |
-| 修改元数据后未生效 | 初始化只做一次 | 重建或手动触发 |
-
-## 口径与事实说明
-
-- 命令与观察方式取自 2026 年 9 月的现场记录，属某时点实践，不构成唯一正确用法。
-- 机制描述（DHCP 四步交互、元数据访问路径与鉴权、初始化阶段与幂等性）属于相关实现的稳定行为。
-- 元数据地址、鉴权方式与初始化阶段划分因平台与版本而异，排查前先确认现场形态。
-- 文中命令均为只读观测类操作，网络与初始化配置变更须走审批并回读。
-- DHCP 与元数据的服务实现可能是命名空间内代理或宿主机服务配合规则，实现形态决定排查点。
-- 初始化实现随镜像不同而变化，跨镜像的经验不能直接套用，需先确认镜像使用的实现。
-- 本文与本专栏其余篇目共享同一套观察方法与口径纪律，相邻篇目已展开的机制不在此重复推导。
-- 「症状到环节」的对应关系建议本地验证后形成文档，通用结论未必贴合现场。
-- 排查与规划流程建议纳入运维手册，避免经验依赖个人记忆，便于团队共享。
-- 批量创建场景应当评估共享服务的并发容量，并据此设定合理的批量规模与节奏。
-- 元数据与 DHCP 服务的容量规划应纳入日常监控，接近上限时提前预警而非事后排查。
-- 初始化脚本的修改应当先确认上游输入正常，避免在无效前提下反复修改。
-- 本文的判据与顺序可直接用于同类依赖链，具体命令与参数需按现场调整并以实测为准。
-- 评估「虚机可用时间」时应当把创建、地址、元数据、初始化四个环节一并计入。
-- 镜像的初始化实现与元数据访问方式应当形成文档，减少排查时的临时确认成本。
-- 元数据服务的鉴权应当单独验证，确认虚机无法读取他人的元数据。
-- 元数据可能包含敏感内容，其访问控制应当按安全要求定期复核。
-- 本文的结论以软件网络与自动初始化方案为背景，其他方案的依赖链可能不同。
-- 依赖链的环节数量与顺序随平台实现变化，排查前先确认现场的环节构成。
-- 本文只给方法与判据，不替代现场的预检与回读验证。
-- 初始化脚本中的敏感信息应当通过安全的注入方式传递，避免出现在元数据明文里。
-- 批量创建的节奏应当与共享服务的容量匹配，必要时加入节流以避免连锁失败。
-- 依赖链任一环节的变更都应评估对后续环节的影响，避免出现连锁故障。
-- 本文所述排查顺序可直接用于同类自动初始化平台，具体命令与字段需按现场版本调整。
-- 元数据与 DHCP 服务的可用性应当纳入监控，异常时及时告警以避免批量创建失败。
-- 依赖链的每一环都应当有独立的观测手段，缺少观测的环节会成为排查盲区。
-- 排查记录应当保留「症状、环节、输入状态、证据、结论」五项，供团队共享与经验沉淀。
-- 依赖链的每一环都应当有独立的观测手段与基线，便于判断「是否异常」与「是否正在劣化」，是长期运维的基础。
-
----
+把今天的内容浓缩成一句话就是：**排查启动异常绝不能在症状出现的 `cloud-init` 里原地打转，而要顺着「影响面定域 → 核对 DHCP 地址与 Option `121` → 验证 Metadata HTTP 状态码与签名 → 定位 `cloud-init` 阶段与脚本输出」这条反推链一步步收网。**在下一篇文章 [[云原生/云网络数据面与故障定位/06 网络故障实验——单向不通、小包通大包不通、跨宿主机不通|06 网络故障实验]] 中，我们将把前五篇讲过的路径、流表、MTU、`conntrack` 和启动依赖全部搬上受控实验台，用对比实验亲手复现并区分云网络里最具代表性的三类故障。
 
 ## 参考资料
 
-1. OpenStack 官方文档，DHCP 与元数据服务：<https://docs.openstack.org/neutron/latest/admin/>
-2. cloud-init 官方文档，阶段与模块：<https://cloud-init.readthedocs.io/>
-3. RFC 2131，DHCP 规范：<https://datatracker.ietf.org/doc/html/rfc2131>
-4. RFC 3927，链路本地地址分配：<https://datatracker.ietf.org/doc/html/rfc3927>
-5. Linux 内核文档，网络命名空间：<https://www.kernel.org/doc/html/latest/networking/index.html>
-6. 内部现场素材：CVM 集群网络故障复盘（2026-09，脱敏）
-
----
-
-> [!note] 思考题
-> 1. 为什么「症状与根因错位」是这条依赖链最难的地方，如何沿链反向追。
-> 2. 为什么「看到 DHCP 报文」不等于「拿到地址」，正确的判据是什么。
-> 3. 「有网络但配置未生效」为什么指向元数据环节而不是配置管理。
-> 4. 初始化的幂等性为什么意味着「重跑不一定重现问题」。
-> 5. 为什么「读到错误元数据」比「读不到」更危险。
+1. IETF RFC 2131, *Dynamic Host Configuration Protocol (DHCP)*: https://datatracker.ietf.org/doc/html/rfc2131
+2. IETF RFC 3442, *The Classless Static Route Option for DHCPv4 (Option 121)*: https://datatracker.ietf.org/doc/html/rfc3442
+3. IETF RFC 3927, *Dynamic Configuration of IPv4 Link-Local Addresses (`169.254.0.0/16`)*: https://datatracker.ietf.org/doc/html/rfc3927
+4. OpenStack Neutron Documentation, *DHCP Agent & Metadata Agent Architecture*: https://docs.openstack.org/neutron/latest/admin/deploy-ovs-selfservice.html
+5. OpenStack Nova Documentation, *Metadata Service & Config Drive*: https://docs.openstack.org/nova/latest/user/metadata.html
+6. `cloud-init` Official Documentation, *Boot Stages, Module Frequency & Debugging*: https://cloudinit.readthedocs.io/en/latest/explanation/boot.html
+7. 站内关联专栏：[[云原生/OpenStack/06 Neutron 架构——ML2、OVS 与网络命名空间|06 Neutron 架构]] · [[云原生/云网络数据面与故障定位/03 Overlay 网络——VXLAN-Geneve、MTU 与分片|03 Overlay 网络]] · [[云原生/云网络数据面与故障定位/04 安全组、conntrack、NAT 与连接异常|04 安全组、conntrack、NAT 与连接异常]] · [[云原生/云网络数据面与故障定位/06 网络故障实验——单向不通、小包通大包不通、跨宿主机不通|06 网络故障实验]]

@@ -1,503 +1,645 @@
 ---
 title: "08 Cinder 块存储——卷生命周期与 Ceph RBD 后端"
-date: 2026-09-04
-tags: [OpenStack, Ceph, RBD]
-keywords: [Cinder, 块存储]
-aliases: []
+date: 2026-12-16
+tags: [OpenStack, 存储引擎, 虚拟化, 高可用, 运维]
+keywords: [Cinder, 块存储, Ceph, RBD, COW, os-brick, libvirt, volume type, QoS, 超分]
+aliases: [Cinder块存储, Cinder与Ceph RBD]
 ---
 
 # 08 Cinder 块存储——卷生命周期与 Ceph RBD 后端
 
 **摘要：**
 
-如果说 Neutron 解决的是"实例如何彼此相连"，Cinder 解决的则是"实例的数据放在哪里才能活得比实例更久"。本文从 Nova 本地盘的三重局限讲起，回顾 nova-volume 到 Cinder 的拆分史，厘清卷（Volume）这一抽象在存储版图里的定位；随后拆解 cinder-api、cinder-scheduler、cinder-volume 与 cinder-backup 四个组件的分工，以及卷类型（volume type）如何充当租户需求与存储后端之间的翻译官；再沿着一块卷的完整生命周期——创建、挂载、快照、克隆、扩容——逐段拆解机制，其中挂载环节的 Nova、Cinder、Ceph 三方协作与写时复制（Copy-on-Write，COW）的秒级克隆是理解块存储的两把钥匙。本文的重头在第 4 章：Ceph RBD 后端的对接配置、最小权限原则、QoS 限速与多后端混合部署。最后落到运维视角，讨论卡死的卷状态如何处置、容量超分如何管理、与 Ceph 集群如何联动排障。读完你应当能回答两个问题：块存储为什么值得从计算服务里独立出来，以及一块卷从 API 请求到 Ceph 集群里的一串对象，中间究竟发生了什么。
+上一篇文章我们顺着虚拟网线讲透了 Neutron 的隔离、路由与安全组，但云平台上的虚拟机不仅要能通信，更要能把业务数据安全地留下来。本文沿着「本地盘局限 → Cinder 服务拆分 → 卷类型与调度模型 → 三方挂载协议与写时复制 → Ceph RBD 生产对接 → 两层账本联动排障」这条因果链，为你彻底拆解 OpenStack 块存储的核心实现。文章先从本地临时盘在迁移、可靠性和生命周期上的三重死结出发，说明为什么 Cinder 必须在 2012 年从 Nova 拆出，并给出了四问选型矩阵；随后剖析 `cinder-api`、`cinder-scheduler`、`cinder-volume` 与 `cinder-backup` 的协作机制、`tooz` 多活分布式锁，以及 `volume type` 如何充当租户与存储后端之间的翻译官；接着还原 `attach` 时 Nova、Cinder 与 Ceph 之间的 `connection_info`、libvirt XML 直连协议与 iSCSI 路径差异，深入剖析 4 MiB RBD 对象、镜像卷缓存、分层克隆拍平、最小权限密钥轮换与 QoS 消费端真相；最后落到卡卷处置安全门、超分容量算账、业务 IO 抖动时间轴对齐与 Cinder/Ceph 双层排障清单。
 
----
+## 为什么块存储必须从 Nova 拆出来：本地盘的三重死结与存储版图定位
 
-## 第 1 章 块存储的定位——为什么卷要独立成服务
+今天我和你分享的主题是：OpenStack 块存储服务 Cinder 的核心架构、卷的全生命周期机制，以及它在线上集群里最经典的搭档——Ceph RBD 后端的完整落地原理。
 
-### 1.1 本地盘的三重局限
+在 [[云原生/OpenStack/07 Neutron 进阶——VXLAN、DVR 与安全组|07 Neutron 进阶]] 中，我们已经把实例之间的网络通信、叠加封装、分布式路由和安全规则理顺了；接下来摆在面前的另一个底层命题同样决定着一朵云到底能不能承载核心业务，那就是实例的数据究竟应该存放在哪里，才能活得比虚拟机实例本身更久。
 
-回到 2010 年 OpenStack 诞生之初，实例的磁盘并没有什么玄机：QEMU 把一个镜像文件当作虚拟机的硬盘，文件就躺在计算节点的本地磁盘上。这个模型朴素到近乎透明——没有额外的服务、没有网络存储协议、没有分布式一致性要操心，实例写盘就是进程写文件，性能几乎等于物理盘。早期许多从虚拟化运维转过来的工程师都对这个模型抱有好感，理由与当年怀念 nova-network 的人如出一辙：简单的东西不容易坏。
+回到 2010 年 OpenStack 刚刚诞生的时候，虚拟机的磁盘设计其实朴素得几乎没有任何悬念：QEMU 在计算节点上打开一个本地镜像文件当作虚拟机的硬盘，虚拟机写盘就等价于宿主机进程直接写本地磁盘。
 
-但简单是有代价的，而这个代价在云的规模化路上埋了三颗雷。**第一颗雷是迁移困难**：实例的根盘与计算节点物理绑定，热迁移要把整个磁盘数据在节点之间搬一遍，冷迁移则意味着停机窗口与数据盘的重新挂接——数据跟着节点走，而不是跟着租户走。**第二颗雷是可靠性差**：本地盘的冗余上限是节点内的 RAID，节点一坏，盘上的数据随之陪葬，云平台承诺的"数据安全"在硬件故障面前不堪一击。**第三颗雷是生命周期错位**：实例销毁，本地盘上的数据一并销毁，可租户的心智模型恰恰相反——机器可以不要，数据必须留下。
+没有额外的存储守护进程，没有跨网络的存储协议，也没有让人头疼的分布式一致性，这套本地盘模型的读取延迟几乎贴着物理硬盘的极限走，所以很多早期从单机虚拟化转型过来的运维工程师都非常喜欢它。
 
-你不妨把本地盘想象成随身行李：人在哪行李在哪，取用方便，但换一趟航班就要拖着全部家当过安检；而块存储卷更像银行的保管箱——箱子存在银行的库房里，你换哪家分行办事都行，钥匙（挂载关系）在你手里，银行（云平台）负责库房的安防与冗余。行李与保管箱的差别，就是临时存储与持久存储的差别，也是 Cinder 存在的全部理由。
+不过，只要我们把这套模型放进成百上千台服务器构成的云平台里推演一遍，就会立刻撞上三颗绕不过去的定时炸弹：
 
-### 1.2 块存储在存储版图中的位置
+- 第一颗雷是迁移被物理主机死死绑住：由于根盘与数据盘躺在计算节点的本地文件系统里，哪怕你想把一台虚拟机热迁移到相邻节点腾出物理机做维护，也必须先把几十甚至几百 GB 的磁盘数据顺着网络完整搬运一遍；一旦遇到冷迁移或者节点宕机，数据更是直接困死在原宿主机的磁盘里。
+- 第二颗雷是数据可靠性触碰单机天花板：本地盘再怎么堆硬件，冗余上限也只是单台服务器内部的 RAID 阵列；只要主板、电源、背板或者整个机架出现故障，这台节点上的所有虚拟机连同上面的业务数据就会一起失联。
+- 第三颗雷是生命周期彻底错位：云平台追求的是「计算实例可以随时销毁重建、弹性漂移」，可租户心里对业务数据的诉求恰恰相反——虚拟机实例可以不要，数据库表和用户文件绝对不能跟着一起蒸发光。
 
-在展开 Cinder 的历史之前，不妨先把块存储放进更大的存储版图里看。云平台对外提供的存储服务通常有三类，它们的分野不在容量与性能，而在**数据的组织方式与访问语义**：
+我们可以用一个最直观的生活比喻来锚定这层差异：本地临时盘就像你出差时拖在手边的随身行李，拿取东西确实最快，但每次换航班、换酒店都得拖着全部家当一起折腾，行李箱一丢人就彻底抓瞎；而块存储卷（Volume）更像是银行里的保险箱，箱子本身稳稳存放在银行的多重金库里，无论你去哪一家分行办业务，只需要凭钥匙打开挂载关系就能接着存取里面的财物。
 
-| 存储形态 | 数据组织 | 访问方式 | 语义特征 | 典型代表 |
+回到规范的存储术语里，所谓云平台的块存储服务，就是把远端分布式存储池里的一段逻辑空间，抽象成一块能够独立于虚拟机存在、可随时挂载卸载的虚拟裸块设备。
+
+其实早在 2011 年，OpenStack 社区就已经意识到本地盘的局限，Rackspace 把自家公有云的块存储经验贡献进了 Nova，形成了名为 `nova-volume` 的内嵌模块。
+
+不过很快，两套完全异构的资源模型挤在同一个服务代码库里就变得极其别扭了。
+
+计算调度关心的是 CPU 核心数、内存余量和 NUMA 拓扑，而存储调度关心的是剩余容量、介质类型（SSD 还是 HDD）与复制策略；计算的高可用取决于多宿主重调度，而存储的持久性依赖后端阵列与分布式集群。
+
+更棘手的是配额计费口径和厂商扩展边界也被绑死在一起：商业存储厂商想接入一套新阵列驱动，居然要跟着 Nova 的计算代码发版节奏一起评审合并，升级一次块存储功能甚至要承担计算组件的代码回归风险。
+
+于是到了 2012 年 9 月的 Folsom 版本，社区痛快地动了一次与 Quantum 拆分同步的架构手术，将 `nova-volume` 彻底剥离出来独立成为 Cinder 项目，给块存储留出了独立演进 API、多后端插件、快照、备份和 QoS 的空间。
+
+不妨做一次反事实推演：假如块存储当年没有从 Nova 里拆出来，今天的云平台就会彻底沦为「计算绑定数据的重资产集群」——热迁移退化为跨机房数据搬运工程，单台物理机损坏立刻升级为业务数据事故，分布式全闪存与对象备份等存储创新更是连干净的插件接口都找不到。
+
+**Cinder 从 Nova 里拆出来的本质，是把有状态的数据生命周期与可抛弃的计算生命周期彻底解耦。**
+
+而在 Cinder 诞生后不久，欧洲核子研究组织（CERN）在 2013 年前后率先把 OpenStack 与 Ceph RBD（RADOS Block Device，RADOS 块设备）推到了 PB 级生产规模，此后整整十余年，「OpenStack + Ceph」几乎成了开源私有云最牢不可破的黄金组合（关于 Ceph 本身的 CRUSH、OSD 与 BlueStore 底层原理，建议结合 [[中间件/Ceph/00 专栏导览|Ceph 专栏]] 一起阅读）。
+
+在展开 Cinder 内部组件之前，我们有必要先把块存储放进云计算三大存储形态的坐标轴里，明确它的适用边界。
+
+| 存储形态 | 数据组织方式 | 典型访问协议与接口 | 消费语义特征 | OpenStack 与 Ceph 代表 |
 | :--- | :--- | :--- | :--- | :--- |
-| 块存储 | 定长的块设备 | 实例内挂载，按扇区读写 | 容量语义，系统可格式化、可引导 | Cinder 卷、云硬盘 |
-| 文件存储 | 目录树 | 网络文件协议（NFS/CIFS） | 路径语义，多客户端共享 | Manila、NFS 服务 |
-| 对象存储 | 扁平的对象与桶 | REST API（HTTP） | 键值语义，天然跨网络访问 | Swift、S3 |
+| 块存储（Block） | 定长逻辑块与扇区 | `virtio-blk` / `virtio-scsi` / iSCSI / librbd | 假装裸硬盘，可分区格式化并引导系统，默认单挂载为主 | Cinder / Ceph RBD |
+| 文件存储（File） | 目录树与 POSIX 文件 | NFS / CIFS / CephFS 挂载 | 多虚拟机并行共享读写同一目录树 | Manila / CephFS |
+| 对象存储（Object） | 扁平桶与不可变对象 | HTTP REST API（Swift / S3） | 键值语义，无目录锁，天然跨广域网高并发分发 | Swift / Ceph RGW |
 
-块存储的独特之处在于它**假装自己就是一块硬盘**：实例内的操作系统把它当作 /dev 下的块设备，可以在上面建文件系统、装数据库、甚至作为根盘引导系统——应用完全感知不到背后是分布式集群。这种"无感的兼容性"是块存储不可替代的价值：存量应用不需要任何改造就能用上分布式存储的可靠性。代价则是块设备的访问语义绑定了单一消费者（通常一个卷只挂一个实例），跨实例共享与跨网络访问不是它的舒适区——那些需求属于文件存储与对象存储的地盘。三者不是竞争关系，而是按数据的访问方式各就各位：要引导系统用块存储，要共享目录用文件存储，要跨网络分发用对象存储。Cinder 的整个设计，就是把"块设备即服务"这件事做扎实。
+从上面这张对比表里不难看出，块存储最不可替代的杀手锏其实是一种「完美的兼容性伪装」：虚拟机里的 Linux 或 Windows 操作系统看到的就是 `/dev/vdb` 这样一块再普通不过的裸硬盘，完全不需要改一行应用代码，就能直接在这块盘上格式化 ext4 或 xfs、运行 MySQL 或 PostgreSQL、甚至把它作为根盘引导操作系统。
 
-### 1.3 从 nova-volume 到 Cinder：一次迟到的拆分
+但这种兼容性的代价同样明确：传统文件系统假定自己独占底层块设备，所以块存储天然是面向单一消费者的语义；如果你硬要把同一块 ext4 格式化的卷通过 `multiattach` 同时挂给两台虚拟机一起读写，两端各自缓存的元数据很快就会把文件系统撕碎。需要多机共享目录请去找文件存储（Manila/CephFS），需要跨网络海量分发静态对象请去找对象存储（[[云原生/OpenStack/10 Swift 对象存储——环状数据结构与 Ceph RGW 对比|10 Swift 对象存储]]）。
 
-OpenStack 社区意识到这个问题并不晚。2011 年前后，Rackspace 把自家公有云里块存储服务的经验贡献进 Nova，形成了 nova-volume 模块——实例除了本地临时盘，还可以挂载"独立于实例生命周期"的卷。但把块存储塞在计算服务里的别扭很快就显形了：卷的调度要考虑存储容量而不是计算资源，卷的高可用依赖存储后端而不是 hypervisor，卷的计费口径、配额体系、API 语义都与虚拟机格格不入。两套完全不同的资源模型挤在一个服务里，代码上的耦合让双方的演进互相拖累。
+同样地，即使在块存储和本地盘之间，Cinder 也不是所有场景的无脑首选，因为跨存储网络协议永远会比直写本机 NVMe 多出一跳延迟和抖动。
 
-于是 2012 年 9 月的 Folsom 版本，社区做了一次与 Neutron 拆分同期的手术：nova-volume 独立为 Cinder 项目。与 Quantum 一样，Cinder 这个名字没有缩写含义，就是一个项目代号；也与 Neutron 一样，这次拆分在当时的社区里不乏反对声——多一个服务就多一套要部署、要监控、要升级的组件，小规模部署的运维成本实打实地涨了。但事后看，正是这次拆分给了块存储独立演化的空间：Cinder 在随后的版本周期里快速长出了多后端支持、快照、备份、QoS 等能力，而这些能力若还要挤在 Nova 的发布节奏里，恐怕一件都做不快。
+我在评估每一种业务数据集到底该放哪里时，通常会依次问清楚这四个问题：
 
-Cinder 与 Ceph 的联姻是这段历史里最值得记的一笔。Ceph 的 RBD（RADOS Block Device，RADOS 块设备）驱动在 Cinder 独立后不久就进入主线，欧洲核子研究组织（CERN）在 2013 年前后把 OpenStack 与 Ceph 的组合推到了 PB 级的部署规模，用真实的生产负载验证了这条路线。此后十年，"OpenStack + Ceph"成了开源私有云的事实标准搭配，Cinder 的多后端架构与 Ceph 的统一存储各取所长——前者负责把存储能力声明为服务，后者负责把服务落实为数据。本章讲的是"为什么要有 Cinder"，后面几章讲的则是"Cinder 长成了什么样"。
+1. 这份数据丢了能不能一键重建？完全不可重建的核心数据直接排除本地盘，进入 Cinder 卷与独立备份体系的讨论。
+2. 虚拟机实例销毁后数据需不需要留下来？需要留存就必须走卷，明确随实例消亡的临时工作区则适合本地盘的零网络开销。
+3. 业务是不是对毫秒甚至亚毫秒级延迟抖动极度敏感？极端敏感且数据可重建的缓存应选本地 NVMe，有状态且敏感的数据库则应选全闪存 Ceph SSD 池并接受网络一跳的物理预算。
+4. 这份数据是不是需要被多台虚拟机同时共享读写？块存储天生的单一消费者语义并不擅长跨机共享，这类诉求应当转向 Manila 文件存储或对象存储。
 
-### 1.4 卷与本地盘的选型权衡
+在很多真实的线上集群里，最理性的架构反而是混合使用：操作系统根盘与数据库持久化数据盘走 Cinder Ceph 卷，而编译临时目录、Spark Shuffle 中间缓存或者可随时重新拉取的只读推理模型缓存则放进计算节点的本地 NVMe 临时盘，让每一份数据按「可重建性」和「延迟预算」各就各位。
 
-不过，独立成服务不等于卷在所有场景下都优于本地盘。评价一个存储选型，先要把两者的账算清楚：
+这四个问题答完还摇摆不定的场景其实非常少，绝大多数看似纠结的存储选型，追到根子上往往只是第一问的业务损失容忍度还没对齐清楚。
 
-| 维度 | 本地临时盘 | Cinder 卷 |
-| :--- | :--- | :--- |
-| 生命周期 | 与实例绑定，销毁即消失 | 独立于实例，可卸载重挂 |
-| 迁移 | 数据随节点绑定，热迁移代价高 | 数据在后端，实例可在节点间自由调度 |
-| 可靠性 | 上限为节点内 RAID，节点故障即失联 | 由存储后端决定，Ceph 可做到多副本跨节点 |
-| 性能 | 延迟最低，无网络开销 | 多一层存储网络协议，延迟与吞吐有折损 |
-| 运维成本 | 零额外组件 | 需要独立服务与存储后端的运维投入 |
-| 典型用途 | 系统临时文件、可重建的缓存 | 数据库、有状态服务、需要保留的业务数据 |
+## Cinder 四组件与卷类型翻译官：控制面编排、调度器与活跃多副本
 
-这张表里最有信息量的一行是性能：本地盘在延迟上永远赢，因为它省掉了存储网络的那一跳。对延迟极度敏感、数据可以随时重建的负载（譬如页缓存盘、编译产物目录），本地盘反而是更理性的选择——许多生产环境干脆两者混用：根盘与数据盘走 Cinder 卷，临时缓存走本地盘，各得其所。卷的价值不在性能上限，而在数据与实例的解耦：解耦之后，实例才能变成真正可抛弃（disposable）的东西，而云的弹性调度，恰恰建立在"实例可抛弃"这块基石上。
-
-落到具体的选型动作上，笔者建议用四个问题过一遍每个数据集，答案基本就能自动浮出：
-
-1. **这份数据丢了会怎样？** 不可重建的，直接排除本地盘，进卷与备份的讨论
-2. 实例销毁后数据要活下来吗？ 要，就必须是卷；不要，本地盘的零成本优势成立
-3. **延迟敏感到什么程度？** 毫秒级抖动都伤业务的，考虑本地盘或 Ceph SSD 池，并接受相应的架构约束
-4. **会被多个实例共享访问吗？** 块存储的单一消费者语义不擅长共享，这需求该去找文件存储或对象存储
-
-四个问题都答完还摇摆不定的场景很少——多数犹豫的本质是第 1 问没想清楚，而那是一个业务问题，不是存储问题。
-
-不妨做个反事实推演来收束本章：假如块存储没有独立成服务，今天会是什么局面？实例的持久数据散落在各计算节点的本地盘上，热迁移变成数据搬运工程，节点故障升级为数据事故，存储后端的创新（分布式块存储、全闪存阵列）无从接入——因为根本不存在一个插件化的接入点。这三条任何一条单独成立，都足以支撑拆分的决策，这与第 6 篇里 Neutron 的故事互为镜像：OpenStack 的组件拆分史，本质上是一部"把资源模型从计算服务里解放出来"的历史。
-
----
-
-## 第 2 章 Cinder 架构——四个服务与一个翻译官
-
-### 2.1 组件全景
-
-Cinder 的组件比 Nova 少得多，但分工的清晰程度不遑多让。先看全景图：
+确立了 Cinder 的存在意义之后，接下来我们拆开它的控制面，看看这个组件数量远比 Nova 精简的服务究竟是如何分工协作的。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
-graph TB
-    USER["租户 / Nova"] -->|"REST API"| API["cinder-api<br/>（入口 + 校验）"]
-    API --> DB[("Cinder 数据库")]
-    API <--> MQ["RabbitMQ"]
-    SCHED["cinder-scheduler<br/>（选后端）"] --> MQ
-    API --> SCHED
-    subgraph "存储节点（每后端一组）"
-        VOL1["cinder-volume #1<br/>（Ceph RBD 后端）"]
-        VOL2["cinder-volume #2<br/>（本地 SSD 后端）"]
+flowchart TB
+    CLIENT["租户 CLI / Nova"] -->|"REST API v3"| API["cinder-api<br/>(校验、鉴权、写 DB、发异步消息)"]
+    API <--> DB[("MariaDB<br/>volumes / snapshots / attachments")]
+    API <--> MQ["RabbitMQ 消息队列"]
+    SCHED["cinder-scheduler<br/>(Filter + Weigher 选后端)"] <--> MQ
+    subgraph BACKENDS["存储接入层（按后端独立部署）"]
+        VOL1["cinder-volume #1<br/>(backend: ceph-ssd)"]
+        VOL2["cinder-volume #2<br/>(backend: ceph-hdd)"]
     end
-    BK["cinder-backup<br/>（备份到对象存储）"]
-    MQ --> VOL1
-    MQ --> VOL2
-    MQ --> BK
-    VOL1 --> CEPH[("Ceph 集群<br/>volumes pool")]
-    VOL2 --> SSD[("计算节点本地盘")]
-    BK --> SWIFT[("Swift / Ceph RGW")]
+    BK["cinder-backup<br/>(独立跨后端增量备份)"]
+    MQ <--> VOL1
+    MQ <--> VOL2
+    MQ <--> BK
+    VOL1 --> POOL1[("Ceph SSD 池<br/>volumes-ssd")]
+    VOL2 --> POOL2[("Ceph HDD 池<br/>volumes")]
+    BK --> OBJ[("独立对象存储<br/>Swift / Ceph 备份池 / S3")]
 
-    classDef api fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef ctrl fill:#44475a,stroke:#8be9fd,color:#f8f8f2
     classDef worker fill:#44475a,stroke:#ffb86c,color:#f8f8f2
-    classDef storage fill:#44475a,stroke:#50fa7b,color:#f8f8f2
-    class API,SCHED,DB,MQ api
+    classDef store fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+
+    class API,SCHED,DB,MQ ctrl
     class VOL1,VOL2,BK worker
-    class CEPH,SSD,SWIFT storage
+    class POOL1,POOL2,OBJ store
 ```
 
-四个组件的分工一句话可以说清：cinder-api 是门房，cinder-scheduler 是调度台，cinder-volume 是驻场工人，cinder-backup 是搬运队。api 接收 REST 请求、校验参数、写数据库；scheduler 决定新卷落在哪个后端；volume 真正与存储后端打交道，把"创建一块 100 GB 的卷"翻译成后端上的具体操作；backup 则负责把卷的数据复制到对象存储。消息队列（RabbitMQ，见第 2 篇）串起 api 与各 worker，数据库记录所有卷的期望状态——这套"API 写期望、worker 落实状态"的模式，与 Nova、Neutron 是同一个模子。
+图 1 Cinder 控制面四组件、消息队列编排与多存储后端的整体架构
 
-把四个组件的部署位置、职责边界与故障影响列成一张表，这张表是容量规划与高可用设计的底稿：
+如上图所示，Cinder 的四个核心进程职责划得非常干净，就像一家现代化仓储物流公司里的四个岗位：`cinder-api` 是前台接待处（对外提供 v3 REST API 并支持基于 `OpenStack-API-Version: volume 3.x` 请求头的微版本协商），`cinder-scheduler` 是调度中心，`cinder-volume` 是驻扎在各个仓库里的现场主管，而 `cinder-backup` 则是负责把货物定期运往异地档案馆的专车队。
 
-| 组件 | 部署位置 | 核心职责 | 故障影响 | 高可用手段 |
-| :--- | :--- | :--- | :--- | :--- |
-| cinder-api | 控制节点（可多副本） | REST 入口、校验、状态记录 | 新请求失败，存量操作不受影响 | 多副本 + 负载均衡 |
-| cinder-scheduler | 控制节点 | 为新卷挑选后端 | 新卷创建失败 | 多副本（消息队列竞争消费） |
-| cinder-volume | 存储侧（每后端一组） | 执行卷的管理操作 | 该后端的卷管理动作停摆 | 主备切换或 active-active |
-| cinder-backup | 控制节点或独立节点 | 卷到对象存储的备份 | 备份任务积压 | 多实例分摊 |
+它们之间的通信完全复用我们在 [[云原生/OpenStack/02 控制面三件套——MariaDB、RabbitMQ 与 Keystone|02 控制面三件套]] 里讲过的经典范式：API 收到创建卷请求后，先校验配额和权限，往 MariaDB 里插入一条状态为 `creating` 的记录，再往 RabbitMQ 丢进一条异步 RPC 消息就立刻给客户端返回 `202 Accepted`。
 
-这张表里最值得琢磨的是 cinder-volume 一行：它是四个组件里唯一"挂了会阻塞管理动作"的 worker，也是唯一与具体后端绑定的组件——高可用方案因此必须按后端逐个设计，没有全局统一的答案。
+这种异步解耦让存储控制面在面对后端瞬时抖动时极具韧性，但也要求你在心智模型上先完成一次关键切换：API 返回成功绝对不代表后端存储已经把卷建好了，它只代表请求已经进入受理队列，判断事实的唯一依据永远是卷的状态字段与后端真实对象。
 
-与 Nova、Neutron 一样，Cinder 的组件间通信也走消息队列，这个共同点背后是同一条架构判断：管理动作是低频的、可异步的，用消息队列解耦比同步 RPC 更抗抖动——后端短暂繁忙时，创建卷的任务在队列里排队而不是让 API 超时。代价则是排障时要适应"请求已受理但尚未执行"的中间地带：API 返回成功不等于后端已动手，卷的状态字段才是事实的唯一来源。从 Nova 过来的读者把这个心智转换做好，Cinder 的一半排障思路就通了。
+接下来我们看看调度中心 `cinder-scheduler` 是怎么干活的。熟悉 [[云原生/OpenStack/04 Nova 架构与调度——API、Scheduler 与资源模型|04 Nova 架构与调度]] 的你一定会觉得非常眼熟，它同样沿用了「过滤（Filter）+ 打分排序（Weigher）」的两段式流水线：
 
-### 2.2 cinder-scheduler：与 Nova 调度的同与不同
+- `CapacityFilter` 会核对每个存储后端周期上报的剩余可用容量（以及超分折算后的账面可用空间），直接淘汰装不下这块新卷的后端。
+- `CapabilitiesFilter` 会比对卷类型里声明的能力约束（例如 `volume_backend_name`、`multiattach`、是否支持快照或复制）与后端上报的能力字典，不匹配直接淘汰。
+- `AvailabilityZoneFilter` 保证新卷落入请求指定的可用区，最后默认由 `CapacityWeigher` 给幸存者打分，倾向于把新卷派给剩余容量更大的后端，避免单一存储池被过早写爆。
 
-读过第 4 篇的你对这套调度机制应当似曾相识：cinder-scheduler 同样采用过滤器加权重（filter + weigher）的两段式架构——先用过滤器淘汰不合格的后端，再用权重器给幸存者打分排序。CapacityFilter 检查后端的剩余容量是否装得下新卷，CapabilitiesFilter 检查后端能力是否匹配卷类型的要求（譬如是否支持多挂载、是否是 SSD 介质），CapacityWeigher 默认倾向把卷放到剩余容量最大的后端上，避免某个后端被过早填满。
+不过，同样是「过滤加打分」，`cinder-scheduler` 跟 Nova Scheduler 之间却藏着三处非常关键的语义差异：第一是候选规模不同，Nova 要在几百上千台计算节点里挑一台，而 Cinder 面对的候选后端通常只有个位数存储池，调度频率低得多，但一旦选错，把 TB 级数据跨池搬家的撤销代价远高于迁移一台无状态虚机；第二是容量账本不同，存储后端普遍允许精简配置超分，`CapacityFilter` 看到的剩余空间往往是账面承诺数字而非裸盘真实空余；第三是失败收敛方式不同，Nova 调度失败往往可以直接重试，而 Cinder 在后端创建中途失败后卷会直接停留在 `error` 状态，因为底层存储池里可能已经留下了一半的残留元数据，需要人工或自动化脚本核查清理。
 
-但相似的外表下藏着三个关键差异，值得逐一说透。其一，调度的粒度不同：Nova 调度的是"实例放哪个计算节点"，候选是成百上千台主机；Cinder 调度的是"卷放哪个后端"，候选往往只有个位数的存储池——调度频率低得多，但每一次调度的后果都更难撤销（数据搬家的代价远大于虚拟机漂移）。其二，容量的语义不同：计算节点的资源是实打实的 CPU 与内存，而存储后端可以超分（见 6.2 节），CapacityFilter 看到的"剩余容量"是后端上报的账面数字，账怎么记是运维的决策。其三，失败的处理不同：Nova 调度失败返回 NoValidHost，重试即可；Cinder 调度失败后卷进入 error 状态，需要人工介入清理——因为创建卷的动作可能已经在后端留下了半成品。理解了这三点差异，你就理解了为什么块存储的运维更强调"容量规划前置"而不是"调度参数调优"。
+再把目光投向图里真正跟存储设备打交道的 `cinder-volume` 进程。
 
-把两段式调度里最常用的过滤器与权重器列成一张表，排障时"卷为什么没落到我想要的后端"就有了排查清单：
+你可以注意到，在多后端环境里，`cinder-volume` 是按存储后端成组部署的：每接入一个新存储池或异构阵列（Ceph SSD、Ceph HDD、LVM、NFS 或商业全闪存），`cinder-volume` 内部就通过可插拔的 Driver 接口把标准操作（建卷、删卷、打快照、克隆、扩容）翻译成底层后端的私有指令。
 
-| 组件 | 类别 | 判定依据 | 剔除/加权逻辑 |
-| :--- | :--- | :--- | :--- |
-| CapacityFilter | 过滤器 | 后端上报的剩余容量 | 容量装不下新卷的后端直接淘汰 |
-| CapabilitiesFilter | 过滤器 | 后端能力与卷类型 extra specs | 能力不匹配（如不支持多挂载）淘汰 |
-| AvailabilityZoneFilter | 过滤器 | 请求指定的可用区 | 可用区不符的后端淘汰 |
-| CapacityWeigher | 权重器 | 剩余容量 | 默认偏向剩余容量大的后端，摊薄写入热点 |
+这里有一项生产高可用设计需要交代清楚：早期的 `cinder-volume` 在同一个后端上只允许运行一个 Active 实例（依赖 Pacemaker/Keepalived 做主备倒换），防止两个进程并发操作同一个卷状态打架。
 
-这张表的实用价值在于反向排查：卷被调度到了"错误"的后端，逐项核对过滤器即可——多数时候不是调度器失灵，而是卷类型的 `volume_backend_name` 写错、后端容量上报停滞（cinder-volume 挂了），或可用区参数与预期不符。调度是纯函数式的逻辑，输入对则输出必对，"调度结果出乎意料"几乎总能归结为"某个输入与你以为的不一样"。
+从 Ocata/Pike 版本起，Cinder 引入了基于 `cluster` 配置项和 `tooz` 分布式锁管理器（后端常接 etcd 或 Redis）的 Active-Active 模式，让多台控制节点上的 `cinder-volume` 可以同时接管同一个存储后端并发处理管理任务：
 
-### 2.3 cinder-volume：每个后端一个驻场经理
+```ini
+# /etc/cinder/cinder.conf（Active-Active 多活示例）
+[DEFAULT]
+cluster = ceph-prod-cluster
 
-cinder-volume 是 Cinder 里唯一真正触碰数据的组件，它的部署模型有一个鲜明特征：每个存储后端对应一组 cinder-volume 服务。你在一个部署里同时接了 Ceph 与本地 SSD 两种后端，就有两组 cinder-volume，各自在配置文件里声明自己管的驱动、连接参数与后端名称。这个模型好比连锁超市的驻店经理——总部（api 与 scheduler）只管下订单，每个门店（后端）的经理负责把订单落实为货架上的实物，门店之间的库存互不混淆。
+[coordination]
+backend_url = etcd3gw://10.10.0.11:2379
+```
 
-驱动（driver）是 cinder-volume 与后端之间的接口。Cinder 主线代码里维护着数十种驱动：Ceph RBD、LVM、各类商业阵列、NFS……驱动把"创建卷、删卷、快照、克隆、扩容"这组标准操作翻译成后端的私有 API。这个设计与 Neutron 的 ML2 mechanism driver 是同一种哲学：核心服务定义语义，驱动负责落地，存储厂商不必修改 Cinder 主线代码就能接入自己的产品。对运维的含义也很直接：排障时先分清问题出在哪一层——卷的状态不对，查 Cinder 的数据库与日志；卷的数据不对，查后端自身的健康度。两层的问题混在一起查，是新手最常走的弯路。
-
-值得一提的是 cinder-volume 的高可用模型。早期版本里同一后端只允许一个 active 的 cinder-volume，服务挂了要靠主备切换；较新的版本支持 active-active 模式，多实例同时服务同一后端，靠分布式锁防止并发冲突。不过无论哪种模式，cinder-volume 挂掉的影响面都是"该后端上的卷管理操作停摆"——存量卷的读写不受影响（数据路径由 hypervisor 直达后端，不经过 cinder-volume），但新建、快照、扩容这些管理动作全部阻塞。这与 Neutron L2 agent 的故障特征（2.6 节）是同一个模式：控制面停摆，数据面照常，症状延迟爆发。
-
-### 2.4 卷类型：租户与后端之间的翻译官
-
- Cinder 的对象模型里，卷（volume）本身很朴素——名字、大小、状态、挂载信息，没有太多玄机。真正承载设计智慧的是卷类型（volume type）：它是租户需求与存储后端之间的翻译官，把"我要一块高性能盘"这样的业务语言，翻译成"这个卷落在哪个后端、用什么介质、受什么 QoS 约束"的技术语言。
-
-翻译的机制靠元数据键值对（extra specs）。卷类型上可以挂任意多的键值对，其中最特殊的一个键是 `volume_backend_name`——它是 scheduler 与后端之间的接头暗号：每个 cinder-volume 在配置里声明自己的 backend_name，卷类型里声明要求的 backend_name，两者匹配，卷才会被调度到对应的后端。除此之外的键值对则原样透传给驱动，由驱动自行解释（譬如 QoS 参数、加密设置、精简配置开关）。一条完整的类型定义长这样：
+有了 `cluster` 这个逻辑集群标识和 `tooz` 的协调锁，两台控制节点同时抢着删除或扩容同一块卷时就能有序串行化，不再依赖脆弱的 VIP 主备倒换；而且在查看服务健康状态时，你会看到同一后端名下并行挂着多条 `cinder-volume` 记录。
 
 ```bash
-# 创建指向 Ceph SSD 后端的卷类型，并声明 QoS 消费端
-openstack volume type create ceph-ssd \
-  --property volume_backend_name=ceph-ssd
-openstack volume type set ceph-ssd \
-  --property multiattach='<is> False'
+$ openstack volume service list
++------------------+----------------------------+------+---------+-------+----------------------------+
+| Binary           | Host                       | Zone | Status  | State | Updated At                 |
++------------------+----------------------------+------+---------+-------+----------------------------+
+| cinder-scheduler | ctrl-01                    | nova | enabled | up    | 2026-12-16T08:15:02.000000 |
+| cinder-volume    | ceph-prod-cluster@rbd-hdd  | nova | enabled | up    | 2026-12-16T08:15:04.000000 |
+| cinder-volume    | ceph-prod-cluster@rbd-ssd  | nova | enabled | up    | 2026-12-16T08:15:05.000000 |
+| cinder-backup    | ctrl-02                    | nova | enabled | up    | 2026-12-16T08:15:01.000000 |
++------------------+----------------------------+------+---------+-------+----------------------------+
 ```
 
-| extra specs 键 | 谁来解释 | 作用 |
-| :--- | :--- | :--- |
-| volume_backend_name | scheduler | 决定卷落在哪个后端，是类型与后端的绑定键 |
-| QoS 参数（total_bytes_sec 等） | 后端或前端 | 限速，见 4.4 节 |
-| 多挂载标记 | scheduler 与驱动 | 是否允许多实例同时挂载 |
-| 厂商私有参数 | 具体驱动 | 透传给后端，驱动自行取舍 |
+读懂这张表要养成盯紧 `State` 与 `Updated At` 两列的习惯：只要某个后端的 `cinder-volume` 进程假死或者连不上 RabbitMQ，`State` 就会变成 `down`，而它的心跳时间也会永远冻结在崩溃那一秒，连带导致 `cinder-scheduler` 手里看到的剩余容量变成一份过期的旧账。
 
-卷类型的价值在多后端环境里体现得最充分：运维定义"高性能 SSD""大容量 Ceph""加密盘"等若干类型，租户创建卷时只需选类型，不必知道也不必关心底下是哪家存储。类型是抽象，后端是实现，`volume_backend_name` 是两者之间唯一的耦合点——这与 ML2 里 type driver 与 mechanism driver 的正交分解（2.3 节）是同一条设计原则的两次应用。运维要记住的纪律是：卷类型的 extra specs 一经生产使用就当作 API 对待，改键名、改语义之前先盘点存量卷，否则新卷旧卷落在不同语义的配置上，排障时会出现"同类型不同行为"的灵异现象。
+无论主备还是多活，`cinder-volume` 都具备一个跟 Neutron L2 Agent 如出一辙的故障特征：**控制面停摆，数据面照常。**
 
-### 2.5 cinder-backup：独立于后端的第二道防线
+哪怕某个后端的全部 `cinder-volume` 进程此刻都挂了，存量已经挂载在虚拟机里的数据库卷读写 IO 依然丝毫不受影响（下一节我们会看到数据面压根不经过它），真正受阻的只是新建、删除、快照、扩容这些管理动作，这也意味着你绝对不能指望靠业务读写报错来被动发现 `cinder-volume` 宕机。
 
-cinder-backup 是四个组件里存在感最低、但在数据保护体系里地位特殊的一个。它把卷的数据以块为单位导出，存到对象存储后端——Swift、Ceph 自己的备份池、S3 兼容存储都可以。它与 cinder-volume 一样通过消息队列接收任务，但它的特殊性在于**不依赖卷所在的存储后端**：备份的目标与卷的来源是两套完全独立的系统，这正是它与快照的本质区别，第 5 章会展开。
+讲完四个进程，我们还要揭开 Cinder 对象模型里最具设计智慧的那个抽象——Volume Type（卷类型）。
 
-cinder-backup 的工作方式还有两个值得记住的工程细节。其一是**增量机制**：对同一卷的后续备份只传输上次备份以来变化的数据块，这让"每日备份一个 2 TB 卷"从网络与存储的双重灾难变成日常可承受的操作——代价是恢复时需要沿增量链逐级重组，恢复耗时随链长增长，备份保留策略因此要在"恢复速度"与"存储成本"之间找平衡。其二是**服务本身的部署位置很自由**：cinder-backup 不与任何存储后端绑定，可以集中部署一两个实例服务全平台，也可以按可用区分片部署以隔离故障域——备份通道本身也是需要可用性设计的，灾备通道与生产通道同时失效的场景，是灾备演练里必须覆盖的科目。
+一张普通的卷记录本身其实非常简单，无非就是名字、大小（GiB）、状态和挂载关系；真正把租户侧的业务语言（比如「我要一块高性能数据库盘」）翻译成底层存储实现（比如「落进 Ceph 的 `volumes-ssd` 池并套上指定限速」）的翻译官，就是 `volume type` 及其上面挂载的 `extra_specs` 键值对。
 
----
+```bash
+# 创建一个指向 Ceph SSD 后端的卷类型，并禁用多挂载
+$ openstack volume type create ceph-ssd \
+  --property volume_backend_name=ceph-ssd \
+  --property multiattach='<is> False'
 
-## 第 3 章 卷的生命周期——一块卷的一生
+$ openstack volume type show ceph-ssd -c name -c properties
++------------+----------------------------------------------------------+
+| Field      | Value                                                    |
++------------+----------------------------------------------------------+
+| name       | ceph-ssd                                                 |
+| properties | multiattach='<is> False', volume_backend_name='ceph-ssd' |
++------------+----------------------------------------------------------+
+```
 
-### 3.1 四种出身：创建卷的四条路
+上面命令里最核心的键就是 `volume_backend_name=ceph-ssd`，它就是 `cinder-scheduler` 与 `cinder.conf` 后端配置段之间的「接头暗号」：租户创建卷时只需选定 `ceph-ssd` 这个逻辑类型，根本无需知道机房里到底接的是哪家存储、叫什么 pool 名；而其他扩展键（如 `multiattach` 或厂商私有参数）则由调度器和驱动按各自语义解释执行。
 
-一块卷的诞生有四种方式，路径不同，代价与特性也不同：
+需要注意的是，一个卷类型一旦面向租户开放使用，它的 `extra_specs` 语义就应该像线上 API 契约一样被严肃对待——随意改动既有卷类型的 `volume_backend_name` 或者限速属性，很容易在同一个类型名下制造出「老卷落旧池、新卷落新池」以及「同类型不同性能行为」的混乱局面。
 
-| 创建来源 | 后端动作 | 耗时特征 | 典型用途 |
-| :--- | :--- | :--- | :--- |
-| 空盘（empty） | 在后端分配一块空白空间 | 最快，几乎无数据拷贝 | 挂载后自行格式化的数据盘 |
-| 从镜像（image） | 把 Glance 镜像数据写入卷 | 较慢，要拷贝完整镜像 | 根盘（boot from volume） |
-| 从快照（snapshot） | 基于快照做写时复制克隆 | 秒级（COW 后端） | 批量派生相同数据的卷 |
-| 从源卷（source volume） | 克隆现有卷 | 秒级（COW 后端） | 测试副本、批量预置 |
+至于第四个组件 `cinder-backup`，它的价值在于刻意站到了所有卷后端之外：它通过消息队列接单，把卷的数据按块切分压缩后写入独立的对象存储（Swift、独立的 Ceph 备份池或 S3 兼容存储），并天然支持基于变化块的增量备份，后续在讨论数据保护双轨制时我们会单独把它跟快照拉开对比。
 
-前两条路是"实打实"的拷贝：从镜像创建卷时，cinder-volume 要把镜像的完整数据写到后端上，一个 20 GB 的镜像就是 20 GB 的写入，这也是"批量创建实例时根盘创建很慢"的根源。后两条路则可能快得出奇——在支持写时复制的后端（Ceph RBD 是典型）上，从快照或源卷创建新卷只是登记一个新的克隆对象，数据块与源共享，创建耗时与卷的大小无关，秒级完成。同一个 API 动作，在不同后端上的耗时可以相差三个数量级，这是块存储运维必须建立的基本直觉，4.2 节会拆解其中的机制。
+值得一提的是，正因为 `cinder-backup` 不与任何特定块存储后端绑定，你在规划拓扑时可以把它灵活部署在独立的备份节点上，甚至按可用区分片拉起多个备份进程，避免灾备导出带宽挤爆生产存储网络，也防止生产控制节点故障时连备份通道一起失联。
 
-四种出身的选型也有章法可循。空盘适合"数据由应用自己初始化"的场景，最快也最干净；从镜像创建是根盘的唯一正路，但要留意镜像格式与后端的匹配（raw 直写最快，qcow2 要先转换）；从快照创建适合"以某个时点为模板批量派生"的场景，譬如给一套初始化好的数据库环境做母本；从源卷创建则适合在线系统的测试副本——不过要记住克隆卷与源卷共享数据，源卷的删除会受克隆依赖的牵制（Ceph 侧会保护父镜像），批量克隆之后的源卷管理要当成一个独立课题对待。
+## 一块卷的完整生命周期：三方挂载协议、COW 分层克隆与在线扩容
 
-### 3.2 attach：Nova、Cinder 与后端的三方协作
+弄清了四个组件和卷类型，接下来我们顺着时间线，完整追踪一块 Cinder 卷从诞生、挂载、快照克隆、在线扩容到销毁的全过程。
 
-挂载（attach）是卷生命周期里环节最多、也是排障价值最高的动作，因为它需要三个系统协同完成一次"过户"。我们把一块 Ceph 卷挂载到实例的完整时序走一遍：
+一块卷刚出生时，在 OpenStack 里其实有四条完全不同的出身路径：创建空盘（empty，后端只登记空白空间，几乎瞬间完成）、从 Glance 镜像创建（启动盘 Boot from Volume，首次需要把镜像字节实打实写进卷里，耗时随镜像大小和格式转换线性上升）、从快照创建，以及从已有源卷克隆。
+
+真正让块存储初学者觉得「有点绕」、同时也最值得我们逐跳看透的动作，是把一块处于 `available` 状态的卷挂载（`attach`）给一台运行中的虚拟机。因为这一次挂载，需要 Nova、Cinder 和 Ceph 三套独立的系统精密协作完成一次「访问权过户」。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
 sequenceDiagram
-    participant N as nova-compute
-    participant CA as cinder-api
-    participant CV as cinder-volume
-    participant CC as Ceph 集群
+    participant NC as "nova-compute (含 os-brick)"
+    participant CA as "cinder-api"
+    participant CV as "cinder-volume"
+    participant CEPH as "Ceph 集群 (MON/OSD)"
 
-    N->>CA: 请求挂载（volume + instance）
-    CA->>CA: 校验卷状态（available）<br/>写 attachment 记录，卷转 reserving
-    CA->>CV: 经消息队列下发挂载任务
-    CV->>CC: 确认卷对象就绪，生成连接信息
-    CV-->>CA: 返回 connection_info<br/>（pool、镜像名、认证凭据）
-    CA-->>N: 下发 connection_info
-    N->>CC: os-brick 直连后端<br/>（libvirt 注入 RBD 凭据，映射块设备）
-    N->>CA: 确认挂载完成
-    CA->>CA: 卷转 in-use，attachment 生效
+    NC->>CA: "1. 创建 attachment 记录 (卷状态: available -> reserving)"
+    CA->>CV: "2. 经 RabbitMQ 调用 initialize_connection"
+    CV->>CEPH: "3. 校验 RBD 卷对象存在并组装访问元数据"
+    CV-->>CA: "4. 返回 connection_info (driver=rbd, pool, name, auth)"
+    CA-->>NC: "5. 下发 connection_info 与 attachment_id"
+    NC->>CEPH: "6. os-brick / libvirt 注入 RBD secret 并令 QEMU 直连 OSD"
+    NC->>CA: "7. 回调完成 attachment (卷状态: attaching -> in-use)"
 ```
 
-这条时序里有三个值得驻足的细节。第一，状态机的中间态是排障的钥匙：卷从 available 出发，经过 reserving/attaching 的中间态，最终落到 in-use——任何一环失败，卷可能停在中间态上，第 6 章的"卡住的卷"说的就是这些状态。第二，数据路径不经过任何 Cinder 组件：Nova 拿到 connection_info 之后，由 os-brick（OpenStack 的存储连接库）直接与后端建立连接——Ceph 场景下是 libvirt 持 RBD 凭据把块设备映射进虚拟机，iSCSI 场景下是发起器登录目标并挂载。Cinder 全程只负责"撮合"，不负责"搬运"，这与 Neutron 里 agent 不参与存量转发是同一种解耦。第三，凭据的传递是一次性的信任委托：connection_info 里带着访问后端的凭据，从 Cinder 流向 Nova，这意味着挂载关系的本质是"云平台把后端上某个数据对象的读写权临时授予某个计算节点"——卸载（detach）就是收回授权、清理设备映射的逆过程。
+图 2 Nova、Cinder 与 Ceph RBD 三方协作完成卷挂载（`attach`）与数据面直连的完整时序
 
-connection_info 的内容因后端而异，把两种典型后端的连接信息对比一下，"撮合"的含义会更具体：
+如上图所示，这七步交互里藏着整套 Cinder 架构最精妙的一条底线设计：**Cinder 控制面自始至终只负责「撮合介绍与状态记账」，绝不经手虚拟机读写磁盘的任何一个业务字节。**
 
-| 字段 | Ceph RBD 后端 | iSCSI 后端 |
-| :--- | :--- | :--- |
-| 协议标识 | rbd | iscsi |
-| 目标对象 | pool 名 + RBD 镜像名 | target 地址 + IQN + LUN |
-| 认证凭据 | rbd_user + 密钥（libvirt secret） | CHAP 用户名 + 密码 |
-| 实例侧形态 | libvirt 直接以 RBD 为磁盘后端 | 宿主机登录 iSCSI 后映射为块设备 |
-| 断开动作 | 解除 libvirt 磁盘引用 | 登出 target、清理本地图层 |
+这跟 Neutron 里各 Agent 不参与存量数据包转发是完全同构的解耦哲学。我们可以直接看看第 4 步里 `cinder-volume` 返回给 `nova-compute` 的那份关键凭证 `connection_info`（以 Ceph RBD 后端为例）：
 
-排障时这张表的用法是反向的：实例内看不到盘，先看 connection_info 声称的协议与凭据是否与计算节点上的实际配置一致——凭据对不上、target 不可达、pool 名写错，都在这一步现形。
+```json
+{
+  "driver_volume_type": "rbd",
+  "data": {
+    "name": "volumes/volume-9f2c8e1a-4b3d-4c11-9a22-112233445566",
+    "hosts": ["10.10.1.11", "10.10.1.12", "10.10.1.13"],
+    "ports": ["6789", "6789", "6789"],
+    "cluster_name": "ceph",
+    "auth_enabled": true,
+    "auth_username": "cinder",
+    "secret_type": "ceph",
+    "secret_uuid": "a1b2c3d4-5566-7788-99aa-bbccddeeff00",
+    "volume_id": "9f2c8e1a-4b3d-4c11-9a22-112233445566"
+  }
+}
+```
 
- detach 的流程是 attach 的镜像：nova-compute 先断开实例侧的设备映射，再通知 Cinder 撤销 attachment 记录，卷回到 available。顺序不能反——先撤记录再断设备，实例还在写的卷会被后端拒绝断开，状态机立刻卡死。挂载与卸载的纪律可以总结为一句话：谁持有设备，谁先放手。
+拿到这份 JSON 之后，`nova-compute` 会调用 OpenStack 统一的存储连接库 `os-brick` 来对接后端；不过这里有一个经常被初学者搞混的底层差异值得点破。
 
-把生命周期里主要状态的含义与排障指向列成一张表，这是第 6 章处置手册的索引：
+在 `os-brick` 内部，无论后端接的是 Ceph、iSCSI、FC 还是 NVMe-oF，向上都暴露了统一且精炼的四方法契约：`connect_volume(connection_properties)`、`disconnect_volume(connection_properties, device_info)`、`extend_volume(connection_properties)` 与 `get_volume_paths(connection_properties)`。计算节点上的 `nova-compute` 无需理解各类存储协议的私有握手细节，全部委托给 `os-brick` 对应的 Connector 插件去完成。
 
-| 状态 | 含义 | 正常停留时长 | 长期停留的嫌疑方向 |
-| :--- | :--- | :--- | :--- |
-| creating | 后端正在创建卷数据 | 与来源相关（空盘秒级，镜像分钟级） | 后端繁忙、镜像转换慢、cinder-volume 停摆 |
-| available | 就绪待挂载 | 可长期停留 | 无异常，这是稳态 |
-| attaching / detaching | 挂载/卸载进行中 | 秒级 | nova-compute 失联、设备映射断不开 |
-| in-use | 已挂载使用中 | 可长期停留 | 无异常，这是稳态 |
-| error | 创建失败 | 不应出现 | 调度失败、后端报错，需人工清理 |
-| deleting | 删除进行中 | 秒级到分钟级 | 后端删除操作超时、快照依赖未清理 |
+在 Ceph RBD 场景下，`os-brick` 的 `RBDConnector` 默认根本不用在宿主机内核里挂载 `/dev/rbdX`（此时 `connect_volume` 主要校验配置并返回连接元数据），而是由 Nova 直接把这份 `connection_info` 翻译成下面这段 libvirt 磁盘 XML 塞进虚拟机进程。不过需要补一个例外场景：当 Glance 镜像转卷、卷备份导出（由 `cinder-volume` / `cinder-backup` 调用）或者显式启用内核态 `krbd`（`do_local_attach = True`）时，`RBDConnector` 依然会在宿主机调用 `rbd map` 生成 `/dev/rbdN` 与 `/dev/rbd/<pool>/<image>` 符号链接；此时卸载就必须先确认没有任何挂载点或活跃文件句柄占着设备，再执行 `rbd unmap`，否则内核会直接拒绝并报 `sysfs: cannot remove` 或 `device is busy`。
 
-这张表里最值得强调的是 available 与 in-use 是仅有的两个"稳态"——其余所有状态都是过路态，过路态的长期停留就是故障。值班时对卷状态的巡检可以简化成一条规则：把非稳态的卷列出来，逐个核对它"应该"花多久，超时的进入 6.1 节的处置流程。
+而在传统 iSCSI 或 FC 存储后端里，`connection_info` 下发的是 `target_portals`（IP 与端口 `3260`）、`target_iqns`、`target_luns`（或光纤 `target_wwn`、`initiator_target_map`）以及 CHAP 认证密码，`os-brick` 的 `ISCSIConnector` 或 `FibreChannelConnector` 就必须在计算节点操作系统内核里走完一套严谨的「发现 → 收敛 → 安全清理」三段式握手。
 
-### 3.3 快照与克隆：写时复制的魔法
+第一段是发现与多路径登录：对 iSCSI 来说，`os-brick` 调用 `iscsiadm -m node -T <iqn> -p <portal> --login` 逐一连上多个存储控制器 portal 并触发 SCSI 扫描；对 FC 来说，则向 `/sys/class/fc_host/host*/scan` 写入 `- - -` 触发光纤 Fabric 扫盘。此时同一块远端 LUN 会因为存在两条以上冗余链路而在宿主机上同时冒出多个 `/dev/sdX`（例如 `/dev/sdb` 和 `/dev/sdc`），Linux 内核依靠 SCSI Inquiry `0x83` 页返回的全球唯一标识符 `WWID` 来确认它们其实指向同一块物理卷。
 
-快照（snapshot）是卷在某一时刻的只读副本，它的实现几乎都依赖写时复制（Copy-on-Write，COW）：创建快照的瞬间不拷贝任何数据，只是冻结当前状态、让后续写入重定向到新块——源卷继续读写，快照则停留在过去。你不妨把它想象成给一本正在书写的账本拍照：拍照只花一秒，之后账本继续往下写，照片里的数字永远停在拍照那一刻；而要让照片"活"过来（创建新卷），只需从照片出发重新誊写被修改过的页——这就是克隆（clone）。
-
-Ceph RBD 把这套机制做到了极致。RBD 的镜像在 Ceph 集群里是一串有序的对象，快照是对象层面的只读版本标记，克隆则是基于快照的分层镜像（layered clone）：子镜像与父镜像共享全部数据对象，子镜像的写入落在自己的新对象里，读到自己没改过的对象就穿透到父镜像去取。创建一个 1 TB 卷的克隆，耗时与创建一个 1 KB 卷的克隆相同——因为两者都只是登记一个元数据对象，数据一个字节都没搬。代价是分层带来的读取放大：克隆链越深，穿透读取的层数越多，延迟越高。Cinder 为此提供了两个配置项来控制分层深度——`rbd_max_clone_depth` 限制克隆链长度，`rbd_flatten_volume_from_snapshot` 决定是否在适当时候把克隆"拍平"（把父镜像数据实打实拷贝一份，斩断依赖链）。拍平是一次性的数据拷贝，换来的是后续读取不再穿透——这与所有缓存问题一样，是"当下付代价"还是"以后付利息"的取舍。
-
-快照还有一个容易被误解的语义边界：**快照不是备份**。快照与源卷同住一个后端、共享同一份物理介质，后端故障时两者一起消失；快照链还会随着写入增长而消耗空间（被冻结的旧块不能回收）。快照解决的是"误删除与逻辑错误的快速回滚"，备份解决的才是"后端整体故障的灾后重建"——两者的分工，第 5 章展开。
-
-还要补一句关于快照与挂载状态的关系：多数后端支持对 in-use 的卷打快照（Ceph 的快照是崩溃一致性的——它等价于"在快照瞬间拔掉电源"时磁盘上的状态），但崩溃一致不等于应用一致——数据库的内存脏页、事务日志的中间态都可能被定格在快照里。对一致性要求高的场景，正确做法是先在实例内静默应用（或做文件系统冻结）再打快照，或者依赖应用自身的日志恢复机制。快照保证的是"磁盘那一刻的样子"，不保证"应用那一刻的状态"，这两者的差距是很多"快照恢复后数据库起不来"事故的根因。
-
-### 3.4 扩容与状态机：在线生长的边界
-
-卷的扩容（extend）在 Cinder 里是一个独立动作：`openstack volume extend` 把卷的配额调大，后端把空间补上。对 Ceph RBD 后端，在线扩容是支持的——卷挂着也能扩，实例侧收到容量变化通知后（配合文件系统的在线扩展）即可使用新空间。不过有两点纪律要记：其一，**块存储只能扩不能缩**，块设备的语义决定了缩小意味着数据截断，所有后端一律不支持；其二，扩容改变的是块设备的容量，实例内的文件系统、逻辑卷不会自动跟着长，"扩了卷但 df 看不到变化"不是故障，是文件系统还没扩展，这一步要靠实例内的工具（growpart、resize2fs 之类）补完。
-
-扩容还有一个容易被忽略的容量账维度：扩容请求同样要过 scheduler 的容量检查，后端账面空间不足时扩容会被拒绝——这与创建卷是同一套逻辑。在超分的环境里（6.2 节），"创建时没占满、扩容后要占满"的预期写入增长必须纳入容量规划，否则扩容动作本身就会成为压垮物理容量的最后一根稻草。运维的实践是把"大范围扩容"当作与"批量创建"同等级的容量事件对待，提前核对后端的物理余量。
-
-把生命周期各阶段的状态串起来，就是卷的状态机：creating → available →（attaching →）in-use →（detaching →）available → deleting，快照、备份、迁移各有自己的旁路状态。状态机是 Cinder 排障的总纲——每一个卡住的中间态，都对应着流程里某个未完成的环节，第 6 章的处置手册就是围绕这张状态机展开的。
-
----
-
-## 第 4 章 Ceph RBD 后端实战——本篇的重头
-
-### 4.1 对接 Ceph：keyring 与最小权限
-
-Cinder 与 Ceph 的对接，本质上是一个 Ceph 客户端（cinder-volume）拿着密钥环（keyring）访问集群的过程。配置分两侧：Ceph 侧创建一个用户并授予恰好够用的权限，Cinder 侧在 cinder.conf 里声明驱动与凭据。先看 Ceph 侧：
+第二段是路径收敛：在 `nova.conf` 的 `[libvirt]` 中开启 `volume_use_multipath = True`（以及 `cinder.conf` 的 `use_multipath_for_image_xfer = True`）后，`os-brick` 会协同守护进程 `multipathd` 把拥有相同 `WWID` 的多条 `/dev/sdX` 聚合成唯一的设备映射路径 `/dev/mapper/mpathX`（或 `/dev/disk/by-id/dm-uuid-mpath-<wwid>`），最终写进 libvirt XML 给 QEMU 使用的正是这个聚合后的逻辑设备。这样哪怕某台光纤交换机掉电或一条存储网卡断开，`multipathd` 也会在内核层自动把 IO 无缝切到另一条活跃路径，QEMU 进程几乎感知不到断盘。
 
 ```bash
-# 在 Ceph 集群上创建 cinder 专用用户
-# mon 用 rbd profile（获取集群地图与 OSD 映射）
-# osd 用 rbd profile 且限定 volumes 池——只能碰这个池
-ceph auth get-or-create client.cinder \
-  mon 'profile rbd' \
-  osd 'profile rbd pool=volumes' \
-  mgr 'profile rbd pool=volumes'
+# 查看 iSCSI 多会话与 DM-Multipath 路径聚合状态（仅只读排查）
+$ multipath -ll 3600508b400105e210000900000490000
+mpatha (3600508b400105e210000900000490000) dm-3 VENDOR,ARRAY
+size=100G features='1 queue_if_no_path' hwhandler='0' wp=rw
+|-+- policy='service-time 0' prio=50 status=active
+| `- 2:0:0:1 sdb 8:16 active ready running
+`-+- policy='service-time 0' prio=10 status=enabled
+  `- 3:0:0:1 sdc 8:32 active ready running
 ```
 
-这段命令的关键词是**最小权限**。`profile rbd` 是 Ceph 预定义的权限档位，而 `pool=volumes` 的限定把 cinder 用户的写权限锁死在卷池里——它碰不到 Ceph 集群的其他池，更碰不到集群管理命令。生产环境里最常见的错误做法是图省事授予 `osd 'allow *'` 的全量权限，这在单集群里看似无害，实则把 Cinder 的凭据变成了整个存储集群的万能钥匙——凭据一旦从某个计算节点泄露（它会被下发给 libvirt），攻击面就是整个集群。权限的边界就是故障与事故的边界，这条纪律与 Keystone 里角色最小化的原则一脉相承。
+看懂上面 `multipath -ll` 的输出就能秒破绝大多数 iSCSI/FC 挂载故障：最顶层是聚合后的 `mpatha`（`100G`）及其唯一 `WWID`，底下挂着主用（`status=active`，`prio=50` 的 `sdb`）和备用（`status=enabled`，`prio=10` 的 `sdc`）两条路径；需要特别提防的正是 `features='1 queue_if_no_path'` 这一行——当全部路径意外同时中断时，内核会把发往该卷的 IO 永久挂起排队而不立即报错，直接导致相关 QEMU 线程甚至宿主机 `multipath -f` 命令陷入不可中断的 `D` 状态。
 
-为什么凭据一定会扩散到计算节点？这由块存储的接入架构决定：实例读写 RBD 卷走的是 libvirt 到 Ceph 集群的直连路径，每个需要挂载 RBD 卷的计算节点都必须持有客户端凭据。这个事实对安全模型有两层推论：其一，Ceph 侧的权限设计必须按"凭据终将离开控制节点"的最坏情况来做——pool 级别的限定不是锦上添花，是底线；其二，凭据的轮换要有预案，keyring 更新涉及 cinder-volume 与所有计算节点 libvirt secret 的同步，把"多久轮换一次、怎么轮换"写进运维手册，比在安全审计时现场发明流程体面得多。
+第三段则是卸载时极其关键的残留设备安全清理：`os-brick` 的 `disconnect_volume` 必须严格按照逆序推进——先等 QEMU 释放 `/dev/mapper/mpatha`，再执行 `multipath -f <wwid>` 刷脏并移除聚合设备，随后依次向底层每条子路径的 `/sys/block/sdX/device/delete` 写入 `1` 把内核里的旧 SCSI 盘摘干净，最后才核对同一 `target_iqn` 下是否已无其他卷共用此会话，确认引用清零后才执行 `iscsiadm --logout`。如果某次故障中断在半路留下「后端已删 LUN、宿主机却还留着失效 `mpath` 或僵尸 `sdX`」的 `stale` 残留设备，后续阵列把同一个 LUN ID 复用分配给新卷时，轻则扫盘报 `I/O error`，重则错认容量甚至误写旧路径。
 
-Cinder 侧的配置同样简洁：
+回到 Ceph RBD 场景，下面是 Nova 绕过内核块设备层、直接翻译下发给虚拟机进程的 libvirt 磁盘 XML：
+
+```xml
+<disk type='network' device='disk'>
+  <driver name='qemu' type='raw' cache='writeback' discard='unmap'/>
+  <auth username='cinder'>
+    <secret type='ceph' uuid='a1b2c3d4-5566-7788-99aa-bbccddeeff00'/>
+  </auth>
+  <source protocol='rbd' name='volumes/volume-9f2c8e1a-4b3d-4c11-9a22-112233445566'>
+    <host name='10.10.1.11' port='6789'/>
+    <host name='10.10.1.12' port='6789'/>
+    <host name='10.10.1.13' port='6789'/>
+  </source>
+  <target dev='vdb' bus='virtio'/>
+</disk>
+```
+
+请留意上面 XML 里的 `type='network'` 和 `protocol='rbd'` 以及 `discard='unmap'` 三个细节：虚拟机启动后，是由用户态的 QEMU 进程直接加载 `librbd` 动态库，拿着 `secret_uuid` 对应的密钥，通过存储网络直连 Ceph Monitor 拿集群地图、直连 OSD 读写对象块；整个 IO 链路既绕过了 `cinder-volume`，也绕过了宿主机本地块设备层（关于 QEMU/`librbd` 读写的延迟拆解，你可以延伸参考 [[中间件/Ceph/07 RBD 块存储——快照、克隆与 Kubernetes CSI|Ceph RBD 块存储]]）；同时开启 `discard='unmap'` 允许虚拟机内部执行 `fstrim` 之后把空闲块真正归还给 Ceph 池回收，防止精简配置空间只涨不跌。
+
+卸载（`detach`）则是挂载的严格逆序：必须先由 `nova-compute` 通知 QEMU 停止 IO 并从虚拟机里摘掉磁盘设备，确认放手之后再回调 Cinder 清理 `attachment` 记录，让卷状态从 `detaching` 回到 `available`。
+
+线上排查「卷卸载失败」时，我们通常会先登上实例所在的计算节点执行 `virsh domblklist <instance-uuid>` 核对 QEMU 进程里是否依然挂载着 `vdb` 和对应的 `volumes/volume-<uuid>` 路径；很多时候卸载卡住并非 Cinder 数据库坏了，而是虚拟机内部有进程正占着文件系统没 `umount`、或者 Guest 操作系统卡死忽略了 ACPI PCI 热拔出请求。
+
+这里一定要记住一条铁律：谁持有设备，谁先放手；如果顺序倒反了，先擦掉了 Cinder 账本却没断开计算节点上的活跃写入者，数据损坏的风险就会瞬间爆发。
+
+顺带把卷的状态机梳理一遍：在 Cinder 的整个状态图里，只有 `available`（就绪待挂）和 `in-use`（正在使用）两个状态是健康的「稳态」，其余像 `creating`、`attaching`、`detaching`、`deleting` 全都是短暂的「过路态」，而 `error` 与 `error_deleting` 则是需要介入的异常态；值班巡检其实可以简化成一句话——把所有长期停留在过路态或异常态的卷揪出来，按时序图追查究竟卡在了哪一方的确认回调上。
+
+接下来我们再看一块卷生命周期里最神奇的两项能力：快照（Snapshot）与克隆（Clone）。
+
+为什么在 Ceph RBD 后端上，哪怕是一块 `1 TB` 的数据库卷，打一张快照或者从快照克隆出一块新卷几乎都只要一秒钟呢？你可以把快照想象成给一本正在持续书写的会计账本拍了一张照片：按快门那一瞬间根本不用抄写整本账本，只要把过去的页码冻结成只读，后续新修改的数字全部写进新空白页里；而克隆就是从这张只读照片出发派生出一本新账本，没改过的页依然直接翻旧账本里的原件，只有自己写入的新内容才落进自己名下的新页。
+
+回到 Ceph RBD 的真实底层实现里，这就是经典的 COW（Copy-on-Write，写时复制）分层克隆机制。每一块 RBD 卷在 Ceph 的 `volumes` 存储池里都被切分成一串默认 `4 MiB`（`order=22`，即 `4,194,304` 字节）的 RADOS 对象（例如 `rbd_data.<id>.0000000000000000`），配合保存元数据的 `rbd_header.<id>` 和映射卷名的 `rbd_id.volume-<uuid>`；创建快照只是在元数据层打上一个只读版本标记，而从快照克隆新卷（RBD layering format 2）时，父快照必须先经过保护（`rbd snap protect`，防止父数据被误删导致所有子卷读取崩溃；注：Ceph Nautilus/Octopus 之后的 RBD v2 Clone API 允许在不显式 protect 的情况下创建依赖并通过回收延迟保护），子卷在刚诞生那一秒几乎零字节拷贝，实际写入数据时才会在子卷名下分配新的 4 MiB 对象。
+
+不过，在使用快照和在线扩容时，有两条最容易踩坑的语义边界必须提前立好：
+
+- 第一条边界是「崩溃一致性不等于应用一致性」：给 `in-use` 状态的卷打 RBD 快照，底层等价于在那一毫秒突然拔掉了虚拟机电源，内存里还没刷盘的数据库脏页与事务日志不会自动落盘；虽然有 InnoDB 等日志恢复机制的数据库大多能崩溃恢复，但对一致性要求极高的关键快照，最好在虚拟机里预装 `qemu-guest-agent` 并在镜像上声明 `hw_qemu_guest_agent=yes`，让平台先执行 `fsfreeze` 冻结文件系统刷出脏页再拍快照。
+- 第二条边界是「块设备只能扩，绝对不能缩」：从 Pike/Queens 周期的 Cinder v3.42 微版本开始，Ceph RBD 已经全面支持对 `in-use` 挂载中的卷执行在线扩容（Nova 会收到 `os-extend_volume` 外部事件并实时通知 QEMU 刷新块设备尺寸），但所有后端一律不支持缩容，因为缩短逻辑设备容量意味着无条件截断末尾数据；此外，**Cinder 扩容改动的只是虚拟裸盘的物理边界，虚拟机内部的文件系统不会自己长高**，登录实例后还需要手动或通过工具执行扩展命令，`df -h` 里看到的容量才会真正变大。
+
+下面这组命令就是把一块挂载中的 `100 GiB` 数据盘在线扩到 `200 GiB` 之后，完整走完「平台扩容 + 虚机内刷新分区与文件系统」的闭环操作：
+
+```bash
+# 1. 控制面发起在线扩容（需 Cinder v3.42+ 与支持在线扩容的后端）
+$ openstack --os-volume-api-version 3.42 volume extend 9f2c8e1a-4b3d-4c11-9a22-112233445566 --new-size 200
+
+# 2. 登录虚拟机核验块设备已识别新容量（200G），然后扩分区与文件系统
+$ lsblk /dev/vdb
+NAME    MAJ:MIN RM  SIZE RO TYPE MOUNTPOINT
+vdb     253:16   0  200G  0 disk
+└─vdb1  253:17   0  100G  0 part /data
+
+$ sudo growpart /dev/vdb 1
+$ sudo resize2fs /dev/vdb1        # 若为 XFS 文件系统则改用: sudo xfs_growfs /data
+```
+
+观察 `lsblk` 的输出就能秒懂为什么很多人会误报「扩容没生效」：最外层的 `vdb` 已经顺利长到了 `200G`，而里面的分区 `vdb1` 依然停在 `100G`，直到 `growpart` 拉长分区边界并由 `resize2fs` 或 `xfs_growfs` 通知文件系统拓展元数据结构，新加的 `100 GiB` 才真正可供数据库写入。同时别忘了在线扩容同样要经过 `cinder-scheduler` 的容量核算，在超分池里大批发起扩容跟批量建卷一样，必须先核对物理池真实余量。
+
+不过，如果某次在线扩容之后你在虚拟机里敲 `lsblk /dev/vdb`，发现连最外层的 `vdb` 都死死停在旧的 `100G` 纹丝不动，那就说明问题根本不在客户机分区表，而是跨服务通知链在半路上断了。我们把 `volume extend` 在挂载态（`in-use`）下的完整跨服务握手链拆解成七步，你一下子就能看穿断点在哪：
+
+1. `cinder-api` 收到 `POST /v3/{project}/volumes/{id}/action`（`os-extend` 请求，需 Cinder 微版本 `>= 3.42`）后，校验配额与容量余量，先把卷状态切到 `extending`。
+2. `cinder-volume` 驱动向后端存储下发实际扩容指令。在 Ceph RBD 后端下，这等价于修改 `rbd_header` 元数据里的镜像逻辑尺寸（几乎瞬间完成，零数据拷贝）；在 iSCSI/FC 阵列侧则是扩展对应 LUN 容量。
+3. 后端扩容成功后，`cinder-volume` 并不会立刻把数据库里的卷尺寸改完收工，而是读取 `cinder.conf` 的 `[nova]` 认证段，调用 Nova 的外部事件接口 `POST /v2.1/os-server-external-events`（需 Nova 微版本 `>= 2.51`）投递一条 `volume-extended` 事件。
+4. 目标计算节点的 `nova-compute` 接到 `volume-extended` 后进入 `extend_volume()` 流程。如果走的是 iSCSI/FC 路径，`nova-compute` 会先调用 `os-brick` 的 `extend_volume()` 在宿主机上执行 `iscsiadm --rescan` 与 `multipathd resize map <wwid>` 刷新底层 `/dev/mapper/mpathX` 尺寸；如果走的是 libvirt 用户态直连 Ceph RBD，因为 QEMU 自己直连 OSD，这一步无需在宿主机重扫块设备。
+5. `nova-compute` 随后调用 libvirt API `dom.blockResize(disk_dev, new_size_kb, flags=0)`（底层等价于 `virsh blockresize <domain> vdb --size 200G`），经 QMP 协议向正在运行的 QEMU 进程发送 `block_resize` 指令。
+6. QEMU 刷新 `virtio-blk` / `virtio-scsi` 虚拟设备边界并向客户机注入配置变更中断，Linux 客户机内核触发重扫，此时在虚机 `dmesg` 里就能抓到 `vdb: detected capacity change from 107374182400 to 214748364800` 的日志。
+7. 确认 `blockResize` 成功后，`nova-compute` 回调确认完成，Cinder 这才把 MariaDB `volumes.size` 正式更新为 `200` 并将卷状态从 `extending` 恢复为 `in-use`。
+
+顺着这七步链路，线上最常碰到的三个「扩容失效」陷阱也就一清二楚了：第一，如果第 3 步因为 `cinder.conf` `[nova]` 认证错配投递失败，或者 `nova-compute` 执行第 5 步时报错超时，Ceph 后端其实已经扩到 `200 GiB` 了，但 QEMU 依然攥着旧尺寸 `100 GiB`；此时排查完根因确认后端已就绪后，可在计算节点用 `virsh blockresize <instance-uuid> vdb --size 200G` 手动触发 QEMU 刷新，避免盲目重复发 `extend`。第二，客户机若采用古老的 `IDE` 总线，QEMU 不支持在线 `blockresize`，必须关机重启或切回 `virtio`。第三，如果业务盘是整盘直接格式化（无分区表，即直接挂载 `/dev/vdb`），客户机里无需 `growpart`，直接运行 `resize2fs /dev/vdb` 或 `xfs_growfs <mountpoint>` 即可完成文件系统扩展。
+
+## 对接 Ceph RBD 后端实战：最小权限、镜像卷缓存、QoS 与多后端分区
+
+讲完卷的一生，我们正式切入生产里最硬核的实战环节：Cinder 对接 Ceph RBD 后端时，权限怎么划、配置文件怎么写、镜像卷缓存怎么提速、QoS 到底应该在哪一端执行，以及多后端池如何优雅共存。
+
+第一关是 Ceph 客户端身份认证与最小权限边界。
+
+很多新手搭测试环境时图省事，喜欢直接把 `osd 'allow *'` 甚至 `admin` keyring 塞给 Cinder 和计算节点，这在真实生产环境里绝对是一颗核弹级别的隐患。原因很残酷：**因为虚拟机读写 RBD 卷走的是 `QEMU/librbd` 直连 Ceph OSD 的路径，所以这份访问密钥注定不会只待在控制节点上，它必须通过 `libvirt secret` 分发到集群里每一台需要挂载卷的计算节点上。**
+
+一旦某台计算节点被入侵，一份 `allow *` 密钥就能直接抹光整座 Ceph 集群里的所有池；所以我们在设计 Ceph 鉴权时，必须假设「密钥终将走出控制面」，严格按照 `pool` 级别划出最小权限边界（生产里更推荐为 Glance、Cinder 和 Cinder Backup 各自创建独立用户）：
+
+```bash
+# 为 Cinder 卷服务创建最小权限用户（仅限 volumes 与 vms 池读写，images 池只读）
+$ ceph auth get-or-create client.cinder \
+  mon 'profile rbd' \
+  osd 'profile rbd pool=volumes, profile rbd pool=volumes-ssd, profile rbd pool=vms, profile rbd-read-only pool=images' \
+  mgr 'profile rbd pool=volumes, profile rbd pool=volumes-ssd'
+
+# 为 Glance 和备份服务单独隔离用户
+$ ceph auth get-or-create client.glance \
+  mon 'profile rbd' \
+  osd 'profile rbd pool=images' \
+  mgr 'profile rbd pool=images'
+
+$ ceph auth get-or-create client.cinder-backup \
+  mon 'profile rbd' \
+  osd 'profile rbd pool=backups, profile rbd-read-only pool=volumes, profile rbd-read-only pool=volumes-ssd' \
+  mgr 'profile rbd pool=backups'
+```
+
+仔细核对上面三条命令：`client.cinder` 对 `images` 池只有 `rbd-read-only` 权限，保证哪怕它被盗用也绝对删不掉全局母镜像池；而 `client.cinder-backup` 对业务卷池同样只读，只允许往独立的 `backups` 池写入数据。
+
+把用户建好之后，计算节点上的 `libvirt` 还需要把 `client.cinder` 的密钥登记成一份由 UUID 索引的 Secret，否则前面 `nova.conf` 和磁盘 XML 里引用到的 `a1b2c3d4-5566-7788-99aa-bbccddeeff00` 就会直接报 `secret not found`：
+
+```bash
+# 在每台计算节点上注册 libvirt Ceph Secret（UUID 必须与 cinder.conf / nova.conf 一致）
+$ cat > /tmp/secret.xml <<'EOF'
+<secret ephemeral='no' private='no'>
+  <uuid>a1b2c3d4-5566-7788-99aa-bbccddeeff00</uuid>
+  <usage type='ceph'>
+    <name>client.cinder secret</name>
+  </usage>
+</secret>
+EOF
+$ virsh secret-define --file /tmp/secret.xml
+$ virsh secret-set-value --secret a1b2c3d4-5566-7788-99aa-bbccddeeff00 \
+  --base64 "$(ceph auth get-key client.cinder)"
+```
+
+顺便提醒一句安全卫生与轮换纪律：上面的 `secret.xml` 只含 UUID 而不含明文密钥，真实密钥通过 `secret-set-value` 写入 libvirt 托管区后，务必定期把密钥轮换流程写进运维 SOP；因为一旦轮换 `client.cinder` 的 keyring，你需要同步刷新所有 `cinder-volume` 与每一台计算节点上的 `virsh secret-set-value`，否则后续新建或重启的虚拟机立刻会挂载失败。
+
+接下来我们看一眼生产环境中非常典型的一份双后端（HDD 池 + SSD 池）`cinder.conf` 与配套 `nova.conf` 关键配置片段：
 
 ```ini
-[rbd-volumes]
+# /etc/cinder/cinder.conf
+[DEFAULT]
+enabled_backends = rbd-hdd,rbd-ssd
+glance_api_version = 2
+
+[rbd-hdd]
 volume_driver = cinder.volume.drivers.rbd.RBDDriver
 volume_backend_name = ceph-hdd
 rbd_pool = volumes
 rbd_user = cinder
+rbd_secret_uuid = a1b2c3d4-5566-7788-99aa-bbccddeeff00
+rbd_ceph_conf = /etc/ceph/ceph.conf
+rbd_store_chunk_size = 4
+rbd_max_clone_depth = 5
+rbd_flatten_volume_from_snapshot = false
+rbd_exclusive_cinder_pool = true
+image_volume_cache_enabled = true
+image_volume_cache_max_size_gb = 200
+image_volume_cache_max_count = 50
+reserved_percentage = 10
+max_over_subscription_ratio = 2.0
+
+[rbd-ssd]
+volume_driver = cinder.volume.drivers.rbd.RBDDriver
+volume_backend_name = ceph-ssd
+rbd_pool = volumes-ssd
+rbd_user = cinder
+rbd_secret_uuid = a1b2c3d4-5566-7788-99aa-bbccddeeff00
 rbd_ceph_conf = /etc/ceph/ceph.conf
 rbd_max_clone_depth = 5
+rbd_exclusive_cinder_pool = true
+reserved_percentage = 15
+max_over_subscription_ratio = 1.5
 ```
 
-几个键各有讲究：`volume_backend_name` 是 2.4 节说的接头暗号，卷类型靠它找到这里；`rbd_pool` 与 `rbd_user` 对应 Ceph 侧创建的池与用户；`rbd_ceph_conf` 指向集群配置，cinder-volume 靠它找到 monitor。此外还有一条 Nova 侧的隐性配合：实例要真正读写 RBD 卷，libvirt 也需要同一套凭据——nova.conf 的 libvirt 段里配置 `rbd_user` 与 `rbd_secret_uuid`，凭据以 libvirt secret 的形式注入实例进程。排障时"卷挂上了但实例内读不到盘"的问题，多半就出在这条 Nova 侧的凭据链上，而不是 Cinder 自己。
+```ini
+# 计算节点 /etc/nova/nova.conf（配合 libvirt 直连 RBD 与 virsh secret）
+[libvirt]
+images_type = rbd
+images_rbd_pool = vms
+images_rbd_ceph_conf = /etc/ceph/ceph.conf
+rbd_user = cinder
+rbd_secret_uuid = a1b2c3d4-5566-7788-99aa-bbccddeeff00
+```
 
-### 4.2 秒级创建的秘密：分层克隆
+这段配置里藏着好几个在生产排障中极其值钱的旋钮，我们挑最核心的三个展开讲透。
 
-3.3 节埋下的伏笔在这里揭晓：为什么 Ceph 后端上从快照创建卷是秒级的？把数据在集群里的形态摊开看就明白了。一块 RBD 卷是 Ceph 对象存储（RADOS，Reliable Autonomic Distributed Object Store）里的一串 4 MB 对象；快照是这些对象的只读版本标记；从快照创建新卷时，RBD 不拷贝任何对象，而是创建一个新的分层镜像，把旧镜像声明为父——子镜像读数据时，自己有的直接读，没有的沿分层链向上穿透。
+第一个旋钮是 `rbd_exclusive_cinder_pool = true` 和精确拼写 `max_over_subscription_ratio`（注意 `over` 与 `subscription` 之间有下划线）：打开独占池开关之后，Cinder RBD 驱动可以直接按该 pool 的精简配置统计上报准确已分配容量，避免为了算账去慢速遍历整个池里的无关对象。
 
-这套机制对 Cinder 的创建路径产生了连锁影响。从 Glance 镜像创建卷时，第一个卷要实打实地把镜像数据写入集群（镜像还要先转换成 raw 格式），这一步慢；但 Cinder 的镜像卷缓存（image volume cache）会把这份"母本"留在缓存池里，后续从同一镜像创建卷时直接对母本做快照加克隆——第一个卷付全款，后面的卷付首付。批量创建几十台相同镜像的实例时，这个差异把根盘创建时间从"每台几分钟"压到"每台几秒"，是 Ceph 后端最直观的性能红利。
+第二个旋钮是 `image_volume_cache_enabled = true` 与 `rbd_max_clone_depth = 5`，它正是大批虚拟机并发「从镜像创建系统盘」时把耗时从分钟级压到秒级的秘密武器，我用下面这张分层结构图帮你把这条克隆链条一次看穿。
 
-不过分层不是免费的午餐，3.3 节说的读取放大会随克隆链加深而恶化，而父镜像一旦被删除，所有子镜像的穿透读取都会失败。Cinder 用 `rbd_max_clone_depth` 控制链深，超过阈值的克隆在后台被拍平（flatten，把父数据实拷一份、斩断依赖）。运维要建立的监控视角是：克隆深度与拍平任务是 Ceph 后端特有的健康指标——克隆链异常增长，说明快照派生的速度超过了后台拍平的消化能力，读取延迟的劣化只是时间问题。
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart LR
+    GLANCE["Glance images 池<br/>ubuntu-24.04 (raw 母镜像)"] -->|"第 1 块卷：拷贝或直克隆并缓存"| CACHE["Cinder 缓存母卷<br/>image-cache (volumes 池)"]
+    CACHE -->|"受保护快照 snap@cache"| V1["业务卷 A<br/>(深度 1，COW 秒级派生)"]
+    CACHE -->|"受保护快照 snap@cache"| V2["业务卷 B<br/>(深度 1，COW 秒级派生)"]
+    V1 -->|"快照 + 派生"| V3["克隆卷 C<br/>(深度 2)"]
+    V3 -.->|"深度超过 rbd_max_clone_depth=5"| FLAT["后台自动 flatten 拍平<br/>拷贝父对象，切断穿透链"]
 
-秒级创建还有一个容易被误读的地方需要澄清：克隆快，不等于克隆出来的卷永远快。克隆卷在刚创建时与源共享数据，读取性能与源卷相当；但随着自身写入增多，它逐渐长出自己的数据块，性能特征回归到所在池的常态。把"克隆测试性能极佳"当作该池的稳态性能基线，是容量与性能评估里的常见误判——性能测试应当在克隆被"写实化"（写入足够多的独占数据）之后做，或者干脆在拍平之后做，测出来的数字才有代表性。
+    classDef src fill:#44475a,stroke:#f1fa8c,color:#f8f8f2
+    classDef clone fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef flat fill:#44475a,stroke:#ff79c6,color:#f8f8f2
 
-### 4.3 卷类型与 pool 的映射：一套集群里的分区术
+    class GLANCE,CACHE src
+    class V1,V2,V3 clone
+    class FLAT flat
+```
 
-Ceph 集群内部的容量分层靠池（pool）实现，而 Cinder 侧的对接方式简单得出奇：一个后端配置对应一个池，需要几个池就配几组 cinder-volume。常见做法是把 HDD 池与 SSD 池分开（底层靠 Ceph 的 CRUSH 规则把不同池的数据落到不同介质），Cinder 侧则配置两个后端，卷类型各指一个：
+图 3 Ceph RBD 镜像卷缓存、分层克隆链条与超过 `rbd_max_clone_depth` 后的拍平机制
 
-| 卷类型 | volume_backend_name | rbd_pool | 底层介质 | 典型用途 |
-| :--- | :--- | :--- | :--- | :--- |
-| high-iops | ceph-ssd | volumes-ssd | SSD（CRUSH 规则限定） | 数据库、高频交易 |
-| standard | ceph-hdd | volumes | HDD + EC 纠删码 | 通用数据盘、备份暂存 |
+从上图中不难看出，镜像卷缓存就像是把「第一次拉取 Glance 镜像并转成 raw 格式」的全款开销只付一次，后续几十上百台同镜像实例统统只需付「创建分层克隆元数据」的首付；但分层克隆也不是免费的午餐，如果一份数据被反复快照派生形成 7、8 层克隆链，读一个没修改过的 4 MiB 数据块就要层层穿透追溯父镜像，延迟明显放大，而且父快照一直被子卷引用无法回收。
 
-这套映射的精妙之处在于**职责的分层**：Cinder 只管"这个类型的卷去这个池"，池里的数据落在什么介质、几副本还是纠删码，全是 Ceph 的 CRUSH 与池策略说了算。两个系统各自管自己擅长的事，中间只靠池名这一个字符串衔接。运维的容量规划也因此变成两个独立的问题：Cinder 层面规划各类型的配额与超分比，Ceph 层面规划各池的容量与副本策略——把两层的规划搅在一起做，是混合介质部署里最常见的混乱源。
-
-落地时的操作序列也值得记一笔，它体现了"先有后端、再有类型、最后才有卷"的依赖顺序：先在 cinder.conf 里配好第二组 RBD 后端并重启 cinder-volume，确认 `openstack volume service list` 里新后端在线且容量上报正常；再创建卷类型并用 `volume_backend_name` 指向它；最后才建议租户使用。顺序颠倒的典型事故是"类型先建了、后端还没上线"——租户拿着类型创建卷，调度失败进 error 态，工单先于功能到达运维桌上。新后端上线的验收标准不是配置写完，而是"用新类型成功创建、挂载、写入并删除一块测试卷"，这条验收跑通了再开放给租户。
-
-### 4.4 QoS 限速：把"邻居效应"关进笼子
-
-共享存储的固有风险是邻居效应（noisy neighbor）：一个租户的卷跑满带宽，同池所有卷的延迟跟着遭殃。Cinder 的 QoS（Quality of Service）机制就是关这个笼子的，它以 QoS 规格（qos specs）的形式定义限速参数，再关联到卷类型上：
+因此，`rbd_max_clone_depth = 5` 正是用来兜住读取放大与依赖链失控的安全阀：一旦克隆链超过 5 层，Cinder 就会触发一次 `flatten`（拍平）操作，实打实地把父镜像依赖的数据块拷贝一份进当前子卷并彻底斩断 `parent` 关系。我们在日常查验克隆链和真实空间时，最顺手的命令组合就是 `rbd info`、`rbd children` 和 `rbd du`：
 
 ```bash
-# 定义 QoS：每卷限 100 MB/s 读写、1000 IOPS，由后端执行
-openstack volume qos create perf-limit \
-  --property total_bytes_sec=104857600 \
-  --property total_iops_sec=1000 \
-  --consumer back-end
-openstack volume type set perf-type --qos perf-limit
+$ rbd info volumes/volume-9f2c8e1a-4b3d-4c11-9a22-112233445566
+rbd image 'volume-9f2c8e1a-4b3d-4c11-9a22-112233445566':
+    size 100 GiB in 25600 objects
+    order 22 (4 MiB objects)
+    format: 2
+    parent: images/b81c44a0-2f11-4d99-a1b2-998877665544@snap
+
+$ rbd du volumes/volume-9f2c8e1a-4b3d-4c11-9a22-112233445566
+NAME                                          PROVISIONED  USED
+volume-9f2c8e1a-4b3d-4c11-9a22-112233445566       100 GiB  6.4 GiB
 ```
 
-`--consumer` 参数是理解 QoS 的钥匙，它决定限速在哪一端执行。两种消费端的取舍列成表：
+请重点看清 `rbd info` 里的 `parent:` 和 `rbd du` 里的 `PROVISIONED` 与 `USED` 两列数字：这块逻辑上标称 `100 GiB`（共 `25,600` 个 4 MiB 对象）的卷，因为直接分层克隆自 `images` 池的只读母快照且只写入了少量增量业务数据，它在 Ceph 池里实际独占的物理字节其实只有 `6.4 GiB`。
 
-| consumer | 执行者 | 优点 | 局限 | 适用场景 |
-| :--- | :--- | :--- | :--- | :--- |
-| back-end | 存储后端（Ceph RBD 限速） | 精确，覆盖所有接入路径 | 依赖后端能力，异构后端行为不一 | Ceph 等支持限速的后端 |
-| front-end | hypervisor（libvirt 限速） | 不依赖后端，全后端通用 | 只管得住 hypervisor 这一跳 | 异构后端、LVM 等无后端限速能力的场景 |
+如果你怀疑某张母镜像删不掉、或者某个子卷穿透读太多导致延迟升高，可以顺手补两条命令把依赖链摸得一清二楚：
 
-两者的取舍很实际：后端限速更精确、能覆盖所有接入路径，但依赖后端能力；前端限速不依赖后端、所有后端通用，但只管得住 hypervisor 这一跳。生产环境的常见组合是 Ceph 卷用 back-end、异构后端统一用 front-end，宁可策略不完全统一，也要保证每个卷都有笼子。还有一条纪律：QoS 参数是卷类型 extra specs 的一部分，修改 QoS 只影响之后创建的卷，存量卷要靠 retype 或手动刷新才生效——"调了限速没效果"的工单，先查卷是不是老卷，再查 consumer 端到底有没有执行能力。
+```bash
+# 查看某个母镜像快照究竟被多少子卷依赖引用
+$ rbd children images/b81c44a0-2f11-4d99-a1b2-998877665544@snap
+volumes/volume-9f2c8e1a-4b3d-4c11-9a22-112233445566
 
-### 4.5 多后端混合：Ceph 与本地盘的分工
+# 必要时手动拍平某块子卷，切断它对父快照的穿透依赖（会触发全量对象拷贝 IO）
+$ rbd flatten volumes/volume-9f2c8e1a-4b3d-4c11-9a22-112233445566
+```
 
-生产环境很少只有一个存储后端，多后端混合才是常态，而混合的依据不是厂商偏好，是负载特征。一个经过验证的分工模板：
+这里顺带提醒一句性能评估的常见误区：刚克隆出来的空壳卷因为数据大多命中母镜像热点缓存且实际写入极少，用 `fio` 跑出来的随机读 IOPS 往往漂亮得失真；真想测出某个 Ceph 池的稳态性能基线，必须在卷被充分「写实化」或者 `flatten` 拍平之后再做压测，拿到的延迟 P99 数字才有参考价值。
 
-| 负载特征 | 后端选择 | 理由 |
-| :--- | :--- | :--- |
-| 数据库、有状态中间件 | Ceph SSD 池 | 要持久性与可迁移性，延迟可接受 |
-| 通用业务数据盘 | Ceph HDD 池 | 容量优先，吞吐要求中等 |
-| 可重建的缓存、临时盘 | 计算节点本地 SSD | 延迟最低，数据可丢 |
-| 归档、备份落地 | Ceph EC 池或对象存储 | 容量成本优先，访问频率低 |
+第三个要彻底讲清的是多后端池映射与新后端上线纪律。Cinder 和 Ceph 在分层上极其克制：Ceph 靠 CRUSH 规则决定 `volumes-ssd` 落进全闪存 OSD、`volumes` 落进机械盘 OSD，而 Cinder 只认 `rbd_pool` 这一个字符串，靠两组 `cinder-volume` 配合两个 `volume type`（如 `high-iops` 映射 `ceph-ssd`、`standard` 映射 `ceph-hdd`）把两者优雅衔接起来；上线新后端时务必遵守「先配 `cinder.conf` 并重启确认 `openstack volume service list` 里 `up` 且容量上报正常 → 再创建 `volume type` → 最后拿测试卷走通创建、挂载、写入、删除闭环才向租户开放」的严格顺序，绝不要先把类型建出来让租户撞一鼻子 `error` 灰。
 
-这个模板背后的决策原则只有一条：数据的"可重建性"决定它配得上哪一层的存储投入。可重建的数据用最便宜的路径，不可重建的数据用最可靠的路径，中间地带按延迟敏感度插值。多后端部署的运维成本也要如实计入：每多一个后端，就多一组 cinder-volume 要监控、一套容量账要算、一类故障模式要演练——如果团队只有一两个运维，先把 Ceph 一个后端做扎实，比铺开三四个半吊子后端更理性。这与数据密集型系统专栏里"先分离边缘服务"的渐进原则，是同一种工程智慧。
+聊完多后端，接下来必须把「吵闹邻居」问题关进笼子——那就是 Cinder 的 QoS（Quality of Service，服务质量）限速机制。
 
-混合部署还有一层调度语义要交代：多后端之间没有自动的数据分层——Cinder 不会因为 SSD 池空闲就把 HDD 卷"晋升"上去，卷落在哪个后端完全由创建时的卷类型决定，终身不变（除非显式迁移，见 5.3 节）。这个设计是刻意的：数据搬家是重操作，让系统自动做"性能晋升"等于把一次计划外的大 IO 塞给生产环境。如果业务确实需要"先落 HDD、热起来再升 SSD"的分层，正确做法是把分层逻辑建在应用层或用显式的 retype 变更窗口实现，让每一次数据搬家都发生在计划内——自动化应该管机制，人应该管时机，这条边界在存储领域尤其值得守住。
+```bash
+# 定义 QoS 规格并关联到高性能 SSD 卷类型，由前端 libvirt/QEMU 强制执行限速
+$ openstack volume qos create db-limit \
+  --consumer front-end \
+  --property total_bytes_sec=209715200 \
+  --property total_iops_sec=3000
 
----
+$ openstack volume qos associate db-limit ceph-ssd
+```
 
-## 第 5 章 数据保护——快照、备份与迁移
+这里必须纠正一个在线上配置中极其容易踩空的历史盲区：Cinder 的 `--consumer` 选 `front-end` 还是 `back-end`，在 Ceph RBD 场景下差别极大。
 
-### 5.1 快照策略：快是快照的优点，也是风险
+很多老文档随手写着「Ceph 支持后端限速，直接用 `--consumer back-end`」，其实在经典 OpenStack 版本的 Cinder `RBDDriver` 里，`back-end` QoS 长期以来并不会被 RBD 驱动原生透传执行，写上去往往只会变成一条静默无效的元数据；相反，`--consumer front-end` 会让 Nova 在生成虚拟机 libvirt XML 时自动注入 `<iotune>` 节点，直接由宿主机 QEMU 进程精准掐住每块虚拟盘的 `total_bytes_sec`（这里为 `200 MiB/s`）与 `total_iops_sec`（`3000`），通用性和确定性高得多（较新版本若改用 Ceph 原生的 `rbd_qos_*` 镜像元数据限速，也必须在测试卷上用 `fio` 跑出实际封顶曲线才算验收通过）。
 
-快照的运维价值在于"快"——COW 机制让创建瞬间完成，回滚也只涉及元数据，这使它成为变更前的标准动作：升级前拍一张，出问题秒级回退。但快照的风险恰恰藏在它的优点里：创建得太容易，所以积累得太快。每个快照都在冻结旧数据块、阻止空间回收，快照链越长，后端的隐性开销越大。Cinder 本身不限制租户的快照数量（配额体系里单独设额），把快照策略管起来是运维的责任：给租户的快照配额设上限、用定期任务清理过期快照、把"快照是临时保护不是长期备份"写进租户使用规范。生产环境的经验值是：快照保留以天计（变更窗口前后），长期保留一律转备份——快照链上挂了三个月前的旧快照的后端，容量账一定算不平。
+同时还要记住两条关于 QoS 与多后端演进的边界：第一，修改已绑定 QoS 规格的参数不会自动刷新已经在运行中的存量老卷，必须通过 `retype` 或卸载重挂让 libvirt 重新加载 `<iotune>`；第二，Cinder 多后端之间刻意不做「自动冷热数据晋升分层」，因为把 TB 级数据静默搬迁进 SSD 池很容易引发计划外的存储 IO 风暴。
 
-快照与删除的交互还有一个隐蔽的坑值得单独提醒：删除"有快照的卷"在多数后端上并不会真正释放空间——快照还引用着卷的数据块，卷的删除只是把"活"的部分清掉，被快照冻结的块要等所有引用它的快照都删除后才回收。这就产生了"卷删了、池的占用却没降"的经典工单，根因几乎总是快照。排查这类问题在 Ceph 侧用 `rbd du`（含快照的深度统计）与 `rbd children`（克隆依赖）核对引用关系，Cinder 侧则核对该卷名下是否还有 snapshot 记录。把"删卷先删快照"写进清理流程的固定步骤，比事后解释容量账为什么对不上省事得多。
+自动化的工具负责提供搬家机制，但决定什么时候搬家，永远应该握在运维人员规划的变更窗口手里。
 
-### 5.2 backup：独立副本的哲学
+在多后端混合部署时，我也建议尽量保持克制：每多接入一个异构后端，就意味着多出一组要盯心跳的 `cinder-volume`、一套独立的容量账本和一类全新的故障演练脚本；如果团队运维人力有限，先把 Ceph 这一套统一存储的 SSD/HDD 两级池做深做稳，远比同时铺开四五种存储后端更有韧性。
 
-备份与快照的区别，一句话可以说透：快照是同一份物理介质上的时间点标记，备份是搬到另一套系统的独立数据副本。cinder-backup 把卷的数据切块、压缩（可选）、以对象的形式写入对象存储后端——Swift、Ceph 的备份池、S3 兼容存储都可以。因为数据离开了原后端，后端整体故障（集群损毁、误删池）时备份依然完好，这是快照在原理上做不到的保护。增量备份机制让这个过程对大卷友好：首次备份是全量，后续只传变化的数据块，恢复时再按链重组。
+## 数据保护与两层账本排障：卡卷手术、超分算账与 Ceph 联动诊断
 
-备份体系还有两个工程决策值得展开。**其一是备份目标的选型**：备份池与生产池共用同一个 Ceph 集群（只是不同 pool）是最省事的方案，但它只防逻辑事故（误删、误改），防不了集群级灾难——严格意义上的灾备要求备份落在独立的集群或独立的机房，Swift 跨站点部署或 S3 兼容的异地存储才是完整答案。备份目标的"独立性等级"应该与业务的数据等级匹配，不是所有卷都值得双机房的成本。**其二是备份的验证**：备份不恢复演练一次，就永远不知道它能不能用——增量链断裂、对象存储里的对象损坏、元数据丢失，都只在恢复的那一刻才暴露。把"抽样恢复到测试卷并校验数据"纳入月度例行，是灾备体系里投入最小、收益最确定的一项纪律。
+把 Ceph RBD 后端跑稳之后，日常运维里最考验真功夫的其实是三件事：分清快照与备份的保护边界、在卷卡死时安全动刀而不制造双写损坏，以及管住精简配置超分并联合 Ceph 查清两层账本的每一笔差额。
 
-| 维度 | 快照 | 备份 |
-| :--- | :--- | :--- |
-| 物理位置 | 与源卷同后端 | 独立的对象存储系统 |
-| 创建耗时 | 秒级（COW） | 与数据量相关，增量缓解 |
-| 恢复粒度 | 回滚源卷或派生新卷 | 恢复为新卷（可跨后端） |
-| 抗后端故障 | 不能（一损俱损） | 能（独立副本） |
-| 空间代价 | 冻结旧块，隐性增长 | 显性对象存储成本 |
-| 适用场景 | 变更回滚、快速派生 | 灾备、长期保留、合规 |
+我们先用一张 RPO/RTO 定位图，彻底厘清「快照不是备份」这条块存储第一铁律。
 
-这张表的落点是一个组合策略：快照管日常，备份管灾难。变更前快照、每日增量备份、备份保留以周或月计——两条防线各司其职，缺一不可。只做快照的环境，后端故障时才发现"所有鸡蛋在一个篮子里"；只做备份的环境，一次误操作要等整晚的备份恢复流程，而本可以秒级回滚。灾备设计的经典权衡（RPO 与 RTO 的取舍）在块存储这里，就具体化为快照与备份的组合方式。
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart LR
+    VOL["业务卷 (Ceph 生产池)"] -->|"秒级 COW 快照<br/>同池同故障域"| SNAP["RBD 快照<br/>防误删/升级秒级回滚<br/>(RTO 秒级 / 不抗集群灾难)"]
+    VOL -->|"cinder-backup 增量分块<br/>跨系统导出"| BK["独立备份存储<br/>异构集群 / 对象存储 / S3<br/>(RTO 分钟-小时级 / 抗池级灾难)"]
 
-把两条防线映射到恢复目标上说得更直白：快照决定的是**回滚点离故障点有多近**（RPO 以分钟计），备份决定的是**灾难后能找回多旧的数据**（RPO 以小时或天计）；反过来，快照的恢复几乎即时（RTO 以秒计），备份的恢复要走完整的导出导入流程（RTO 以分钟到小时计）。两条线在 RPO 与 RTO 的坐标系里各占一角，组合起来才覆盖完整的故障谱系——单防线的环境，等于宣布"我只防这一类故障"，而故障从不挑你防着的那类来。
+    classDef src fill:#44475a,stroke:#f1fa8c,color:#f8f8f2
+    classDef snap fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef bk fill:#44475a,stroke:#50fa7b,color:#f8f8f2
 
-### 5.3 跨后端迁移：把数据搬家
+    class VOL src
+    class SNAP snap
+    class BK bk
+```
 
-卷创建后落在哪个后端，默认终身不变——但运维需求总会出现：后端要下线、卷的类型要变更（从 HDD 类型改成 SSD 类型）、容量要重新平衡。Cinder 的迁移（migration）与改型（retype）机制就是为这些场景准备的。两者的关系容易混淆，用一张表分清：
+图 4 快照（同故障域快速回滚）与备份（跨故障域独立副本）的双轨数据保护模型
 
-| 动作 | 触发方式 | 是否搬数据 | 典型场景 |
+如上图所示，快照和源卷死死绑在同一个 Ceph 存储池、同一套 CRUSH 故障域甚至同一批 OSD 上，它能给你提供变更升级前「一秒拍下、一秒回退」的极低 RTO，却绝对扛不住集群误删池、软件 Bug 或机房级灾难；而 `cinder-backup` 把变化块导出到完全独立的对象存储或另一座 Ceph 集群，虽然恢复需要耗费分钟到小时级的时间，却是灾后重建的最后一道救命底线。
+
+而且在快照运维中还藏着一个高频工单：「我明明把一块 500 GB 的卷删掉了，怎么 Ceph 池的已用空间一点都没降？」根因几乎总是因为这块卷底下还挂着历史快照或子克隆——活数据删了，被快照冻结的旧 4 MiB 对象依然一个不能释放，必须先用 `rbd du` 和 `rbd children` 核对引用关系并按规清理过期快照（关于生产备份校验与恢复演练的细则，可参见 [[中间件/Ceph/16 RBD 快照、克隆、备份及恢复验证|RBD 快照、克隆、备份及恢复验证]]）。
+
+对于 `cinder-backup` 的增量备份机制，还要补上一笔容易算漏的恢复时间账：每日只上传变化块确实让 `2 TB` 大卷的日常备份变得非常轻盈，但如果一条增量链连续拉了 30 天甚至 90 天不重新做全量基准，一旦真需要灾后恢复，系统就得顺着整条增量链逐个拉取合并，RTO 会成倍拉长，而且中间任何一块增量对象损坏都会导致后面的备份链全部作废；所以生产备份策略一定要定期做全量滚动（例如每周一次全量、每日增量），同时把「每月随机抽一块备份恢复到测试卷并校验文件完整性」写进固定日程，没经过恢复演练的备份本质上只是自我安慰。
+
+遇到后端退役或调整介质级别时，我们还会用到 `retype`（改型）和 `migration`（迁移）：如果新卷类型只改动了 QoS 等元数据而没有变更 `volume_backend_name`，`retype` 只是瞬间完成的元数据操作；一旦目标类型指向了另一个存储池，它就会退化成实打实逐字节拷贝的数据迁移（一块 `1 TB` 的卷在万兆网络下即使跑满吞吐也得以十几到二十分钟计，期间还得叠加元数据同步与源端清理开销）。
+
+```bash
+# 将一块已卸载的业务卷从 HDD 卷类型迁移改型到 SSD 卷类型
+$ openstack volume set --retype-policy on-demand --type ceph-ssd 9f2c8e1a-4b3d-4c11-9a22-112233445566
+```
+
+上面命令里的 `--retype-policy on-demand` 明确授权 Cinder 在检测到需要跨后端搬迁时启动数据拷贝；线上操作原则非常简单：绝大多数情况先将卷 `detach` 离线，排入计划维护窗口分批迁移，千万别指望故障突发时临时靠在线迁移救数据。
+
+接下来我们看块存储值班室里最高频的棘手状况——卷卡死在 `attaching`、`detaching` 或 `deleting` 等中间过渡态。
+
+由于第 3 节讲过的三方状态机每一步都强依赖 Nova、消息队列、Cinder 和 Ceph 的闭环确认，只要其中任意一环断链（譬如计算节点突然失联、RabbitMQ 丢了确认消息、后端 OSD 慢盘导致 RPC 超时），这块卷就会永远悬停在中间态里，既挂不上新机器也删不掉。
+
+面对卡卷，新手最危险的本能是顺手敲下一条 `reset-state` 把状态强改回 `available`，殊不知这只改了 MariaDB 里的账本数字，完全没有碰后端 Ceph 对象或计算节点上可能依然活着的 QEMU 句柄；为此我画了一张严格的处置安全门流程图。
+
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart TD
+    STUCK["卷卡在 attaching / detaching / deleting"] --> D1["1. openstack volume show<br/>查 attachment 与所属计算节点"]
+    D1 --> D2["2. 查 cinder-volume 日志<br/>判断是后端超时还是 RPC 丢失"]
+    D2 --> D3["3. 查目标计算节点与 nova-compute<br/>核对 QEMU 进程是否仍持有该卷"]
+    D3 --> D4["4. 查 Ceph 层 rbd status<br/>确认是否仍有活跃 watcher"]
+    D4 --> GATE{"确认实物已放手<br/>且无活跃 QEMU 写入？"}
+    GATE -->|"否 (仍有写入或节点状态不明)"| STOP["禁止强改状态!<br/>先恢复节点 / 确认关机断链后再处置"]
+    GATE -->|"是 (操作实际完成或僵尸节点已隔离)"| ACT["按需执行 reset-state 或 force-detach<br/>随后二次核对账实一致"]
+
+    classDef warn fill:#44475a,stroke:#ff5555,color:#f8f8f2
+    classDef step fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef ok fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+
+    class STUCK,STOP warn
+    class D1,D2,D3,D4,GATE step
+    class ACT ok
+```
+
+图 5 卡卷处置前四步诊断与 `reset-state` / `force-detach` 安全门控流程
+
+从上图中不难看出，`rbd status` 是判断「这块 Ceph 卷到底还有没有虚拟机抓着它」的铁证：
+
+```bash
+$ rbd status volumes/volume-9f2c8e1a-4b3d-4c11-9a22-112233445566
+Watchers:
+    watcher=10.10.2.21:0/3910421872 client.412891 cookie=18446462598732840961
+```
+
+只要上面输出里还能看到 `watcher=10.10.2.21:...` 这行字，就证明 `10.10.2.21` 这台计算节点上的某个进程依然与该 RBD 镜像保持着活跃连接。
+
+> [!warning] 注意：强行 `reset-state` 或 `force-detach` 引发双写毁盘的风险
+> 如果此时你不管不顾直接执行 `cinder force-detach` 或 `openstack volume set --state available`，紧接着把这块卷重新挂给了另一台健康虚机，而原先 `10.10.2.21` 上的老虚机其实还活着且正在继续刷脏页，两台机器就会在完全不知情的情况下同时改写同一套 ext4/xfs 元数据，短短几秒之内就能把整个业务文件系统彻底毁掉。**在确认活跃 watcher 清零且原宿主隔离完成之前，任何只改数据库账本的强制命令都必须严厉禁止。**
+
+讲完卡卷处置，再来看线上另一颗极具杀伤力的定时炸弹——精简配置与容量超分（Oversubscription）。
+
+因为 Ceph RBD 是精简配置的，一块 `1 TB` 的卷在写入前几乎不耗费物理磁盘，于是我们在前面 `cinder.conf` 里可以通过 `max_over_subscription_ratio = 2.0` 允许一个物理可用 `10 TB` 的池对外承诺出 `20 TB` 的逻辑卷空间；这跟航空公司的超售机制几乎一模一样，平时只要不是所有乘客同时登机就相安无事。
+
+但存储超售与航空超售的惨烈区别在于失效模式：航班超售大不了赔钱改签下一班，而 Ceph 存储池的物理容量一旦真正触及 `full` 阈值，**结果绝不是优雅降级，而是所有正在运行的数据库卷同时遭遇写入报错、OSD 拒绝新 IO，严重时连删快照清理空间都会卡住。**
+
+因此管理超分容量时绝对不能只盯着 Cinder 的账面剩余（尤其要时刻警惕 `cinder-volume` 进程假死后，Scheduler 读到的是一份冻结的陈旧账本，仍旧不断往已快写满的池里派发新卷），必须把 Ceph 侧的真实物理水位（`ceph df` 建议 `80%` 预警、`85%–90%` 严重告警）和真实写入增速（即精简配置的「兑现速度」）纳入核心大盘。
+
+我们平时对账时，通常会把 `cinder get-pools --detail` 和 `ceph df` 放在同一个终端屏里上下比对：
+
+```bash
+$ cinder get-pools --detail | grep -E "name|total_capacity_gb|free_capacity_gb|provisioned_capacity_gb|max_over_subscription_ratio"
+| name                         | ceph-prod-cluster@rbd-hdd#ceph-hdd |
+| total_capacity_gb            | 40960.0                            |
+| free_capacity_gb             | 24576.0                            |
+| provisioned_capacity_gb      | 32768.0                            |
+| max_over_subscription_ratio  | 2.0                                |
+
+$ ceph df | grep -E "POOL|volumes"
+POOL         ID  PGS   STORED   OBJECTS  USED     %USED  MAX AVAIL
+volumes       2  128   11 TiB   2.9 M    33 TiB   68.4%   15 TiB
+```
+
+对照这两段数字，超分世界的全貌一目了然：在 Cinder 的账面上，这个 `40 TiB` 的 `volumes` 池已经逻辑承诺出了 `32 TiB`（`provisioned_capacity_gb`），因为 `max_over_subscription_ratio = 2.0`，调度器甚至还会继续放行新卷创建；而底层 `ceph df` 给出的冰冷真相是，算上三副本放大（`STORED 11 TiB -> USED 33 TiB`），物理池已经吃掉了 `68.4%`，真正还能安全写入的裸空间 `MAX AVAIL` 只剩下 `15 TiB`。如果业务方明天突然灌进来 `18 TiB` 原始日志，根本等不到触发 Cinder 账面超分上限，整座 Ceph 池就会先一步爆满锁死。
+
+最后，我把 Cinder 与 Ceph RBD 双层账本最常见的五类联合故障现象、双方排查观测点及高频根因收拢成了一张速查表，方便你在值班时按层对齐时间轴快速破案。
+
+| 典型故障现象 | Cinder 控制面检查点 | Ceph 数据面检查点 | 高频真实根因 |
 | :--- | :--- | :--- | :--- |
-| 改型（retype） | 修改卷的类型 | 视新类型而定 | 只改 QoS/元数据时不搬数据；换后端时等同迁移 |
-| 迁移（migration） | 显式发起迁移 | 必然搬数据 | 后端下线、容量再平衡 |
+| 新建卷长期缓慢 | `cinder-volume` 日志、镜像卷缓存是否命中 | `ceph health detail`、OSD 写入延迟与慢盘 | 首次拉镜像未命中缓存并触发格式转换，或集群存在慢 OSD |
+| 卷显示 `in-use` 但虚机内看不到盘 | `connection_info`、Nova 计算节点 `libvirt` 日志 | `ceph auth` 权限与客户端连接报错 | 计算节点 `virsh secret` 缺失或失效、`client.cinder` 池权限不足 |
+| 卷删除后池空间不下降 | 数据库是否仍残留该卷对应的 `snapshot` | `rbd du <pool>`、`rbd children` | 快照或分层克隆链依然冻结着旧 4 MiB 数据对象 |
+| 业务读取延迟突然放大 | 近期派生量与 `rbd_max_clone_depth` 阈值 | `rbd info` 克隆层级深度与 OSD 延迟指标 | 克隆链过深引起穿透读放大，或后台回填恢复抢占业务 IO |
+| 容量告警但 Cinder 账面仍有富余 | `cinder get-pools --detail`、`max_over_subscription_ratio` | `ceph df` 物理池真实已用率 | 超分比过高且业务真实写入兑现超预期，或 `cinder-volume` 心跳停滞导致旧账 |
 
-发起迁移后，cinder-volume 把卷的数据从源后端实打实拷贝到目标后端，完成后切换元数据指向、清理源端数据。改型则更广一些——如果新类型只是改了 extra specs 而不需要换后端，改型只是元数据操作；如果新类型指向另一个后端，就退化成一次迁移。
+除了上面表格里的症状对应，在真实排障里还有一个极易提升破案速度的习惯：一定要把 Cinder 日志与 Ceph OSD 日志的时间轴对齐起来看。业务报告「14:30 数据库卷 IO 卡死 20 秒」时，Cinder 控制面在 14:30 往往风平浪静（因为它根本不在数据路径上），真正记录着 `slow ops` 或 OSD 心跳抖动的，是同一时刻 Ceph 集群里的日志；而当 Ceph 反向报警「某个客户端持续异常刷写」时，你又能顺着 `rbd status` 里的 watcher IP 和 Cinder 的 `attachments` 表迅速定位到具体是哪台计算节点上的哪一台虚拟机实例（有关业务 IO 与恢复流量竞争的深潜分析，也可以延伸阅读 [[中间件/Ceph/15 业务 IO 与恢复流量的资源竞争|业务 IO 与恢复流量的资源竞争]]）。
 
-迁移的边界条件必须说清楚：迁移通常要求卷处于 detached 状态，挂载中的卷迁移只有部分驱动支持且行为各异，生产操作一律先卸载再迁移。数据拷贝的耗时与卷的大小成正比——1 TB 的卷在万兆网络上搬家也要以十分钟计，期间源卷不可用。所以迁移是**计划内变更**，不是故障应急手段：把"某后端要下线"的迁移排进变更窗口、提前通知租户、逐批执行，才是这套机制的正确用法。指望故障发生时再用迁移救数据，不如把功夫花在 5.2 节的备份体系上。
+在日常巡检脚本里，把 `openstack volume service list`、`openstack volume list --status error`、`cinder get-pools --detail` 这三条 Cinder 命令，与 `ceph df`、`ceph health detail`、`rbd du` 这三条 Ceph 命令绑在一起定时跑完存档，两层账本一旦出现偏差，在演变成线上事故之前就会提前在你的趋势图上亮起黄灯。
 
----
+## 总结
 
-## 第 6 章 运维视角——卡住的卷、容量与联动排障
+在今天这篇文章中，我为你详细讲解了 OpenStack 块存储服务 Cinder 的核心架构、卷生命周期流转机制，以及 Ceph RBD 生产后端的对接与排障实践。
 
-### 6.1 卷状态卡住的处置：先诊断，再动手术
+回顾整条推演主线，我们先从本地临时盘在迁移、单机可靠性与生命周期上的三重死结出发，还原了 `nova-volume` 独立成为 Cinder 的必然性，并用四个问题确立了块存储与本地 NVMe 的合理分工；接着拆解了 `cinder-api`、`cinder-scheduler`、`cinder-volume`（含 `tooz` Active-Active 多活机制）和 `cinder-backup` 四大组件，以及充当译码契约的 `volume type`；随后沿着 `attach` 时序图与 libvirt XML，揭示了 Cinder 只做撮合记账、QEMU/`librbd` 直连 Ceph OSD 读写 4 MiB 对象的解耦真相，并讲透了 COW 分层克隆、镜像卷缓存、`rbd_max_clone_depth` 拍平、iSCSI 与 RBD 的 `os-brick` 差异，以及在线扩容只能扩不能缩的边界。
 
-块存储运维最高频的工单不是数据丢失，而是**卷卡在中间态**：detaching 卡住、attaching 卡住、deleting 卡住。卡住的机理在 3.2 节已经铺好——状态机的每一步都依赖多方确认，任何一方失联（nova-compute 挂了、消息队列丢了消息、后端超时），卷就停在中间态等一个永远不会来的确认。
-
-处置的纪律是先诊断根因，再决定动哪把手术刀。第一步永远是查日志定位卡点：cinder-volume 的日志里有没有后端超时？nova-compute 的日志里有没有设备断开失败？根因是"计算节点失联导致 detach 无法完成"，还是"后端繁忙导致操作超时"？诊断的观测点按顺序过一遍：
-
-1. 卷的当前状态与 attachment 记录（`openstack volume show`）——确认卡在哪个状态、挂载关系指向哪个实例与计算节点
-2. cinder-volume 日志——后端操作是否报错、超时，任务是否还在重试
-3. **目标计算节点的可达性**——节点活着吗？nova-compute 服务正常吗？
-4. **后端侧的实物状态**——Ceph 场景看卷对象是否还在、有无残留的 watcher；iSCSI 场景看 session 是否还在
-
-诊断清楚后，手术刀有两把：**reset-state** 把卷的状态强制改写（`openstack volume set --state available <卷>`），适用于"实际操作其实已完成、只是状态没更新"的场景；**force-detach**（`cinder force-detach`）强制清除挂载关系，适用于"实例侧已失联、挂载关系成为僵尸"的场景。两把刀的适用边界必须分清：reset-state 只改账本不动实物，用它掩盖"实物操作没完成"的问题，会留下后端上的半成品与账实不符；force-detach 清掉挂载关系后，如果计算节点其实还活着且持有设备映射，就会出现**两个消费者认领同一块卷**的危局——数据损坏的前奏。所以笔者的建议是把顺序固定为：先修根因（恢复失联的节点、等后端恢复），根因不可修或已确认操作实际完成，才动 reset-state；force-detach 只在确认实例侧已放手（节点已下线、实例已删除）后使用。
-
-> [!warning] 强制操作的共同陷阱
-> reset-state 与 force-detach 都只改 Cinder 的账本，不验证后端与计算节点的实物状态。强制操作之后务必人工核对两端：后端上卷对象是否残留半成品、计算节点上设备映射是否真的断开。强制手段是"确认现状后的账实对齐"，不是"跳过验证的捷径"——账实不符的卷，是块存储里最危险的东西，因为它看起来正常，用起来才爆炸。
-
-### 6.2 容量管理：后端容量上报与超分
-
-Cinder 的容量账本由 cinder-volume 定期上报：后端的总量、已用量、预留量，scheduler 据此决定新卷的去留。但存储与计算有一个本质不同：块存储可以超分（oversubscription）。Ceph 的精简配置（thin provisioning）意味着一块 1 TB 的卷在写入之前几乎不占实际空间，后端 10 TB 的物理容量可以"承诺"出 20 TB 的逻辑卷——就像航空公司的超售，只要不是所有乘客都到场，航班就能多卖票。
-
-超分的比率是运维手里最锋利也最容易割伤自己的参数。Cinder 的 `reserved_percentage` 为后端预留安全垫，`max_oversubscription_ratio` 声明超分倍率，但真正决定安全的不是这两个数字，而是**写入率与回收率的动态平衡**：租户创建卷后实际写入的比例（Ceph 场景下卷的真实占用）、删除卷后空间的回收速度、快照对回收的阻断——这些才是物理容量耗尽速度的真实变量。超分的危险在于它的失效方式：物理容量耗尽不是优雅降级，而是**写入直接报错**，运行中的数据库卷写不进数据，比实例宕机严重得多。所以容量管理的纪律是：超分比率宁可保守，监控必须盯"物理已用/逻辑已分配"的比例而不是账面剩余，写入增速异常（譬如租户批量灌数据）要有告警。航空公司超售失败还能赔钱改签，存储超售失败赔的是数据。
-
-把容量监控该盯的指标收拢成一张清单，按"谁看、看什么、阈值怎么定"组织：
-
-| 指标 | 数据来源 | 告警含义 | 建议阈值方向 |
-| :--- | :--- | :--- | :--- |
-| 后端物理已用率 | Ceph 集群（池/整体） | 真实容量余量 | 高于 80% 预警，90% 严重 |
-| 逻辑分配/物理容量比 | Cinder 容量上报 | 超分深度 | 按业务写入率定，通常不超过 2-3 |
-| 卷的真实写入率 | 后端对象占用统计 | 精简配置的"兑现速度" | 增速异常即告警，不等容量见底 |
-| 快照冻结空间占比 | rbd du 深度统计 | 回收被阻断的程度 | 持续增长即介入清理 |
-| cinder-volume 上报心跳 | 服务列表 | 容量账本是否失真 | 心跳停滞立即处理（调度依据失效） |
-
-最后一条尤其值得强调：容量账本本身也是需要监控的对象——cinder-volume 停摆后 scheduler 看到的是一份冻结的旧账，它可能继续把新卷调度到一个其实已经满载的后端上。容量管理的第一课，是先确认记账的人还在上班。
-
-### 6.3 与 Ceph 的联动排障：两层账本对不上的时候
-
-Cinder 与 Ceph 的架构分工决定了排障时必须同时看两层账本：Cinder 数据库里的卷状态是一层，Ceph 集群里的实际对象是另一层，排障的多数时间花在核对两层账本是否一致。与 Ceph RBD 篇（[[中间件/Ceph/07 RBD 块存储——快照、克隆与 Kubernetes CSI|Ceph RBD 篇]]）的联动视角在此收拢成一张对照表：
-
-| 症状 | Cinder 层检查 | Ceph 层检查 | 常见根因 |
-| :--- | :--- | :--- | :--- |
-| 卷创建慢 | cinder-volume 日志、镜像缓存命中 | 集群写入延迟、OSD 状态 | 首次从镜像创建未命中缓存、集群慢盘 |
-| 卷挂载失败 | connection_info 是否下发、Nova 凭据 | 客户端认证、池权限 | libvirt secret 失效、keyring 权限不足 |
-| 卷删除后空间不回收 | 是否有快照挂在该卷上 | 池的实际占用与对象数 | 快照冻结旧块、EC 池的碎片 |
-| 读取延迟突增 | 克隆深度、近期克隆量 | 穿透读放大、OSD 延迟指标 | 克隆链过深、慢 OSD 拖住读路径 |
-| 容量告警但账面有富余 | 超分比率、reserved 配置 | 物理占用与逻辑分配的比例 | 超分过度、写入率超预期 |
-
-联动排障的总原则与 Neutron 章节的分层法同构：先确认症状在哪一层，再决定查哪一层的观测点。卷的状态对但数据不对，问题在 Ceph 层；卷的状态本身不对，问题在 Cinder 层；两层都看不出异常但用户报障，回头检查症状的边界（是不是只有某个池的卷有问题、是不是只有某类实例有问题）。另外要留意一个 Ceph 特有的观测点：`rbd du` 能看到卷与克隆的真实占用与共享关系，是核对"账面 1 TB、实际占 200 GB"这类问题的第一工具。
-
-再补一条联动排障的实战经验：Cinder 的日志与 Ceph 的日志要对着看，时间轴要对齐。用户报"卷写入卡顿发生在 14:30"，Cinder 层的日志在这个时间点往往一片安静（数据路径不经过 Cinder），而 Ceph 侧的 OSD 日志里可能躺着同一时刻的慢请求与心跳抖动记录。反过来，Ceph 集群报告"某客户端 IO 异常"时，要能反查到是哪个计算节点的哪个实例——这条对应关系藏在 Cinder 数据库的 attachment 记录与 Nova 的挂载信息里。跨系统的排障能力，本质是把两个系统的日志与账本用时间轴和资源标识缝合起来的能力，这份缝合的功夫平时不做，故障时就要用双倍的时间补课。
-
-联动巡检的命令清单收拢如下，建议纳入日常巡检脚本：
-
-| 命令 | 层 | 看什么 | 异常信号 |
-| :--- | :--- | :--- | :--- |
-| openstack volume service list | Cinder | 各 cinder-volume 状态 | down、心跳停滞 |
-| openstack volume list --status error | Cinder | 失败卷 | error 态卷长期滞留 |
-| cinder get-pools --detail | Cinder | 各后端容量上报 | 账面数字停滞不更新 |
-| ceph df | Ceph | 池的真实占用 | 物理占用逼近阈值 |
-| ceph health detail | Ceph | 集群健康度 | OSD 抖动、慢请求告警 |
-| rbd du <pool> | Ceph | 卷与快照的真实占用 | 快照冻结空间持续增长 |
-
-### 6.4 常见误区与小结
-
-误区一：把快照当备份。 快照与源卷同生共死于一个后端，后端故障时一起消失；长期保留与灾后重建必须走 backup 通道，两者的组合策略见 5.2 节。
-
-误区二：用 reset-state 解决一切卡卷。 reset-state 只改状态不改实物，操作前的根因诊断与操作后的账实核对不可省略，否则制造出比卡卷更危险的账实不符。
-
-误区三：把超分比率当性能参数调。 超分是容量承诺不是性能配置，调高它不会让卷变快，只会让容量耗尽来得更突然；性能问题去查 QoS、克隆深度与 Ceph 集群本身。
-
-误区四：认为卷的性能由 Cinder 决定。 Cinder 是管理与编排层，卷的延迟与吞吐由后端（Ceph 集群的健康度、网络、介质）与接入路径（os-brick 的连接方式）决定——Cinder 层的优化空间只有调度与 QoS，数据路径的性能问题去后端找。
-
-误区五：多后端一上来就铺满。 每个后端都是一套独立的运维对象，先把主力后端（通常是 Ceph）的容量、监控、故障演练做扎实，再考虑扩展后端种类——存储架构的演进同样适用"先纵深后横宽"的原则。
-
-误区六：把"API 返回成功"当成"数据已就位"。 消息队列的异步模型让请求受理与实际执行之间存在时间差，判断事实的唯一依据是卷的状态字段与后端的实物，而不是命令行的退出码——这条心智模型贯穿本章所有排障场景。
-
-行文至此可以收束了。回望 Cinder 的架构，没有一处是凭空而来：从 Nova 拆出独立服务，是为了让数据与实例解耦；卷类型与 `volume_backend_name` 的抽象，是为了让租户需求与存储实现各说各话；COW 快照与分层克隆，是为了让"数据的复制"从拷贝字节的苦力活变成元数据的轻动作；快照与备份的双轨制，是为了在同一套系统里同时满足"快"与"远"两种矛盾的保护诉求。Cinder 把块存储的复杂性收进了服务边界之内，而把"数据放在哪、怎么保护"的选择权，以卷类型与策略的形式交还给了你——这套"服务管机制、人管策略"的分工，正是云平台与传统存储管理的分水岭。下一篇我们转向数据的另一个形态：Glance 如何把镜像从一份文件变成一条可治理的流水线。
-
----
+而在生产实战与排障章节里，我们落到了 `pool` 级最小权限与 `virsh secret` 下发、优先用 `--consumer front-end` 落地 QEMU `<iotune>` 限速、快照与备份双轨保护、动用 `reset-state`/`force-detach` 前必查 `rbd status` watcher 的安全门、`cinder get-pools --detail` 对照 `ceph df` 的超分真相，以及双层账本联合排查表。归根结底，Cinder 的优雅之处在于「服务管机制与契约，后端管可靠与性能，人管保护策略与变更时机」。而在下一篇文章中，我们将顺着「虚拟机到底是从哪份出厂模板启动起来的」这个问题往前追一步，深入拆解 [[云原生/OpenStack/09 Glance 镜像服务——镜像流水线与制作实战|09 Glance 镜像服务]] 的状态机、存储后端以及云镜像制作与 `cloud-init` 的完整流水线。
 
 ## 参考资料
 
-1. OpenStack 官方文档——Cinder 架构与块存储指南：https://docs.openstack.org/cinder/
-2. OpenStack 官方文档——Cinder 调度器与容量过滤：https://docs.openstack.org/cinder/latest/admin/schedulers.html
-3. Ceph 官方文档——RBD 与 Cinder 对接（用户与权限配置）：https://docs.ceph.com/en/latest/rbd/rbd-openstack/
-4. OpenStack 官方文档——os-brick 存储连接库：https://docs.openstack.org/os-brick/
-5. Folsom 版本发布说明（Cinder 与 Quantum 拆分，2012）：OpenStack 基金会版本公告
-6. CERN OpenStack 与 Ceph 生产部署的技术分享（2013 年前后，PB 级规模验证）：CERN IT 部门公开演讲与博客
-7. 相关篇章：[[云原生/OpenStack/04 Nova 架构与调度——API、Scheduler 与资源模型|04 Nova 架构与调度]] · [[云原生/OpenStack/05 实例生命周期与迁移实战|05 实例生命周期与迁移实战]] · [[云原生/OpenStack/02 控制面三件套——MariaDB、RabbitMQ 与 Keystone|02 控制面三件套]] · [[中间件/Ceph/07 RBD 块存储——快照、克隆与 Kubernetes CSI|Ceph RBD 篇]]
-
----
-
-> [!note] 思考题
-> 1. 一个部署里同时有 Ceph HDD 池与 Ceph SSD 池两个后端，某租户要求"数据库盘必须落 SSD 且限速 200 MB/s"。请从卷类型、extra specs、QoS consumer 的选择三个层面设计完整方案，并说明：如果 SSD 池的物理容量只剩 10% 而超分比率为 2.0，scheduler 会不会拒绝创建？容量告警应该在哪个层面（Cinder 还是 Ceph）配置，为什么？
-> 2. 一块 2 TB 的 Ceph 卷在 detach 时卡在 detaching 状态，cinder-volume 日志显示后端操作正常完成，但 nova-compute 所在计算节点已失联重启。请给出处置顺序：什么时候用 force-detach、什么时候必须先恢复节点，如果跳过诊断直接 force-detach，最坏会发生什么？
-> 3. 某环境只做了每日一次的 cinder-backup（增量，保留 30 天），没有快照策略。某天租户在升级数据库前想获得"秒级回滚"能力，运维建议加快照。请分析：快照与现有备份体系如何分工而不重复投入？快照链对 Ceph 池容量的隐性影响如何监控？如果租户的卷本身是从镜像克隆出来的（已有父镜像），再打快照派生新卷，克隆链会变成什么形态，该配置 `rbd_max_clone_depth` 时要注意什么？
+1. OpenStack Documentation, *Cinder Block Storage Architecture & Scheduler Guide*: https://docs.openstack.org/cinder/latest/admin/schedulers.html
+2. Ceph Documentation, *Block Devices and OpenStack (RBD Integration & Least Privilege)*: https://docs.ceph.com/en/latest/rbd/rbd-openstack/
+3. OpenStack Documentation, *os-brick Initiator & Connector Library*: https://docs.openstack.org/os-brick/latest/
+4. OpenStack Documentation, *Cinder QoS Specs & Driver Support Matrix*: https://docs.openstack.org/cinder/latest/admin/basic-volume-qos.html
+5. OpenStack Documentation, *Cinder Image-Volume Cache*: https://docs.openstack.org/cinder/latest/admin/image-volume-cache.html
+6. Ceph Documentation, *RBD Layering, Snapshots & QoS Options*: https://docs.ceph.com/en/latest/rbd/rbd-snapshot/
+7. 站内关联专栏：[[中间件/Ceph/00 专栏导览|Ceph 专栏]] · [[中间件/Ceph/07 RBD 块存储——快照、克隆与 Kubernetes CSI|Ceph RBD 块存储]] · [[中间件/Ceph/16 RBD 快照、克隆、备份及恢复验证|RBD 快照、克隆、备份及恢复验证]] · [[云原生/OpenStack/04 Nova 架构与调度——API、Scheduler 与资源模型|04 Nova 架构与调度]]

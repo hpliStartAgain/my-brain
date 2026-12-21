@@ -400,7 +400,7 @@ func gracefulShutdown(ctx context.Context, srv *http.Server, reg *ConnectionRegi
 
 ### 7.1 Pod 终止的物理过程
 
-在 [[云原生/Kubernetes/Kubernetes架构深度剖析/00 专栏导览|Kubernetes]] 中，一个 Pod 被终止的过程并不是简单的"发个 SIGTERM 然后结束"。kubelet 在执行 Pod 终止时，走的是这样一条链路：
+在 [[云原生/Kubernetes核心原理与架构/00 专栏导览|Kubernetes]] 中，一个 Pod 被终止的过程并不是简单的"发个 SIGTERM 然后结束"。kubelet 在执行 Pod 终止时，走的是这样一条链路：
 
 Step 1. kubelet 开始终止 Pod，记录起始时间。
 

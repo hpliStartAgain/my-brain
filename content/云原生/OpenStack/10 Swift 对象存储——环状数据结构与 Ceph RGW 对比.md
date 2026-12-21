@@ -1,504 +1,559 @@
 ---
 title: "10 Swift 对象存储——环状数据结构与 Ceph RGW 对比"
-date: 2026-09-04
-tags: [OpenStack, 对象存储, 分布式存储, Ceph]
-keywords: [Swift]
-aliases: []
+date: 2026-12-16
+tags: [OpenStack, 云原生, 分布式系统, 存储引擎, 软件架构]
+keywords: [Swift, Ring, 一致性哈希, 最终一致性, CRUSH, Ceph RGW, DLO, SLO, Quorum]
+aliases: [Swift对象存储, OpenStack Swift, Swift Ring]
 ---
 
 # 10 Swift 对象存储——环状数据结构与 Ceph RGW 对比
 
 **摘要：**
 
-在 OpenStack 的大家庭里，Swift 是一个特殊的存在：它比 OpenStack 这个名字本身还要老——2010 年 Rackspace 开源的 Cloud Files 代码与 NASA 的 Nebula 计算平台合并，才有了 OpenStack，而 Swift 正是前者的直系血统。本文从这段"半个出身"讲起，梳理 Swift 作为最终一致性对象存储的设计哲学，拆解 proxy-server 与 account/container/object 三层服务的架构分工，然后用全文最大的篇幅剖析 Swift 的心脏——环状数据结构（Ring）：一致性哈希如何演进为带分区层的 Ring、副本如何按 zone 隔离放置、Ring 如何构建与再平衡，以及它与 Ceph CRUSH 算法的同与不同。随后落到数据一致性与四个后台进程，最后切换到运维与选型视角，给出 Swift 与 Ceph RGW 的逐项对比。读完你应当能回答两个问题：Swift 为什么要在一致性哈希环和磁盘之间额外加一层分区，以及当你的场景需要对象存储时，Swift 与 Ceph RGW 之间该如何取舍。
+刚刚在上一篇弄明白 Glance 如何通过镜像流水线把系统盘分发到计算节点之后，我们把视角移向 OpenStack 家族里出身最特殊的一位成员：Swift 对象存储。本文先从 2008 年 Rackspace 的 Cloud Files 讲起，说明为什么这套比 OpenStack 本身还要早两年的系统能够脱离 Keystone、MariaDB 和 RabbitMQ 独立运行，并选择最终一致性而非强一致性路线。随后我们拆开「一横三纵」的全对称架构，顺着 `proxy-server` 中间件管道、SQLite 元数据层、普通文件加扩展属性的存储布局以及 `N=3, W=2` 写入仲裁时序，一步步还原一次对象请求的真实路径，并对比 DLO 与 SLO 两种大对象方案的边界。接着文章用核心篇幅扒开 Swift 的心脏——Ring 环状数据结构，从哈希取模失效推演到带固定 `partition` 分区层的一致性哈希，拆解 `part_power` 与 `part_shift` 位移查找算法、四级故障域分散权衡、`swift-ring-builder` 实操以及它与 Ceph CRUSH 的差异。最后我们深入量化 `auditor`、`replicator`、`updater` 三类反熵后台进程的 I/O 与网络开销，结合 `swift-recon` 与 `swift-dispersion-report` 剖析线上故障，并围绕一致性语义、小对象写放大与统一存储运维成本，算清 `5 TB/天` 归档容量账与 Swift、Ceph RGW 的选型分水岭。
 
----
+## 从比 OpenStack 还老的 Cloud Files 说起：对象存储为什么选择最终一致性
 
-## 第 1 章 比 OpenStack 还老的项目——Swift 的出身与定位
+今天我和你分享的主题是：OpenStack Swift 对象存储的架构原理、环状数据结构 Ring，以及它与 Ceph RGW 之间的技术分野。
 
-### 1.1 Cloud Files：OpenStack 的另一半血统
+在前面两篇文章中，我先后为你讲解了 [[云原生/OpenStack/08 Cinder 块存储——卷生命周期与 Ceph RBD 后端|Cinder 块存储]] 如何把 Ceph RBD 卷挂载给虚拟机，以及 [[云原生/OpenStack/09 Glance 镜像服务——镜像流水线与制作实战|Glance 镜像服务]] 如何组织镜像格式转换与分发。
 
-讲 Swift 的历史，得先把时间拨到 OpenStack 诞生之前。2008 年前后，Rackspace 作为老牌托管服务商，正被 AWS 压得喘不过气——S3 已经证明了对象存储（Object Storage）是一门能独立成生意的技术，Rackspace 便自研了一套对象存储服务对外提供，这就是 Cloud Files。这套系统在 Rackspace 内部跑了两年，扛住了真实公有云的流量考验。2010 年 7 月，Rackspace 把 Cloud Files 的核心代码开源；几乎同时，NASA 把它的 Nebula 计算平台代码也开源了出来。两拨人一拍即合，计算部分与存储部分合并成一个共同项目，取名为 OpenStack——Compute 来自 NASA，Object Storage 来自 Rackspace，这就是"联姻"的另一半血统。同年 10 月的 Austin 版本，Swift 与 Nova 一起构成了 OpenStack 最初的两块基石，比 Keystone、Glance 这些后来者都要年长。
+接下来我们要面对的，是 OpenStack 最初三大存储域里的最后一个拼图——对象存储 Swift。
 
-这段出身解释了 Swift 的许多"性格"。其一，它是 OpenStack 里少数不依赖其他核心服务也能独立运行的项目——Swift 对 Keystone、MariaDB、RabbitMQ 都没有硬依赖，鉴权可以走临时中间件（tempauth），元数据自持，这套独立性是它作为第一个项目的遗产：它诞生时，OpenStack 还不存在。其二，它是用 Python 写的，代码风格与 Nova 一脉相承，读源码的门槛比 Ceph 这样的 C++ 巨兽低得多。其三，它在 Rackspace 内部经历了真实生产环境的淬炼才开源，这一点与许多"先开源后找场景"的项目不同——Swift 的每个设计决策背后，几乎都对应着一个运维踩过的坑。
+不过，要真正看懂 Swift 的设计脾气，我们不能直接从配置文件和命令行切入，而是得先把时间拨回到 OpenStack 诞生之前。
 
-把这段早期历史压缩成一张时间线，几个关键节点一目了然：
+2008 年前后，AWS S3 已经证明了对象存储（Object Storage）可以作为一项独立的云计算基础设施跑通商业模式，而当时的托管服务商 Rackspace 正面临激烈的竞争压力，于是自研了一套名叫 Cloud Files 的对象存储系统并投入公有云运行。
 
-| 年份 | 事件 | 意义 |
-| :--- | :--- | :--- |
-| 2008 前后 | Rackspace 研发并上线 Cloud Files | Swift 的商业前身，真实公有云负载淬炼 |
-| 2010 年 7 月 | Rackspace 开源 Swift 代码 | 与 NASA Nebula 合并的前置条件 |
-| 2010 年 10 月 | OpenStack 首个版本 Austin 发布 | Swift 与 Nova 并列为最初两大组件 |
-| 2011-2013 年 | 集群化能力持续增强（region 引入等） | 从单一机房走向地理分布式部署 |
-| 2014 年之后 | Ceph 生态崛起，Swift 转入稳定维护 | 定位从"标配"退为"特定场景优选" |
+到了 2010 年 7 月，Rackspace 把 Cloud Files 的核心代码正式开源，几乎在同一时间，NASA 也开源了自己的 Nebula 计算平台，双方在同年 10 月发布的 Austin 版本里把两套系统合二为一，计算部分演变成了 Nova，对象存储部分则演变成了 Swift——这就是我在 [[云原生/OpenStack/01 OpenStack 全景——从 NASA 与 Rackspace 的联姻到开源云操作系统|OpenStack 全景]] 里提到过的那场「联姻」。
 
-不过年长也带来了包袱。Swift 的社区热度在 2014 年之后逐渐让位于 Ceph：Ceph 凭借统一存储（块、文件、对象三合一）的故事赢得了更多部署，OpenStack 的块存储后端几乎默认绑定了 Ceph RBD（详见 [[云原生/OpenStack/08 Cinder 块存储——卷生命周期与 Ceph RBD 后端|08 Cinder 块存储]]），而 Swift 始终坚守对象存储这一亩三分地。今天再看，Swift 并没有死——Rackspace、OVH 等大型公有云仍在生产环境运行它，社区也维持着稳定的发布节奏——但它已经从"OpenStack 的标配"退化为"特定场景下的优选"，这个定位变化，正是本章末尾与第 5 章选型讨论的伏笔。
+换句话说，**Swift 诞生的时候 OpenStack 这个项目甚至还不存在，它是比 Keystone、Glance 和 Neutron 都要年长的一块基石。**
 
-### 1.2 对象存储的设计哲学——为什么是最终一致性
+这段「半路合并」的身世直接塑就了 Swift 与其他 OpenStack 组件截然不同的性格特征。
 
-要理解 Swift 的架构取向，先要理解对象存储与块存储、文件存储的本质区别。块存储（譬如 Cinder 提供的卷）面对的是"一块裸磁盘"，语义由上层的文件系统补全；文件存储面对的是目录树；而对象存储面对的是一个扁平的命名空间——桶（bucket/container）里直接放对象，每个对象是"数据 + 元数据"的原子单元，通过 REST API 以 HTTP 方法访问。没有目录层级、没有随机读写、没有文件锁，对象一旦写入就是不可变的（immutable），更新只能整体替换。这个"贫瘠"的语义恰恰是它规模化的本钱：不可变意味着无需处理并发修改的冲突，扁平命名意味着元数据可以完全水平拆分，REST over HTTP 意味着任何语言任何平台都能直接访问。
+最直观的一点就是它的极度独立性：Swift 对 Keystone、MariaDB 和 RabbitMQ 没有任何强依赖，甚至可以在完全没有其他 OpenStack 组件的机器上单独跑起来，鉴权直接交给内置的 `tempauth` 中间件处理，元数据也由自身持有的 SQLite 数据库管理。
 
-语义贫瘠换来了规模自由，但分布式带来的问题一个也躲不掉：成百上千个存储节点，网络会断、磁盘会坏、机房会停电，写入的数据如何在故障下保持可用与不丢？业界对此有两条路线。一条是强一致性路线——所有副本写成功才算成功，任何时刻任何节点读到的都是最新数据，代价是副本间同步的延迟与故障时的可用性下降；另一条是最终一致性（Eventual Consistency）路线——写入在多数副本落盘即返回成功，剩余副本靠后台异步补齐，期间不同节点可能读到新旧不一的数据，但只要停止写入，所有副本终将收敛到一致。
+此外，Swift 从 Rackspace 的真实公有云流量里摸爬滚打了两年才开源，几乎每一个看似朴素甚至有点「简陋」的机制背后，都对应着当年运维团队实打实踩过的故障坑。
 
-两条路线的分岔处，站着三个必须回答的问题，Swift 对每个问题都给出了明确的取舍：
+当然，年长也伴随着生态迁移的代价：2014 年以后，Ceph 凭借一套集群同时提供块、文件、对象三种接口的统一存储叙事迅速崛起，OpenStack 生产环境的 Cinder 后端几乎默认倒向了 Ceph RBD，Swift 也逐渐从「OpenStack 标配」退居为「特定纯对象存储场景下的优选」，包括 Rackspace 和 OVH 在内的大型托管商依然在生产环境里长期运行它。
 
-1. **写入要等多久？** 强一致等全部副本，最终一致等多数派——Swift 选后者，写入延迟由最快的多数副本决定。
-2. **故障时还能读吗？** 强一致在副本失联时可能拒绝服务，最终一致继续提供可能陈旧的数据——Swift 选后者，可用性优先。
-3. **旧数据谁来修？** 强一致没有这个问题，最终一致必须有后台修复机制——Swift 用 replicator 与 auditor 作答。
+讲清楚出身之后，我们必须回答一个更底层的问题：同样是存数据，为什么对象存储敢把语义裁剪得如此「贫瘠」呢？
 
-Swift 毫不犹豫地选了后者。这个选择同样有出身的烙印：Cloud Files 服务的是公有云上的静态内容——图片、备份、日志归档、视频分片，这类写入模式的共同特点是一次写入、多次读取、极少修改。对静态内容而言，读到几秒前的旧版本通常无害（CDN 回源的场景甚至完全无感），而为了这点无害的窗口期付出强一致性的可用性代价，在 Rackspace 的账本上不划算。于是 Swift 的整个架构都围绕"先保证可用与持久，再让一致性异步收敛"展开：写入走多数派仲裁，副本同步交给后台进程，冲突解决靠时间戳比新旧。这个取向与同年发表的 Amazon Dynamo 论文（2007，SOSP）不谋而合——Dynamo 用最终一致性支撑购物车的可用性，Swift 用它支撑对象存储的规模，两条独立的演化线在同一个设计空间里落到了同一个点上，这本身就是对"这类负载就该这么设计"的最好佐证。
+你可以把三类存储的接口抽象放在一起对照一下：块存储面对的是一块可随机读写的裸盘，文件系统由上层操作系统补全；文件存储面对的是层级化的目录树、POSIX 文件锁和原地修改；而对象存储面对的只有一个扁平的命名空间——容器（container，对应 S3 里的 bucket）下面直接放着对象（object），每个对象由二进制数据与一组元数据组成，全部操作都通过 HTTP REST API 完成。
 
-> [!info] 一句话区分两条路线
-> 强一致性问的是"任何时刻读到的都是最新的吗"，最终一致性问的是"数据最终会不会不丢不少"。静态对象存储的答案通常是后者就够了——但你要清楚自己放弃了什么：如果你的业务依赖"写完立刻读、必须读到最新"（譬如配置分发、元数据服务），Swift 的语义边界就需要额外设计来兜底。
+这里没有目录树，没有文件句柄，也没有字节级随机覆盖写，对象一旦写入就是不可变的（immutable），想要修改内容只能整体上传新对象替换旧版本。
 
-### 1.3 Swift 与 Ceph RGW 的定位差异总览
+恰恰是这种克制的语义，换来了近乎无限的水平扩展自由：因为不存在原地并发修改，存储层不需要跨节点维护分布式文件锁；因为命名空间扁平，元数据可以按账号和容器边界彻底水平打散；因为协议是无状态的 HTTP，任何语言的客户端都能直接接入。
 
-既然要谈最终对比，先把两者的定位差异摆在明面上。Ceph RGW（RADOS Gateway）并不是一个独立的存储系统，而是架在 RADOS 之上的一层协议网关：RADOS 负责把对象可靠地存进集群（靠 CRUSH 算法做数据分布，靠强一致的多副本或纠删码保持久），RGW 则把 S3 与 Swift 两种 API 翻译成对 RADOS 的读写。而 Swift 是一个自成一体的对象存储系统——从 API 到数据分布到副本管理，全部自己实现，不依赖任何底层存储引擎。
+不过，分布式存储最躲不开的那道选择题依然摆在面前：当集群里有上百台机器、上千块磁盘，网络会分区、磁盘会损坏、机柜会断电时，一次写入请求究竟该等多久，以及故障期间还要不要继续对外读写？
 
-这个差异决定了两者几乎在所有维度上的分野：一致性模型上，Swift 是最终一致，Ceph 是强一致；数据分布上，Swift 用自己的一致性哈希 Ring，Ceph 用 CRUSH；运维形态上，Swift 只管对象存储这一件事，Ceph 一套集群同时供 RBD 块设备、CephFS 文件系统与 RGW 对象网关使用。谁优谁劣？这个问题在社区里吵了十年，答案是"看场景"——第 5 章会逐项拆解。眼下你只需要记住一个类比：Swift 是一家专营对象存储的精品店，Ceph 是一家什么都卖的仓储超市，RGW 是超市里的对象存储柜台。精品店在它的领域里更深、更专，超市赢在一次采购覆盖三类需求——后面所有的技术差异，几乎都是这个定位差异的投影。
+工业界在这里劈出了两条截然不同的路线：一条是强一致性（Strong Consistency），写入必须等全部副本确认落盘才返回成功，任何时刻读到的都是最新数据，代价是长尾延迟变高，而且在副本失联或网络分区时可能拒绝写入；另一条是最终一致性（Eventual Consistency），写入只要在多数副本落盘就立刻返回成功，少数派的缺口由后台异步进程补齐，期间不同节点可能短暂读到新旧不一的副本，但只要停止写入，全部副本最终会收敛到一致状态。
 
----
+Swift 毫不犹豫地站在了最终一致性这一边，并且和 2007 年 Amazon 在 SOSP 发表的 Dynamo 论文落在了同一个设计象限里。
 
-## 第 2 章 Swift 的架构——proxy 与三层存储服务
+原因其实很简单：Cloud Files 服务的典型负载是图片、视频分片、数据库备份和日志归档，它们绝大多数都满足「一次写入、多次读取、极少修改」的规律，如果为了避免几秒钟内读到旧版本的极小概率窗口而牺牲整个集群的写入延迟与分区可用性，在公有云的工程账本上显然划不来。
 
-### 2.1 组件全景：一横三纵
+> [!info] 备注：区分强一致性与最终一致性的设计提问
+> 强一致性回答的问题是「任何时刻任何节点读到的都是最新版本吗」，而最终一致性回答的问题是「即使发生节点或磁盘故障，写入的数据最终会不会不丢不少」。如果你的业务依赖写入后立刻跨进程强一致读取（例如分布式锁、元数据配置中心或高频账本），Swift 并不适合直接充当它的底层存储契约。
 
-Swift 的组件结构在 OpenStack 各服务里算得上清爽：对外只有一个入口 proxy-server，对内是 account、container、object 三层存储服务，每层都由"REST 服务 + 若干后台进程"构成。先看全景：
+理解了这条哲学，我们也就提前拿到了区分 Swift 与 Ceph RGW 的总钥匙。
+
+Ceph RGW（RADOS Gateway）并不是一套独立自足的存储引擎，而是架设在强一致对象底层 RADOS 之上的一层协议翻译网关，数据分布靠 CRUSH 算法实时算出来，持久化靠多副本或纠删码强一致提交；而 Swift 从对外 HTTP 入口、数据定位查找表到磁盘上的文件布局全部自成一体，不依赖任何外部存储底座。
+
+如果打一个通俗的比方，Swift 更像一家只卖对象存储的精品专营店，柜台少、流程透明、故障边界一眼看穿；而 Ceph 则像一家同时供应块设备、文件和对象的大卖场，RGW 只是其中负责翻译 S3 和 Swift 协议的对象柜台，赢在一套底座通吃三类需求。
+
+记住这个定位差异，接下来我们就可以一层层拆开 Swift 的内部结构了。
+
+## 一横三纵的组件骨架：proxy-server、SQLite 元数据层与写入仲裁时序
+
+刚接触 Swift 的运维工程师，在看它的部署拓扑时往往会产生一种「不太习惯」的直觉，因为它和 Neutron、Nova 这样的典型 OpenStack 组件长得完全不一样。
+
+在 Neutron 或 Nova 里，我们习惯把机器拆成控制节点和计算节点：控制节点跑 API、调度器和数据库，计算节点跑执行具体动作的 Agent。
+
+可是在 Swift 的世界里，**不存在控制面节点和存储节点的分工，所有存储节点在架构上都是完全对称的。**
+
+每一台存储节点上都同时运行着 `account-server`、`container-server` 和 `object-server` 三层存储服务，以及对应的后台修复进程，任何一台节点都不比别的节点更「特殊」，因为整座集群唯一的定位依据——Ring 文件——是离线生成后静态分发到每台机器本地内存里的，根本不需要一个中心化的协调者常驻在线。
+
+而横在这排对称存储节点前面、唯一对外暴露 HTTP 入口的组件，就是无状态的 `proxy-server`。我把 Swift 这套「一横三纵」的组件结构画成了下面这张图，你可以顺着请求流向看清每一层的职责边界。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
-graph TB
-    CLIENT["客户端<br/>（REST API over HTTP）"] --> PROXY["proxy-server<br/>（无状态路由 + 仲裁）"]
+flowchart TD
+    CLIENT["客户端<br/>（REST API over HTTP）"] --> PROXY["proxy-server<br/>（无状态路由、鉴权管道与 Quorum 仲裁）"]
+    MEMC[("Memcached<br/>（Token 与 Container 存在性缓存）")] <--> PROXY
 
-    subgraph "存储节点（每台都跑全量服务）"
-        PROXY -->|"定位 account"| ACC["account-server<br/>（SQLite：容器列表）"]
-        PROXY -->|"定位 container"| CON["container-server<br/>（SQLite：对象列表）"]
-        PROXY -->|"读写对象"| OBJ["object-server<br/>（文件系统上的对象文件）"]
-        ACC --- RING1["account.ring"]
-        CON --- RING2["container.ring"]
-        OBJ --- RING3["object.ring"]
+    subgraph NODES["全对称存储节点集群（每台节点运行三层服务与后台进程）"]
+        PROXY -->|"1. 校验账号"| ACC["account-server<br/>（SQLite 记录容器清单）"]
+        PROXY -->|"2. 校验容器"| CON["container-server<br/>（SQLite 记录对象清单）"]
+        PROXY -->|"3. 读写对象"| OBJ["object-server<br/>（本地 XFS/ext4 文件 + xattr）"]
+        ACC --- R1["account.ring.gz"]
+        CON --- R2["container.ring.gz"]
+        OBJ --- R3["object.ring.gz"]
     end
 
-    subgraph "后台进程（每层各一套）"
-        REP["replicator<br/>副本同步"]
-        AUD["auditor<br/>完整性巡检"]
-        UPD["updater<br/>异步更新计数"]
-        EXP["expirer<br/>过期删除"]
+    subgraph DAEMONS["后台自愈与异步进程"]
+        REP["replicator<br/>（副本散列比对与同步）"]
+        AUD["auditor<br/>（静默损坏校验与隔离）"]
+        UPD["updater<br/>（跨层统计异步补录）"]
+        EXP["expirer<br/>（过期队列清理）"]
     end
-    REP -.-> OBJ
-    AUD -.-> OBJ
-    UPD -.-> CON
-    EXP -.-> OBJ
 
-    classDef proxy fill:#44475a,stroke:#8be9fd,color:#f8f8f2
-    classDef server fill:#44475a,stroke:#ffb86c,color:#f8f8f2
+    REP -.->|"同步分片"| OBJ
+    REP -.->|"同步 SQLite"| CON
+    AUD -.->|"巡检校验"| OBJ
+    UPD -.->|"补发统计"| CON
+    EXP -.->|"删除到期对象"| OBJ
+
+    classDef entry fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef srv fill:#44475a,stroke:#ffb86c,color:#f8f8f2
     classDef bg fill:#44475a,stroke:#50fa7b,color:#f8f8f2
-    classDef ring fill:#44475a,stroke:#bd93f9,color:#f8f8f2
-    class PROXY proxy
-    class ACC,CON,OBJ server
+    classDef ring fill:#44475a,stroke:#ff79c6,color:#f8f8f2
+
+    class CLIENT,PROXY,MEMC entry
+    class ACC,CON,OBJ srv
     class REP,AUD,UPD,EXP bg
-    class RING1,RING2,RING3 ring
+    class R1,R2,R3 ring
 ```
 
-这张图里有两个与直觉相悖、却贯穿 Swift 全部设计的要点。第一，**存储节点是全对称的**——不存在"控制节点跑 server、存储节点跑 agent"的分工，每一台存储节点上都运行着 account/container/object 三层服务与全部后台进程，任何一台节点与其他节点完全对等。这与 Neutron 那种"server 下发、agent 执行"的主从结构（参见 [[云原生/OpenStack/06 Neutron 架构——ML2、OVS 与网络命名空间|06 Neutron 架构]]）截然不同：Swift 没有控制面与数据面之分，因为它的"控制信息"（Ring 文件）是静态分发的，不需要常驻的协调者。第二，account 与 container 层用的是 SQLite——一个以"嵌入式单机数据库"闻名的引擎，出现在分布式存储的元数据层，乍看像是草台班子，实则是深思熟虑：account/container 的数据量与访问模式（小、读多、按 ID 定位）恰好落在 SQLite 的舒适区，而它们自身的副本同步由 Swift 的 db replicator 负责，不劳数据库自己操心。用最合适的工具做最合适的事，而非追逐"企业级"的名头，这是 Swift 给后来者的一课。
+图 1 Swift 一横三纵的组件骨架与全对称存储节点架构
 
-### 2.2 proxy-server：无状态的路由与仲裁
+如上图所示，客户端发起的所有请求都先进入 `proxy-server`，由它完成三项核心工作：鉴权、定位与仲裁。
 
-proxy-server 是 Swift 唯一对外暴露的组件，客户端的所有请求都由它接住。它做三件事：鉴权（对接 Keystone 或 tempauth 中间件，校验 token）、定位（查 Ring，把"某个 account/container/object"翻译成"某几个存储节点上的某个磁盘"）、仲裁（向多个副本发起读写，按 quorum 规则决定给客户端返回什么）。
+因为 `proxy-server` 本身不持久化任何业务数据，所有 Ring 映射表也只是从磁盘加载进内存缓存，所以它天然适合水平扩展，只要在前面挂一层负载均衡就能按流量线性加减实例，既不会触发任何数据搬迁，单台 `proxy-server` 崩溃也不会伤及存量数据。
 
-proxy-server 是**无状态的**——它不持久化任何业务数据，连 Ring 都只是缓存在内存里（Ring 文件本身静态分发）。这带来两个工程上的好处：其一，proxy 可以水平扩展，前面挂负载均衡即可，扩容不涉及数据搬迁；其二，proxy 挂掉不影响任何存量数据，重启即恢复，故障半径极小。你不妨把 proxy 想象成银行的叫号大厅——它负责核对身份、告诉你去几号窗口、汇总各窗口的回执，但它既不保管钱，也不决定钱放在哪个金库；决定数据在哪的，是 Ring（第 3 章的主角），保管数据的，是三层存储服务。
+如果用现实里的设施来类比，`proxy-server` 就像是银行大厅里的叫号台，它核验你的身份牌、查表告诉你该去哪几个金库窗口办理业务、再把各窗口的回执汇总交给你，但它自己既不保管钞票，也不决定金库怎么建造。
 
-仲裁逻辑是 proxy 里最值得细看的部分，本章先立个框架：写请求时，proxy 按 Ring 找到 N 个副本节点并发写入，收到超过半数的成功响应即向客户端返回成功，少数派的失败由后台的 replicator 补齐；读请求时，proxy 依次尝试候选节点，用元数据（时间戳、内容长度、ETag 校验和）判断读到的数据是否最新，发现陈旧或损坏就换下一个节点。这套"写入多数派、读取带校验"的机制是最终一致性的运行时体现，第 4 章展开。
+需要明确的是，`proxy-server` 的内部实现遵循着 WSGI 中间件管道（Middleware Pipeline）模式，你可以打开典型生产节点上的 `/etc/swift/proxy-server.conf`，看到类似下面这样的管道定义：
 
-proxy 内部还有一个 Neutron 之外的"可插拔"传统值得知道：它的功能由一条中间件管道（middleware pipeline）串成，请求依次穿过鉴权、限速、审计、大对象处理等环节，管道顺序在配置文件里显式声明。常见的环节包括：
+```ini
+[pipeline:main]
+pipeline = catch_errors gatekeeper healthcheck proxy-logging cache container_sync bulk tempurl ratelimit authtoken keystoneauth container-quotas account-quotas slo dlo versioned_writes proxy-logging proxy-server
 
-| 中间件 | 职责 | 备注 |
-| :--- | :--- | :--- |
-| tempauth / keystoneauth | 鉴权与 token 校验 | 独立部署用前者，接入 OpenStack 用后者 |
-| slo / dlo | 大对象 manifest 的解析与拼装 | 2.6 节两种大对象方案的落点 |
-| rate limit | 按账号限速 | 防止单租户打满集群 |
-| catch_errors | 异常兜底 | 保证单个请求的异常不拖垮 worker |
+[app:proxy-server]
+use = egg:swift#proxy
+account_autocreate = true
 
-这个设计与 Neutron 的 ML2、Nova 的 driver 一样，体现了 OpenStack 世代对"可插拔"的集体信仰——区别在于 Swift 的管道是请求级的、顺序敏感的，改管道顺序可能改变语义，这一点在升级配置时要格外留意。
+[filter:cache]
+use = egg:swift#memcache
+memcache_servers = 10.0.0.11:11211,10.0.0.12:11211,10.0.0.13:11211
 
-### 2.3 account/container/object：三层递进的元数据
+[filter:keystoneauth]
+use = egg:swift#keystoneauth
+operator_roles = admin,member
+```
 
-Swift 的命名空间是三层递进的：account（账号）下是 container（容器，对应 S3 的 bucket），container 下是 object（对象）。三层各自对应一套独立的服务与独立的 Ring：
+请留意 `[pipeline:main]` 这一行配置里的先后顺序：HTTP 请求会从左到右依次穿过每个过滤器中间件，最终落到最右侧的 `proxy-server` 核心应用上，而响应则按反方向回传。
 
-| 层次 | 存储形态 | 记录的内容 | Ring 的作用 |
-| :--- | :--- | :--- | :--- |
-| account-server | 每账号一个 SQLite 库 | 账号下的 container 列表与统计 | 定位账号库所在的节点 |
-| container-server | 每 container 一个 SQLite 库 | 容器下的对象列表、元数据与统计 | 定位容器库所在的节点 |
-| object-server | 文件系统上的对象文件 | 对象数据本身 + 扩展属性里的元数据 | 定位对象文件所在的磁盘 |
+可以看到，`proxy-logging` 甚至在开头和末尾出现了两次，这是为了分别记录异常请求与进入下游前的完整访问日志；`catch_errors` 必须放在最外层以拦截未捕获异常并避免单个坏请求拖垮整个 worker；而 `slo`、`dlo`、`versioned_writes` 和 `keystoneauth` 的顺序也高度敏感，如果在升级配置时不小心把 `keystoneauth` 排在了 `tempurl` 前面或者把 `slo` 移到了鉴权之前，就会直接改变请求语义甚至打开越权漏洞。
 
-请求的解析路径因此是一条三级跳：客户端请求 `/v1/AUTH_tenant/container/object`，proxy 先查 object ring 定位对象，再查 container ring 确认容器存在，最后查 account ring 确认账号有效——三层校验都通过，写操作才落地。这里有一个精妙的性能设计：container 的存在性校验结果会被 proxy 缓存（memcached），否则每次对象写入都要串行查两层 SQLite，高频小对象的写入延迟会显著劣化。缓存带来的一致性窗口（容器刚删、缓存未失效时写入会失败）由 proxy 的错误处理兜底，这与 Swift"宁可短暂不一致，不让热路径变慢"的整体取向一脉相承。
+穿过 `proxy-server` 之后，Swift 把命名空间拆成了三层独立的存储服务，每一层都有自己的进程和独立的 Ring 文件：
 
-object-server 的存储形态值得单独一句：每个对象就是文件系统上的一个普通文件，元数据放在文件的扩展属性（xattr）里，文件名由对象路径的 MD5 散列与时间戳构成。没有专用的存储引擎、没有自定义磁盘格式——Swift 把"对象"直接铺在 ext4/xfs 上。这个选择让 Swift 对底层文件系统毫无特殊要求，一块新磁盘格式化挂载就能入列；代价则是文件系统自身的开销（inode、目录项）在超大目录下会显现，Swift 用散列前缀把对象目录打散成多级子目录来缓解。不发明轮子，把复杂性留给已经验证过的层，是 Swift 一以贯之的工程趣味。
+第一层是 `account-server`，它负责为每个账号（account）维护一个独立的 SQLite 数据库，记录这个账号下有哪些容器以及对象总数、总字节数等统计信息。
 
-### 2.4 zone 与 region：故障域的划分艺术
+第二层是 `container-server`，它负责为每个容器（container）维护一个独立的 SQLite 数据库，记录这个容器下存放了哪些对象名、时间戳、大小、ETag 以及容器级元数据。
 
-Swift 的集群拓扑用两个概念刻画：region（区域）与 zone（可用区）。region 对应地理尺度——同城两机房可以是一个 region 的两个 zone，京沪两地则是两个 region；zone 对应机房内的故障隔离单元——可以是一台机柜、一间机房、一个供电域，粒度由运维自定义。在 Ring 的视角里，故障域是一个四层结构：region > zone > 服务器（IP）> 磁盘（device），副本放置算法会保证同一份数据的多个副本尽量落在不同的故障域里。
+第三层是 `object-server`，它甚至没有使用任何专用存储引擎或自定义块格式，而是直接把每一个对象存成底层 XFS 或 ext4 文件系统上的一个普通文件，同时把对象的元数据写进该文件的扩展属性（extended attributes，简称 `xattr`）里。
 
-为什么要显式建模故障域？因为磁盘的故障概率与机柜的故障概率根本不是一个量级。磁盘坏是常态（一年百分之几的故障率），机柜坏是意外（交换机断电、线缆被踢），机房级灾难是事故。副本放置若不区分这些层级，随机散布的三个副本可能恰好全在同一台机柜——交换机一断电，三副本同时消失，冗余形同虚设。Swift 的解法是把"故障域"作为 Ring 的一等公民：放置算法在挑选节点时强制检查"这个副本是否与已有副本落在不同的 zone"，只有当集群的 zone 数量少于副本数时才允许放宽约束（并在日志里明确警告）。这个设计把"冗余是否真的冗余"从概率问题变成了结构问题——冗余的价值不在于副本数，而在于副本之间的独立性，这句话不仅适用于 Swift，也是所有高可用设计的通用律。
+初次听到「分布式存储居然用 SQLite 存元数据、用普通文件存对象」，很多工程师会下意识怀疑这像不像一套玩具系统，但其实只要核对一下访问模式就会明白其中的工程克制：一个账号或容器的元数据表本身规模有限，并且按主键哈希分散到不同节点的 SQLite 文件里，既没有跨表大连接也没有强事务锁需求，而跨节点的副本同步完全由 Swift 自带的 `db replicator` 处理，根本不用数据库操心。
 
-### 2.5 一次对象写入的完整时序
+至于 `object-server` 的磁盘目录布局，我们可以在一台存储节点的 `/srv/node/sdb1/objects/` 下面直接看到真实的样子：
 
-把组件串起来看一次协作。客户端上传一个对象时，从请求进入到返回响应，完整走一遍：
+```bash
+$ ls -la /srv/node/sdb1/objects/10247/a3f/8c91d2e4b6f0a3f/
+total 24584
+drwxr-xr-x 2 swift swift       74 Dec 16 10:12 .
+drwxr-xr-x 3 swift swift       29 Dec 16 09:40 ..
+-rw------- 1 swift swift 25165824 Dec 16 10:05 1734314700.12345.data
+-rw------- 1 swift swift      128 Dec 16 10:12 1734315120.67890.meta
+-rw------- 1 swift swift        0 Dec 16 10:12 1734315180.00001.ts
+```
+
+上面这个目录路径的每一级都不是随手生成的：`10247` 是该对象所属的分区号（partition），`a3f` 是对象路径 MD5 散列的后 3 位十六进制字符（用来把单分区内的大量对象打散到多级子目录里，避免单个 XFS 目录项过于庞大拖慢检索），`8c91d2e4b6f0a3f` 则是完整的对象 MD5 哈希值。
+
+目录里的三种文件后缀正好暴露了 Swift 实现不可变对象更新与删除的秘密：`.data` 文件里躺着对象本体数据，`.meta` 文件保存后续仅修改元数据（`POST` 请求）产生的增量属性，而那个大小为 0 字节的 `.ts` 文件叫作墓碑文件（tombstone）。
+
+为什么删除一个对象不能直接执行 `rm` 把 `.data` 文件删掉呢？答案很简单：如果某台存储节点在删除请求到达时恰好短暂宕机，它磁盘上的旧 `.data` 文件还好好待着，假设在线节点删完文件连记录都不留，等那台宕机节点一上线，`replicator` 就会把那个本来已经被用户删掉的旧对象当成「缺失数据」又同步回来，造成经典的「幽灵复活」。
+
+所以 Swift 必须写下一个带删除时间戳的 `.ts` 墓碑文件，用来在副本同步比对时明确压制旧时间戳的 `.data` 文件，直到过了回收保留期（默认 `reclaim_age` 为 7 天）之后，后台进程才会真正把它清理掉。
+
+接下来，我们把 `proxy-server`、三层服务和 Quorum 仲裁串在一起，完整走一遍一次 `PUT /v1/AUTH_demo/backup/db.tar` 写入请求在 3 副本、1 个节点超时的真实时序。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
 sequenceDiagram
-    participant C as 客户端
-    participant P as proxy-server
-    participant CS as container-server
-    participant O1 as object-server（副本 1）
-    participant O2 as object-server（副本 2）
-    participant O3 as object-server（副本 3）
+    participant C as "客户端"
+    participant P as "proxy-server"
+    participant M as "Memcached"
+    participant CS as "container-server"
+    participant O1 as "object-server 副本 1"
+    participant O2 as "object-server 副本 2"
+    participant O3 as "object-server 副本 3"
 
-    C->>P: PUT /v1/账号/容器/对象
-    P->>P: 鉴权（Keystone token 校验）
-    P->>P: 查 object ring，选出 N 个副本节点
-    P->>CS: 校验容器存在（优先走 memcached 缓存）
-    CS-->>P: 容器有效
-    par 并发写三个副本
-        P->>O1: 写对象文件 + 元数据
-        P->>O2: 写对象文件 + 元数据
-        P->>O3: 写对象文件 + 元数据
+    C->>P: "1. PUT /v1/AUTH_demo/backup/db.tar"
+    P->>M: "2. 校验 Token 与容器存在性缓存"
+    alt "缓存未命中"
+        P->>CS: "3. HEAD 容器确认存在"
+        CS-->>P: "204 No Content（写入缓存）"
     end
-    O1-->>P: 成功
-    O2-->>P: 成功
-    O3-->>P: 超时（未响应）
-    P->>CS: 异步更新容器统计（必要时入 updater 队列）
-    P-->>C: 201 Created（多数派成功即返回）
-    Note over O3: 稍后恢复，replicator 比对散列补齐该副本
+    P->>P: "4. 查 object.ring 选出 3 个目标磁盘"
+    par "并发向 3 个副本写入数据"
+        P->>O1: "5a. PUT 对象临时文件 -> fsync -> rename .data"
+        P->>O2: "5b. PUT 对象临时文件 -> fsync -> rename .data"
+        P->>O3: "5c. PUT 对象（网络超时 / 磁盘慢）"
+    end
+    O1-->>P: "201 Created"
+    O2-->>P: "201 Created"
+    Note over P: "达成多数派仲裁 floor(3/2)+1 = 2"
+    P->>CS: "6. 异步通知更新容器对象清单（失败则入 async_pending）"
+    P-->>C: "7. 返回 201 Created（不等待副本 3）"
+    Note over O3: "稍后网络恢复，replicator 比对散列补齐副本 3"
 ```
 
-这条时序里有三个值得咀嚼的细节。其一，容器校验与对象写入的顺序不可颠倒——对象写入前必须确认容器存在，否则数据会落进"无主"的命名空间，proxy 对此的校验失败会直接返回 404，这也是"容器刚删、缓存未失效"场景下写入报错的根源。其二，第三个副本的超时**不影响响应码**，多数派仲裁让写入延迟取决于最快的两个副本而非最慢的三个，这是最终一致性在延迟上的直接红利。其三，容器统计的更新可能走异步队列（updater 补录），所以极端负载下"账号的对象总数"会短暂少一——无伤大雅的不一致，换来热路径上少一次跨层同步，这笔账 Swift 算得很清楚。
+图 2 Swift 对象写入请求在多数派仲裁（N=3、W=2）与单副本超时下的处理时序
 
-### 2.6 大对象的支持：DLO 与 SLO
+从上图中不难看出，Swift 对「热路径」和「冷路径」的切割极其果断。
 
-对象存储的语义里藏着一个工程约束：单个对象不宜过大。Swift 默认的单对象上限是 5GB，这不是能力缺陷，而是取舍——对象越大，单次写入的失败重试成本越高，副本同步的粒度越粗，最终一致性的收敛窗口越长。但"备份一个 200GB 的数据库文件"是真实需求，Swift 给了两条路：
+首先，在真正写入对象之前，`proxy-server` 会优先查 Memcached 判断容器是否存在，避免每次高频小对象写入都串行跨网络查两层 SQLite；就算容器刚刚被删掉而缓存尚未失效，最多也就是某次写入报错返回 `404`，这种极窄的一致性窗口换来了热路径延迟的大幅下降。
 
-| 方案 | 全称 | 机制 | 特点 |
-| :--- | :--- | :--- | :--- |
-| DLO | Dynamic Large Object（动态大对象） | 把分段对象放进指定容器，manifest 对象记录分段清单 | 分段可随时增删，但并发读时一致性靠运气 |
-| SLO | Static Large Object（静态大对象） | 上传前规划好所有分段，manifest 里固化每段的 ETag 与大小 | 一次性提交、原子可见，但分段定好后不易变更 |
+其次，并发写入 3 个副本时，只要凑齐 `W = floor(N / 2) + 1 = 2` 个副本返回 `201 Created`，`proxy-server` 就立刻判定写入成功并响应客户端，第三个慢副本或故障副本不会把客户端请求拖进长尾超时，这就是为什么最终一致性在可用性和 p99 延迟上天生占据优势。
 
-两者的差别用一句话概括：DLO 是"边拍边播"，SLO 是"拍完再映"。DLO 的 manifest 只是指向分段容器的路标，分段上传一段就能读一段，适合流式上传与持续追加（譬如日志归档）；SLO 则要求所有分段就位后一次性提交清单，读取端看到的要么是完整的旧版本、要么是完整的新版本，适合"整体替换一个大文件"的语义。生产实践里，S3 兼容层的 multipart upload 大致对应 SLO 的模式——这也是 Swift 的 S3 中间件兼容度一般的原因之一：S3 的分片语义与 SLO 的静态清单之间，总有一层翻译损耗。选型时如果你的业务重度依赖 S3 分片上传（譬如大数据组件直写对象存储），这个细节值得提前验证。
+最后，在对象落盘（先写临时文件再 `fsync` 与原子 `rename` 成 `.data`）成功后，通知 `container-server` 更新对象清单这一步如果遇到短暂繁忙，对象节点会直接把一条待办记录写进本地的 `async_pending` 目录，交由 `updater` 进程稍后异步补录，而不会把对象写入本身回滚失败。
 
----
+这里还需要顺带讲清楚 Swift 的大对象机制，因为它在迁移评估时经常被踩到。出于控制单次重试成本、副本同步粒度与一致性收敛窗口的考虑，Swift 默认把单个对象的大小上限卡在 `5 GB`。
 
-## 第 3 章 环状数据结构——Swift 的心脏
+如果用户需要存一个 `200 GB` 的数据库备份，Swift 提供了两种截然不同的切分拼装方案：DLO（Dynamic Large Object，动态大对象）与 SLO（Static Large Object，静态大对象）。
 
-### 3.1 从一致性哈希说起
+DLO 的做法是把分段对象全部上传到同一个前缀下，再写一个带 `X-Object-Manifest: backup/db-parts/` 请求头的空对象，读取时 `proxy-server` 临时去列举容器里所有匹配前缀的分段并串行拼成流返回，它的优势是分段可以随时追加或替换，但缺点同样明显——由于依赖容器列表的最终一致性，上传和并发读取时很可能出现分段漏读或顺序错乱。
 
-本章是全文的重头。Swift 要回答的核心问题是：一个有几十亿个对象、上千块磁盘的集群，如何决定"某个对象放在哪块磁盘上"，并且这个决定要在节点增减、磁盘更换时保持稳定？
+SLO 则要求客户端在上传完所有分段之后，向 `proxy-server` 提交一份显式固化了每一段路径、大小和 MD5 ETag 的 JSON 清单：
 
-最朴素的方案是哈希取模：`hash(object) % N`，N 是磁盘数。它简单，但有一个致命缺陷——任何一次磁盘增减都会让几乎所有对象的归属发生变化。扩容一块盘，N 从 1000 变 1001，全集群的数据要重新洗牌，搬迁量是 100%。对一个以"水平扩展、在线扩容"为立身之本的系统，这不可接受。
+```bash
+$ curl -X PUT -H "X-Auth-Token: $TOKEN" \
+  "https://swift.example.com/v1/AUTH_demo/backup/db.tar?multipart-manifest=put" \
+  -d '[
+    {"path": "/backup_segments/db-part-01", "etag": "d41d8cd98f00b204e9800998ecf8427e", "size_bytes": 1073741824},
+    {"path": "/backup_segments/db-part-02", "etag": "0cc175b9c0f1b6a831c399e269772661", "size_bytes": 1073741824}
+  ]'
+```
 
-1997 年，MIT 的 Karger 等人在分布式缓存论文里提出了一致性哈希（Consistent Hashing）：把哈希空间组织成一个环，节点与对象都哈希到环上，对象顺时针交给遇到的第一个节点。这样增删一个节点，只有环上相邻区段的对象需要搬家，搬迁量从 100% 降到 1/N。2007 年的 Dynamo 论文把这套方案带进了工业界视野，Swift 则把它推到了极致——但 Swift 没有照搬教科书版本，而是在一致性哈希与真实磁盘之间，加了一层关键的中介。这一层，就是 partition。
+这条命令向 `proxy-server` 递交了带有 `?multipart-manifest=put` 参数的 SLO 清单请求，服务端在接收后会逐一校验列表里每一段的真实存在性、字节大小和 `etag` 哈希，全部核对通过才会把这份清单原子提交为逻辑上的 `db.tar`。
 
-### 3.2 partition：在哈希环与磁盘之间加一层
+你可以把 DLO 和 SLO 的区别记成一句直白的话：DLO 是「边拍边播」，SLO 是「拍完再映」。正因为 SLO 的提交语义更接近原子可见，S3 协议里的 Multipart Upload 往往被映射到 SLO 上，不过两者的分片编号、并发补传以及清单生命周期依然存在语义差，所以如果你迁移的是重度依赖 S3 分片上传的大数据或数仓组件，提前做一轮兼容性压测是必不可少的动作。
 
-Swift 的 Ring 里，落到环上的不是磁盘，而是分区（partition）。整个哈希空间被均匀切成 2 的幂次个分区（数量由 partition power 参数控制，譬如 2 的 17 次方量级），每个对象通过 MD5 散列映射到唯一一个分区，每个分区再由 Ring 决定落在哪几块磁盘上。对象到分区是固定的，分区到磁盘是可调的——这句话是理解 Swift Ring 的钥匙。
+## Swift 的心脏——为什么要在一致性哈希环和磁盘之间多加一层 partition
 
-为什么要多这一层？不妨对比没有它会发生什么。如果直接把磁盘哈希到环上，磁盘的哈希值由其标识（IP + 设备名）决定，各磁盘在环上占有的区段长短不一——哈希不均匀，负载就不均匀；新磁盘加入时，它只能分到环上自己哈希位置附近的流量，无法人为调配。引入分区层之后，数据移动的最小单位从"对象"变成了"分区"：分区数量固定（集群生命周期内不变），分区到磁盘的映射由 Ring 统一调配。扩容新磁盘时，Ring 把一批分区的副本从旧磁盘挪到新磁盘，每次搬迁的单位是数万个对象组成的一个分区目录，可以按磁盘权重精确控制搬迁量；磁盘退役时，同样按分区整目录迁出。对象级的散乱搬迁被收敛为分区级的批量搬迁，rsync 式的目录同步就能完成，无需逐对象处理。
+讲完服务分层与请求时序，我们终于来到了整篇文章最核心的问题：当集群里有几十亿个对象、上千块磁盘，而且磁盘随时可能坏掉、扩容或退役时，无状态的 `proxy-server` 究竟凭什么在几微秒之内准确算出「某一个对象应该落在哪三块磁盘上」？
 
-这一层的价值还可以从另一个角度理解：它是哈希确定性与运维可控性之间的和解。纯一致性哈希里，数据归属完全由哈希函数决定，运维无法干预"哪块盘放什么"；纯人工调度则回到取模方案的老路。分区层让 Swift 两者兼得——对象到分区的映射保持纯哈希的确定性（任何节点独立计算结果一致，无需查表协商），分区到磁盘的映射则交给 Ring builder 按权重与故障域精心安排。确定性的归哈希，可控性的归 Ring，这个分层是 Swift 对一致性哈希最重要的工程改造，也是它与 Dynamo 原始设计的分野之一。
+如果你从最朴素的思路出发，第一个想到的算法肯定是哈希取模：`hash(object) % N`，其中 `N` 是集群里的磁盘总数。
+
+这个公式在机器数量永远不变时确实简洁高效，但它只要碰到一次最普通的扩容就会当场崩溃：假设原本有 `1,000` 块磁盘，现在新加 `1` 块变成 `1,001` 块，取模基数变化会导致几乎全部 `100%` 的对象哈希结果发生偏移，整座 PB 级集群必须全量洗牌搬迁，这在真实生产环境里根本不可承受。
+
+1997 年，MIT 的 Karger 等人在论文《Consistent Hashing and Random Trees》里提出了一致性哈希（Consistent Hashing）：把哈希输出空间首尾相连折成一个圆环，节点和对象都哈希到环上，每个对象顺时针交给遇到的第一台节点，这样增删节点时受影响的搬迁量理论上就从 `100%` 骤降到了 `1 / N`。
+
+不过，Swift 的作者没有把教科书版的一致性哈希原封不动搬进代码里，因为在工程落地时直接把磁盘放上哈希环会暴露出两个非常头疼的缺陷：
+
+第一个缺陷是分布不均与容量差异难调配。每块磁盘在环上的位置由它的标识哈希值决定，随机落点很可能让某块 `2 TB` 的盘占到巨大弧段而另一块 `8 TB` 的盘只分到极窄一缝，就算硬加大量虚拟节点（vnode），单盘迁移范围也散落在整个环的不同碎片区间里。
+
+第二个缺陷是搬迁粒度失控。当一块盘退役时，数据移动的单位是一个个孤零零的对象，后台同步进程必须在几十亿个散乱文件之间逐个查账、重哈希、计算新归属，元数据扫描和目录遍历成本高到失控。
+
+于是 Swift 做出了它整个架构里最精巧的一次设计抽象：**在「对象」和「物理磁盘」之间，硬生生垫了一层数量固定的逻辑桶，叫作分区（Partition）。**
+
+这个三层映射的具体算法，我们可以直接还原成下面几行 Python 风格的伪代码：
+
+```python
+import hashlib, struct
+
+def get_partition(account, container, obj, part_power):
+    # Swift 实际使用哈希前缀拼接（如 hash_path_prefix + "/acct/cont/obj" + suffix）
+    path = f"/{account}/{container}/{obj}".encode("utf-8")
+    digest = hashlib.md5(path).digest()
+    # 取 MD5 前 4 字节作为大端无符号 32 位整数，右移 (32 - part_power) 位
+    hash_int = struct.unpack(">I", digest[:4])[0]
+    part_shift = 32 - part_power
+    return hash_int >> part_shift
+
+def get_nodes(ring_table, partition, replicas=3):
+    # Ring 查表：O(1) 直接返回该分区当前归属的 N 块物理磁盘
+    return [ring_table[r][partition] for r in range(replicas)]
+```
+
+这段不到十五行的代码，几乎浓缩了 Swift Ring 全部的数学真相。
+
+先看 `get_partition` 函数：整个 32 位哈希空间被均匀切分成 `2^part_power` 个固定大小的分区（例如 `part_power = 16` 时共有 `65,536` 个分区），计算一个对象属于哪个分区，只需要求一次 MD5、截取前 4 字节并右移 `part_shift` 位即可——**从「对象」到「分区」的映射是纯哈希函数算出来的，集群生命周期内永远固定，不需要查任何中心数据库。**
+
+把这段位运算落到一串真实数字上，你立刻就能看清为什么 `part_power`（以及对应的 `part_shift = 32 - part_power`）既让查询快到极致、又让扩容期修改它变得几乎不可能。假设某个对象路径算出的 MD5 前 4 字节是 `0x5a3c9e12`（十进制 `1,513,922,066`），当 `part_power = 16` 时 `part_shift = 16`，右移 16 位相当于直接丢弃低 16 位比特，得到高 16 位 `0x5a3c`，也就是十进制分区号 `23100`；整个过程只执行一次 CPU 移位指令，连整数除法取模都省了。可是如果将来某天你想把 `part_power` 从 `16` 调大到 `17`（让分区数翻倍到 `131,072`），`part_shift` 就会变成 `15`，同一个 `0x5a3c9e12` 右移 15 位瞬间变成 `0xb479`（十进制 `46201`），不仅旧分区号全部作废，连磁盘目录路径 `/srv/node/sdb1/objects/23100/...` 也全部对不上号。
+
+再看 `get_nodes` 函数：真正决定「这个分区当前存放在哪 3 块磁盘上」的，是一张离线算好、压缩分发到所有节点内存里的二维查找表 `ring_table`，运行时定位只需要一次 `O(1)` 数组下标访问，几乎不消耗任何 CPU。
+
+在真实 Swift 源码（`swift/common/ring/ring.py`）序列化出的 `object.ring.gz` 文件里，这张二维查找表对应的数据结构叫 `_replica2part2dev_id`，它是由 `replicas` 个紧凑的 Python `array('H')`（无符号 16 位整数，单集群超过 `65,535` 块磁盘时升级为 `array('I')` 32 位整数）组成的列表，再附带一份记录每块磁盘元数据（IP、端口、区域、权重）的 `devs` 列表和 `part_shift` 头部字段。你可以顺手算一笔内存账：如果一个集群 `replicas = 3`、`part_power = 16`（`65,536` 个分区），整张二维查找表占用的内存只有 `3 × 65,536 × 2 Byte = 384 KB`；即便放大到千台服务器规模的 `part_power = 20`（`1,048,576` 个分区，每项用 `4 Byte`），也不过 `3 × 1,048,576 × 4 Byte = 12 MB`，完全可以常驻在每台 `proxy-server` 和存储节点的进程内存里实现微秒级查询。
+
+此外，当某块主磁盘（primary device）临时宕机导致写入凑不齐 `W = 2` 多数派时，Ring 还内置了一个确定性的备胎接口 `get_more_nodes(partition)`：它会顺着与该分区主节点尽量分散的不同 `zone` 和 `server`，依次吐出尚未被占用的健康磁盘作为切换节点（handoff node），让客户端写入先安全落盘达成仲裁，等故障主盘恢复后再由 `replicator` 把这份临时托管的副本推回原主分区并删掉 handoff 副本，这正是 Dynamo 体系里经典的 hinted handoff（提示移交）设计。
+
+我把这条从对象到物理磁盘与故障域的三段映射画成了图 3，你可以直观体会 `partition` 作为中间缓冲层所起到的隔离作用。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
-graph LR
-    O["对象<br/>（MD5 散列）"] -->|"取前 N 位"| P["分区 partition<br/>（2 的幂次个，固定不变）"]
-    P -->|"Ring 查表"| D1["磁盘 A<br/>（zone 1）"]
-    P --> D2["磁盘 B<br/>（zone 2）"]
-    P --> D3["磁盘 C<br/>（zone 3）"]
-    D1 --- Z1["zone 1<br/>（机柜/机房）"]
-    D2 --- Z2["zone 2"]
-    D3 --- Z3["zone 3"]
+flowchart LR
+    OBJ["对象路径<br/>/AUTH_demo/backup/db.tar"] -->|"MD5 前 4 字节右移<br/>32 - part_power"| PART["固定分区 Partition 10247<br/>（全集群 2^part_power 个）"]
+    PART -->|"Ring 查表 O(1)<br/>按权重与故障域编排"| D1["磁盘 A（node-01/sdb1）"]
+    PART -->|"Ring 查表 O(1)"| D2["磁盘 B（node-05/sdc1）"]
+    PART -->|"Ring 查表 O(1)"| D3["磁盘 C（node-09/sdb1）"]
+    D1 --- Z1["Zone 1 / 机柜 A"]
+    D2 --- Z2["Zone 2 / 机柜 B"]
+    D3 --- Z3["Zone 3 / 机柜 C"]
 
     classDef obj fill:#44475a,stroke:#8be9fd,color:#f8f8f2
     classDef part fill:#44475a,stroke:#ffb86c,color:#f8f8f2
     classDef disk fill:#44475a,stroke:#50fa7b,color:#f8f8f2
-    classDef zone fill:#44475a,stroke:#bd93f9,color:#f8f8f2
-    class O obj
-    class P part
+    classDef zone fill:#44475a,stroke:#ff79c6,color:#f8f8f2
+
+    class OBJ obj
+    class PART part
     class D1,D2,D3 disk
     class Z1,Z2,Z3 zone
 ```
 
-### 3.3 replica 的放置算法：zone 隔离
+图 3 对象经 MD5 前缀映射至固定 Partition 再经 Ring 查表跨故障域放置
 
-分区到磁盘的映射如何生成？Swift 用一个离线工具 ring-builder 完成：输入是集群的设备清单（每块盘的 IP、设备名、权重、zone/region 归属）与三个参数（partition power、副本数、min_part_hours），输出是三份 Ring 文件（account、container、object 各一份）。放置算法的目标用一句话概括：把每个分区的 N 个副本，均匀地撒到权重允许的磁盘上，且尽量分散在不同故障域。
+从上图中不难看出，Swift 之所以非要多加这层 `partition`，本质上是完成了一次极其漂亮的职责拆分：**确定性的部分交给哈希函数，可控性的部分交给 Ring 查找表。**
 
-一次典型的 Ring 变更操作长这样（以 object ring 加盘为例）：
+扩容一块新磁盘时，没有任何一个对象的分区号会发生变化，改变的只是 `ring_table` 里若干个分区指向了新磁盘，而后台 `replicator` 只需要以「整个分区目录」为单位批量同步，彻底告别了逐对象散乱搬迁的噩梦。
+
+那么，这张 `ring_table` 又是怎么考虑容灾与硬件差异的呢？Swift 在 `ring-builder` 里显式建模了一套四级故障域层级：`region`（地理区域） > `zone`（可用区，通常映射为一个独立机柜、供电域或同城机房） > `server`（主机 IP） > `device`（物理磁盘）。
+
+这样做的好处在于把「冗余是否真的有效」从撞大运的概率问题变成了结构约束：三块副本如果凑巧全落在同一台机柜的交换机下面，一次供电故障就会瞬间清空全部三份数据，而 Ring 的放置算法在分配每个分区的 N 个副本时，会优先强制它们落进彼此不同的 `region`、`zone` 和 `server`。
+
+具体到日常运维操作，维护 Ring 依靠的是一套名为 `swift-ring-builder` 的离线命令行工具，下面这段完整的操作展示了创建一个 `part_power=14`、3 副本、`min_part_hours=24` 的 `object.builder`，添加设备并触发 `rebalance` 的真实流程：
 
 ```bash
-# 向 builder 登记新设备：zone 2、权重按容量折算
-swift-ring-builder object.builder add \
-    r1z2-<ip>:<port>/sdb1 2200
+# 1. 创建 builder：2^14=16384 分区、3 副本、同一分区 24 小时内最多迁移一次
+$ swift-ring-builder object.builder create 14 3 24
 
-# 重新计算分区分布，生成新版 Ring 文件
-swift-ring-builder object.builder rebalance
+# 2. 按 region/zone/ip:port/device 与权重（通常按容量 GB 折算）登记磁盘
+$ swift-ring-builder object.builder add r1z1-10.0.2.11:6200/sdb1 2000
+$ swift-ring-builder object.builder add r1z2-10.0.2.12:6200/sdb1 2000
+$ swift-ring-builder object.builder add r1z3-10.0.2.13:6200/sdb1 4000
 
-# 核对变更摘要：搬迁了多少分区、是否有未满足的约束
-swift-ring-builder object.builder
+# 3. 迭代计算最优放置，生成用于全集群分发的 object.ring.gz
+$ swift-ring-builder object.builder rebalance
+Reassigned 16384 (100.00%) partitions. Balance is now 0.00.  Dispersion is now 0.00.
+
+# 4. 核对当前 Ring 布局与约束满足度
+$ swift-ring-builder object.builder
+object.builder, build version 3, id 7b4e19c2a80f4e31
+16384 partitions, 3.000000 replicas, 1 regions, 3 zones, 3 devices, 0.00 balance, 0.00 dispersion
+The minimum number of hours before a partition can be reassigned is 24
+The overload factor is 0.00% (0.000000)
+Devices:   id  region  zone   ip address:port  replication ip:port  name  weight  partitions  balance  flags
+            0       1     1   10.0.2.11:6200       10.0.2.11:6200   sdb1  2000.00      12288     0.00
+            1       1     2   10.0.2.12:6200       10.0.2.12:6200   sdb1  2000.00      12288     0.00
+            2       1     3   10.0.2.13:6200       10.0.2.13:6200   sdb1  4000.00      24576     0.00
 ```
 
-命令本身朴素得近乎简陋，但每一步背后的语义都不简单——add 只改了 builder 的"期望"，rebalance 才把它变成新的"布局"，而布局生效还要等 Ring 推送到全集群。三段式（登记—重算—分发）的节奏，正是 3.2 节"确定性的归哈希，可控性的归 Ring"在运维动作上的投影。
+把目光停在输出里最后三行的 `weight` 和 `partitions` 列上，你可以一眼读懂 Ring 的迭代均衡逻辑：2 号磁盘的权重是 `4000.00`，恰好是 0 号和 1 号磁盘（各 `2000.00`）的两倍，所以它分到的分区数也是恰好两倍（`24576` 对 `12288`，三者之和 `49152 = 16384 × 3`）。
 
-算法的运行方式值得玩味——它不是一次性求解，而是**迭代试错**：builder 先给每个分区随机挑 N 块盘，然后反复扫描所有分区，找出违反约束的放置（两个副本落在同一 zone、某磁盘的分区数偏离权重应有值、两个副本曾在 min_part_hours 内同盘等），逐个交换修正，直到约束全部满足或达到迭代上限。这个"先乱放、再纠错"的思路看似笨拙，实则聪明：放置问题本质是一个带多重约束的组合优化，精确求解在数万分区、上千磁盘的规模下不现实，而迭代法在绝大多数真实拓扑里几轮就收敛，剩下的极少数未满足项（builder 会明确报告）通常源于拓扑本身不合理——譬如 zone 数少于副本数。工具不掩盖问题，而是把问题显式地暴露给运维，这比悄悄放宽约束然后让故障域形同虚设，诚实得多。
+这样一来，哪怕集群里混装了 `2 TB` 和 `4 TB` 两种新旧磁盘，只要按真实容量设定权重，所有磁盘的填充率就会齐步匀速上涨，绝不会出现小盘提前写满报 `507` 而大盘还空着一半的尴尬画面。
 
-副本数（replica count）默认是 3，这是持久性与成本之间的经典折中：两副本在磁盘故障叠加时窗口太薄，四副本的成本对绝大多数静态存储场景过奢。权重（weight）则表达磁盘的容量差异——2TB 的盘权重是 1TB 的两倍，分到的分区数也成比例，Ring 以此保证**各磁盘的填充率大体同步**，避免"有的盘满了、有的盘空着"的畸形分布。min_part_hours 是一个容易被忽略却极重要的参数：它规定同一个分区在多少小时内不能两次更换位置，作用是防止"分区在两块盘之间来回震荡"——某盘暂时不可达时数据被搬到别处，盘恢复后又搬回来，来回折腾消耗大量复制带宽。给数据移动设一个冷却期，与代码重试的退避（backoff）是同一种智慧。
+同时你还需要留意另外两个关键数字：一个是 `min_part_hours`（上例中的 `24` 小时），它是一道防止数据在节点抖动期间来回「乒乓迁移」的冷却锁——某个分区搬迁一次后，在 `24` 小时之内不允许再次更换归属，避免运维刚踢掉一块慢盘又马上恢复时白白烧干内网复制带宽；另一个是 `dispersion`，只要你的 `zone` 数量小于副本数（比如只有 `2` 个 `zone` 却要放 `3` 个副本），builder 在无法同时满足全部故障域约束时会诚实地在报告里抬高 `dispersion` 值并提示风险，而不是悄悄放宽约束骗你一切正常。
 
-### 3.4 Ring 的构建与再平衡
+其实 `swift-ring-builder` 在计算多副本分散度时，内心始终在做一场「容量均衡（`balance`）」与「故障域隔离（`dispersion`）」的权衡。它在放置算法里按固定优先级从高到低守卫四道防线：第一绝不把同一分区的两份副本放进同一块 `device`；第二尽可能错开同一台 `server`；第三尽可能错开同一个 `zone`；第四尽可能错开同一个 `region`。但在真实机房里，不同可用区的硬件扩容进度往往并不整齐，比如某次扩容后 `Zone 1` 占了全集群 `40%` 的磁盘总权重，而 `Zone 2` 和 `Zone 3` 各占 `30%`。如果此时维持默认的 `overload = 0.0`（绝对不允许任何磁盘多扛一丝超出权重比例的分区），算法为了严守容量均衡，势必被迫把 `Zone 1` 多出来的 `10%` 权重对应的某些分区的两份副本都塞进 `Zone 1` 内部，直接拉高 `dispersion` 并削弱跨机柜容灾；反之，通过 `swift-ring-builder object.builder set_overload 0.1` 打开 `10%` 的过载容忍系数，就能允许 `Zone 2` 和 `Zone 3` 的磁盘适当多承载最多 `10%` 的分区，换取全部 `3` 份副本依然严格分布在三个独立 `zone` 里，代价仅仅是这两个 `zone` 的磁盘使用率会比 `Zone 1` 略高几个百分点，这在生产容量还有余量时是一笔非常划算的容灾交易。
 
-Ring 文件在集群里的分发方式非常"原始"却也非常可靠：ring-builder 的 `.builder` 文件是唯一权威来源（通常集中保管在管理节点或配置管理系统里），每次变更（加盘、减盘、调权重）后执行 rebalance，builder 生成新版本的 Ring 文件（一个 gzipped 查找表），由运维推送到集群所有节点，proxy 与各存储服务重新加载。Ring 的变更因此是显式的、批量的、可回滚的——旧 Ring 文件保留在节点上，出了问题随时切回。
+不过，Ring 的参数里藏着一个必须在建群第一天就慎之又慎的不可逆约束：**`part_power` 一旦投入生产写入数据，在集群整个生命周期内几乎不能更改。**
 
-rebalance 触发的数据搬迁由谁执行？答案是后台的 replicator，而不是某个在线的调度器。新 Ring 生效后，被重新映射的分区在新节点上"缺失"，replicator 巡检时发现本机应有的分区在别的节点上，就把数据同步过来；旧节点上的多余副本则按过期逻辑清理。整个扩容过程没有"数据迁移窗口"一说——集群一边继续服务读写，一边以可控的带宽慢慢把数据搬到新布局上。这正是 3.2 节分区设计的回报：搬迁以分区为单位、以 Ring 为蓝图、以 replicator 为执行者，三者的解耦让"在线扩容"从一个惊心动魄的工程动作，退化成一个不紧不慢的后台过程。
+原因我们刚从伪代码里看到过：分区号是靠右移 `32 - part_power` 位切出来的，改动 `part_power` 会让全集群所有对象的归属分区全部错位，哪怕社区提供过导出重建的工具路径，那也是一场代价极高的全量数据搬迁。
 
-> [!warning] Ring 推送不是小事
-> 新 Ring 必须推送到**所有**节点——proxy 用它做路由，存储节点用它做副本校验，任何一台节点拿着旧 Ring，都会把请求路由到过时的位置，制造"幽灵副本"（新 Ring 认为不该存在的数据）。生产变更的标准动作是：rebalance 后先在测试环境验证，再用自动化工具（rsync 或配置管理）全量推送并校验各节点的 Ring 版本（md5 比对），最后观察 replicator 的搬迁进度。跳过"校验推送完整性"这一步的团队，几乎都遇到过"部分节点行为不一致"的灵异故障。
+行业里选择 `part_power` 的经验基准是「每块磁盘平均承载约 `100` 到 `250` 个分区副本」：分区太少，单盘粒度的迁移和均衡就会过于粗糙；分区太多，又会让 Ring 文件膨胀并抬高 `replicator` 的巡检开销。
 
-### 3.5 Ring 与 CRUSH 的对比
+具体算一笔账：按 3 副本计算，`50` 块盘规模选 `part_power=12`（`4,096` 分区，每盘约 `246` 副本），`200` 块盘选 `14`（`16,384` 分区，每盘约 `246` 副本），`1,000` 块盘选 `16`（`65,536` 分区，每盘约 `197` 副本），`5,000` 块盘选 `18`（`262,144` 分区，每盘约 `157` 副本）。也就是说，如果你今天只采购了 `50` 块盘，却预计三年内会扩到 `500` 块盘，建群第一天就必须咬牙按 `500` 盘的终局规模把 `part_power` 定在 `15` 或 `16`，宁愿忍受初期的轻微均衡误差，也要避开未来重构 Ring 的大手术。
 
-把 Swift Ring 讲透之后，对比 Ceph 的 CRUSH（Controlled Replication Under Scalable Hashing，Sage Weil 在 2006 年 FAST 会议的论文中提出）就有了完整的参照系。两者解决的是同一个问题——大规模集群下确定性的数据分布——但走了两条不同的路：
+讲到这里，我们正好可以把 Swift Ring 和 Ceph 的 CRUSH 算法（Sage Weil 在 2006 年 FAST 论文中提出）放在同一张对照表里，你会发现这两套各自演化的顶级存储系统其实在底层殊途同归。
 
-| 维度 | Swift Ring | Ceph CRUSH |
+| 对比维度 | Swift Ring | Ceph CRUSH |
 | :--- | :--- | :--- |
-| 分布决策方式 | 离线构建的查找表（Ring 文件），查询 O(1) | 在线实时计算（CRUSH 算法），每次映射现场推演 |
-| 权威数据 | `.builder` 文件 + 分发的 Ring 文件 | 集群 monitor 持有的 cluster map |
-| 权重与规则 | 磁盘权重 + zone 约束，规则内置 | 可调权重 + CRUSH rule（可编程的放置策略） |
-| 变更生效 | 显式 rebalance + 全量推送 | map 版本演进，客户端增量感知 |
-| 数据迁移单位 | 分区（整目录批量搬迁） | PG（placement group，同样是中间层） |
-| 故障域建模 | region/zone/ip/device 四层 | 层级化的故障域树（root/datacenter/rack/host/osd） |
+| 中间抽象层 | 固定数量的 Partition（`2^part_power`） | 逻辑映射单元 PG（Placement Group，详见 [[中间件/Ceph/02 CRUSH 算法——去中心化的数据放置|Ceph CRUSH 篇]]） |
+| 分布决策时机 | 离线由 `ring-builder` 计算并序列化成查找表 | 在线由客户端和 OSD 持有 `cluster map` 现场推演 |
+| 运行时查询复杂度 | 纯内存数组查找 `O(1)` | 按规则树与权重执行伪随机计算 |
+| 变更生效路径 | 显式 `add -> rebalance -> 全节点推送 -> 校验 MD5` | MON 更新 `map` 版本号，全集群增量自动感知 |
+| 故障域表达能力 | 固定四级：`region > zone > ip > device` | 可编程的层级故障域树与 CRUSH Rule 策略 |
+| 运维取舍倾向 | 用显式人工流程换取极简可预测的运行时 | 用复杂算法规则换取全自动拓扑收敛 |
 
-两者的第一个共同点值得先说破：**它们都发明了"中间层"**。Swift 的 partition 与 Ceph 的 PG（placement group）是同一个思想的两处落地——在"海量对象"与"有限设备"之间垫一层固定数量的映射单元，把对象级的散乱搬迁收敛为单元级的批量搬迁。两条独立的演化线再次殊途同归，这说明中间层不是某个天才的灵光一现，而是这类系统的结构必然。
+这张表最值得回味的地方在于第一行：Swift 的 `partition` 和 Ceph 的 `PG` 本质上完全是同一个思想的两种实现——在海量对象和有限物理磁盘之间垫一层固定粒度的映射单元，把散乱的对象级搬迁收敛为规整的批量搬迁。
 
-差异则集中在"分布决策在哪里发生"。Swift 把决策离线化：Ring 是一张预先算好的表，查询是纯内存查找，快且稳定，代价是变更要走"rebalance—推送—重载"的人工流程，集群拓扑变更的响应以小时计。CRUSH 把决策在线化：客户端拿着 cluster map 现场计算每个对象该去哪，无需查表、无需推送，map 更新后各节点自然收敛，代价是每次 I/O 都要付一遍算法推演的成本，且算法的可调参数（CRUSH rule）复杂到自成一门小语言。Swift 用运维流程的显式性换运行时的简单性，Ceph 用算法的复杂性换运维流程的自动化——两条路线没有绝对的高下，前者适合拓扑变更低频、追求行为可预测的对象存储场景，后者适合拓扑动态变化、需要统一存储底座的场景。你在第 5 章的选型表里会看到，这个分野几乎决定了两者在运维复杂度上的全部差异。
+而它们的分野同样清晰：Swift 把分布决策彻底离线化，运行时零推演、故障排查只需比对一份静态文件，代价是加减盘要靠运维执行「登记—重算—全量分发—MD5 核对」三段式变更；Ceph 则把决策在线化，动态拓扑自愈极其自动化，代价是 CRUSH 权重、PG 分裂与恢复参数构成了一片陡峭的学习曲线。
 
-### 3.6 partition power 的选择与容量演算
+## 最终一致性不是口号：后台自愈循环、版本过期与故障排查实战
 
-partition power 是 Ring 构建时最重要的参数，它决定分区总数（2 的幂次），而分区总数的下界由集群规模倒推。经验法则是每块磁盘平均应分到 100 个左右的分区：分区太少，单盘承载的分区过大，搬迁与再平衡的粒度太粗，磁盘间的负载均衡失真；分区太多，Ring 文件膨胀、replicator 的巡检开销上升，收益却不再增长。由此可以倒推一张速查表：
+前面已经说过，Swift 向客户端承诺的是「多数派落盘即持久化且最终收敛」，而不是「强一致线性读写」。那么当一次写入只成功了 2 个副本、第 3 个副本恰好超时缺失，或者某块磁盘在几个月后悄悄出现了静默位翻转（bit rot）时，究竟是谁在后台把不一致的数据一点点修好的？
 
-| 集群磁盘数 | partition power 建议量级 | 分区总数 | 每盘分区数（3 副本） |
-| :--- | :--- | :--- | :--- |
-| 50 盘 | 12 | 约 4096 | 约 250 |
-| 200 盘 | 14 | 约 16384 | 约 250 |
-| 1000 盘 | 16 | 约 65536 | 约 200 |
-| 5000 盘 | 18 | 约 262144 | 约 160 |
-
-这张表背后有一个让新手措手不及的约束：partition power 在集群生命周期内不可更改。分区总数一旦定死，对象到分区的映射随之定死，改它等于全集群数据重新洗牌。于是容量规划变成了一个"为十年后的集群选参数"的问题——今天 50 盘的小集群，如果预期三年后扩到 500 盘，partition power 就必须按 500 盘的量级来定，哪怕这意味着初期每盘只分到二十几个分区、负载均衡略显粗糙。Swift 社区为此提供过重建 Ring 的工具路径（导出设备清单、以新参数重建、让 replicator 全量搬迁），但那是一次代价高昂的"数据大迁徙"，能避免则避免。用未来的规模选今天的参数，忍受初期的轻微不均，是 Ring 体系给运维上的第一课——分布式系统的很多参数都是这样，它们不是为"现在"优化的，而是为"终局"锁定的。
-
-> [!info] 为什么不把分区做小一点、动态加分区
-> 有读者可能会问：分区不够用就动态增加，为什么 Swift 不这么做？因为分区的意义恰恰在于"固定"——对象到分区的映射靠取哈希前缀实现，分区数变了，前缀位数就变了，全量映射随之失效。固定分区数是"对象到分区零成本确定性映射"的前提，这个前提值钱到值得为它牺牲初期的均衡精度。Ceph 的 PG 数同样建议按终局规模预设（pg_num 调整同样代价高昂），两个系统在这件事上又一次不谋而合。
-
----
-
-## 第 4 章 数据一致性与复制
-
-### 4.1 最终一致性的含义
-
-第 1 章说过 Swift 选择了最终一致性，本节把"最终"两个字拆开，看它到底承诺了什么、没承诺什么。Swift 承诺的是**持久性优先**：一次写入只要在多数副本落盘，数据就不会因后续的节点故障而丢失——replicator 会把少数派的缺失补齐，auditor 会持续校验存量数据的完整性，任何副本损坏都有另外两份兜底。Swift 没有承诺的是**读写的线性一致**：写入返回成功的瞬间，第三个副本可能还没收到数据，此刻从它那里读会得到 404 或旧版本；两个先后覆盖写的对象，不同副本上的时间戳可能短暂不一致。
-
-对静态对象存储，这个语义缺口通常无害，但有两个场景需要显式应对。其一是**读后写**（read-after-write）：客户端上传对象后立刻下载，若 proxy 恰好路由到尚未同步的副本，会读到旧数据。Swift 的缓解手段是 proxy 读取时的元数据校验——每个对象文件带有写入时间戳，proxy 发现读到的版本比 container 记录的旧，就自动换下一个副本重试，绝大多数场景下用户无感。其二是**并发覆盖写**：两个客户端同时写同一个对象路径，各副本上的最终版本由时间戳仲裁（新的胜出），但仲裁完成前不同副本可能各持一个版本——Swift 不做合并、不做锁，直接以"最后写入者胜"收场。把冲突解决权交给时间戳，把避免冲突的责任交给应用，这是最终一致性系统的标准契约，用 Swift 存放会被并发修改的数据之前，先确认你的应用接受这个契约。
-
-### 4.2 quorum：读写仲裁
-
-proxy 的仲裁规则是最终一致性在请求路径上的执行者。写入时，proxy 向 Ring 选出的 N 个副本节点并发发起写，收到**超过半数**（对默认 3 副本即 2 个）的成功响应就向客户端返回 2xx；未响应的副本不阻塞请求，其缺失由 replicator 补齐。若成功数不足半数，proxy 返回 5xx，客户端重试。读取时，proxy 按顺序尝试候选副本，校验时间戳与 ETag，读到最新数据即返回；首选副本无响应或数据陈旧时自动切换。
-
-这套机制里藏着 CAP 理论的一个活教材。写入多数派保证了**两个多数派之间必有交集**——只要集群多数节点存活，新写入总能被读到（配合 4.1 的版本校验），这实际上是 Swift 在网络分区时对一致性一侧的最低保障；但 Swift 并不追求严格的 C——分区期间少数派一侧依然可读（读到旧数据），可用性优先于一致性，这正是 AP 系统的标准取舍。值得一提的是，Swift 允许通过配置调节读写副本数（譬如读时多查一个副本以降低读到旧版的概率），但默认值始终围绕"多数派写入 + 校验式读取"——默认值暴露了一个系统的价值观，Swift 的价值观是可用与持久，而不是强一致。
-
-写入返回成功之后，一致性的收敛并未结束，而是转入后台的修复闭环。把"一次部分失败的写入"到"三副本重新一致"的全过程画出来：
+答案是四个常驻在每台存储节点上、彼此职责极度清晰的后台进程：`replicator`、`auditor`、`updater` 与 `expirer`。你可以顺着图 4 看清一次局部失败的写入是如何不依靠任何中心调度器、仅凭各节点的局部巡检就自动收敛回三副本一致状态的。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
-graph TB
-    W["写入：3 副本中 2 个成功<br/>proxy 返回 201"] --> GAP["副本 3 缺失该对象<br/>（集群处于不一致窗口）"]
-    GAP --> REP["replicator 周期巡检<br/>比对分区散列树"]
-    REP -->|"发现差异"| SYNC["rsync 式增量同步<br/>副本 3 补齐数据"]
-    SYNC --> OK["三副本散列一致<br/>收敛完成"]
-    OK --> AUD["auditor 持续抽读<br/>校验 ETag 与元数据"]
-    AUD -->|"发现静默损坏"| QUAR["坏文件隔离到待清理区"]
-    QUAR --> REP
+flowchart TD
+    W["写入成功（W=2 / N=3）<br/>proxy 返回 201 Created"] --> GAP["副本 3 缺失数据或处于旧版本<br/>（集群进入最终一致性窗口）"]
+    GAP --> REP["replicator 周期巡检<br/>比对分区 hashes.pkl 散列摘要"]
+    REP -->|"摘要不一致"| SYNC["按后缀目录执行 rsync 增量同步<br/>（同时遵循 .ts 墓碑压制旧 .data）"]
+    SYNC --> OK["三副本散列一致，收敛完成"]
+    OK --> AUD["auditor 后台持续抽读<br/>核对磁盘文件 ETag 与元数据"]
+    AUD -->|"发现静默损坏（bit rot）"| QUAR["把坏文件移入 quarantine 隔离区"]
+    QUAR -->|"触发本地缺口"| REP
     AUD -->|"校验通过"| OK
 
     classDef state fill:#44475a,stroke:#8be9fd,color:#f8f8f2
     classDef proc fill:#44475a,stroke:#ffb86c,color:#f8f8f2
+    classDef err fill:#44475a,stroke:#ff79c6,color:#f8f8f2
     classDef done fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+
     class W,GAP state
-    class REP,SYNC,AUD,QUAR proc
+    class REP,SYNC,AUD proc
+    class QUAR err
     class OK done
 ```
 
-这个闭环是 Swift 持久性承诺的执行机构，值得注意它的**自愈性**：闭环里没有任何一步需要人工介入，也没有任何一步依赖某个中心化的协调者——每个存储节点的 replicator 与 auditor 独立巡检自己应持有的数据，发现差异就地修复。去中心化的自愈让 Swift 在大规模集群上的运维心智负担极低：你不需要"调度"修复，只需要保证修复的原料（健康副本与网络带宽）在位。反过来，这也意味着修复的速度取决于巡检的周期与带宽的余量——4.3 节的 min_part_hours 与 5.2 节的"扩容步幅"约束，都是在为这个闭环的消化能力留余量。
+图 4 最终一致性窗口内 replicator 与 auditor 驱动的无中心自愈循环
 
-### 4.3 四个后台进程：auditor、replicator、updater、expirer
+如上图所示，整套自愈循环里没有任何中心协调节点发号施令，每个存储节点只盯住本机 Ring 里「应当属于自己」的分区目录，发现对端缺了就推过去，发现自己坏了就隔离重补。
 
-Swift 的最终一致性不是一句口号，而是由四个常驻后台进程具体执行的。它们是 Swift 架构里最容易被忽视、却最能体现工程功力的部分：
+在这四个进程里，最值得深挖的是 `replicator` 的增量比对技巧。假如一台存储节点上有几百万个对象文件，如果每一轮巡检都全盘扫一遍文件列表再跨网络比对，磁盘 IOPS 和内网带宽瞬间就会被打爆。
 
-| 进程 | 职责 | 类比 |
+为了解耦巡检开销与对象总数，Swift 在每个对象分区目录下维护了一个名为 `hashes.pkl` 的散列缓存文件，它把该分区下所有二级散列后缀目录（如 `a3f`）的内容摘要提前算好存下来；`replicator` 巡检时先跟远端对等节点交换各自这份轻量摘要表，摘要一致就直接跳过整个后缀目录，只有摘要对不上时才下钻执行 `rsync` 增量拷贝。
+
+而对于 `account` 与 `container` 层的 SQLite 数据库，`db replicator` 采用的则是另一套逻辑——由于直接 `rsync` 拷贝正在写入中的单文件 SQLite 库极易造成库损坏，它通过 SQLite 行级增量记录与数据库时间戳合并来完成同步，避免和对象文件混用同一种策略。
+
+另外三个后台进程各自兜住一类具体风险：`auditor` 负责对抗磁盘的静默损坏，一旦抽读发现文件实际 MD5 和 `xattr` 里的 `ETag` 对不上，就立刻把坏文件搬进 `quarantine` 隔离区，人为制造出「本机缺一份副本」的状态，紧接着让 `replicator` 从健康节点拉回完好副本；`updater` 负责消化对象写入时滞留在本地 `async_pending` 队列里的统计更新，确保容器和账号的对象计数最终追平；`expirer` 则专门扫描内部过期账户 `.expiring_objects`，把带有 `X-Delete-After`（相对秒数）或 `X-Delete-At`（绝对时间戳）请求头的对象按批清理。
+
+不过，这三类反熵后台进程在真实集群里绝不是「零成本的白捡保险」，它们的磁盘 I/O 与内网带宽账单必须提前算进容量规划里。
+
+先看 `object-auditor`：它在源码里实际上拆成了两个并行工作模式，一个是极轻量的 `ZBF`（Zero-Byte-Only Fast）模式，只做元数据打开检查和 0 字节损坏识别，避免读出整个对象体；另一个是吃重 I/O 的 `ALL` 模式，会逐个流式读完磁盘上的全部 `.data` 文件重新计算 MD5。你可以算一笔机械硬盘的时间账：一台节点插着 `12` 块 `12 TB` SATA 硬盘（总容量 `144 TB`），按 `60%` 填充率算约有 `86 TB` 真实数据，即便每块盘给 `auditor` 划出持续 `30 MB/s` 的顺序读限额，完整扫一轮全盘校验也需要约 `86 × 1024 × 1024 ÷ (12 × 30 × 3600) ≈ 70` 小时（近三天）；如果不配置 `files_per_second` 和 `bytes_per_second` 限流参数（也不配合 `ionice` 降优先级），`auditor` 会在后台疯狂抢占磁头寻道并把 Linux Page Cache 冲刷干净，直接把前台业务读请求的 p99 延迟顶高数倍。
+
+再看 `object-replicator` 的网络与进程开销：每个对象分区维护的 `hashes.pkl` 实际上缓存了该分区下最多 `4,096` 个三位十六进制后缀目录（`000` 至 `fff`）的文件名与时间戳摘要，每当有新对象写入，写入路径并不会立刻重算整个 `hashes.pkl`，而是只把对应后缀标记写入 `hashes.invalid` 队列，留给 `replicator` 下轮巡检增量刷新。当散列摘要对不上时，早期默认走 `rsync` 协议，虽然适合大文件批量传输，却依赖对端运行 `rsyncd` 且在海量碎小文件场景下会频繁 fork 进程带来明显的建连与 CPU 开销；因此现代 Swift 还提供了直接复用 `object-server` HTTP 连接的 `SSYNC` 同步协议，跳过外部 `rsync` 子进程开销，同时允许按 `concurrency` 与带宽上限约束跨 `zone` 复制流量，防止大比例扩容期间复制流量打穿机柜上联带宽。
+
+最后是经常被低估的 `object-updater`：在正常负载下，`async_pending` 目录几乎是空的，因为 `object-server` 会同步顺手通知 `container-server` 更新对象清单；但只要遇到某个热门大容器（例如所有业务线往同一个日志桶里高频并发写入数千万个小对象），单个 `container-server` 背后的 SQLite 文件就会爆发严重的行写锁竞争与超时，导致 `object-server` 不断把失败的更新请求扔进 `/srv/node/<dev>/async_pending/`。堆积起来的百万级小文件会迅速耗尽本地磁盘 `inode`，并让 `object-updater` 陷入持续的 `stat()` 扫描与 HTTP 重试风暴。面对这种单容器热点，单纯加大 `updater` 并发只会把 SQLite 压得更死，真正的架构解法是开启 Swift 2.18 之后引入的容器分片（Container Sharding），把一个过大的容器 SQLite 自动切分成多个独立分片分散到不同节点上并行承接写入。
+
+> [!warning] 注意：对象版本控制与过期删除的两条语义边界
+> Swift 通过容器属性 `X-Versions-Location` 提供了简易的对象版本控制，每次覆盖写或删除都会把旧版本转存进指定的版本容器里，不过你必须明确：第一，版本容器和源容器不能是同一个，且容量配额需要同时核算两处；第二，`expirer` 是异步周期扫描清理，对象到了过期时间点并不会毫秒级立刻消失，通常存在分钟级的延迟窗口，而且版本控制依然受「最后写入者胜（Last-Write-Wins）」时间戳规则支配，绝不能把它当作并发写锁来用。
+
+既然理解了这套底层机制，接下来我们就把视角切回真实线上排障，看看这套架构在生产环境里最容易出现的四种故障，以及如何用 Swift 自带的巡检工具快速把根因揪出来。
+
+值班时最常敲的一组命令是 `swift-recon` 和 `swift-dispersion-report`：
+
+```bash
+# 1. 检查全集群所有节点的 Ring 文件 MD5 是否完全一致
+$ swift-recon --md5
+===============================================================================
+--> Starting reconnaissance on 12 hosts (object)
+===============================================================================
+[2026-12-16 14:20:01] Checking ring md5sum
+10/12 hosts matched, 2 hosts unmatched.
+[!!] 10.0.2.19: 4a8d... != 9c1f...
+[!!] 10.0.2.20: 4a8d... != 9c1f...
+
+# 2. 检查磁盘使用率偏差、replicator 进度与 auditor 静默损坏计数
+$ swift-recon --disk --replication --auditor
+[disk_usage] low: 41%, high: 79%, avg: 58%, total: 480000 GB
+[replication_failure] low: 0, high: 4, avg: 0.3
+[object_auditor_stats_ALL] quarantined: 3
+
+# 3. 检查探针对象的副本分布达标率（实测持久性而非只信配置）
+$ swift-dispersion-report
+Queried 2621 containers for dispersion reporting, 0s, 0 retries
+100.00% of container copies found (7863 of 7863)
+There were 0 partitions missing one copy.
+Queried 2621 objects for dispersion reporting, 1s, 0 retries
+99.96% of object copies found (7860 of 7863)
+There were 3 partitions missing one copy.
+```
+
+上面这三段真实输出，简直就是一座小型故障现场的完整 X 光片：
+
+第一段 `swift-recon --md5` 直接抓出了最致命的隐患——`12` 台存储节点里有 `2` 台（`10.0.2.19` 和 `10.0.2.20`）还拿着旧版本的 Ring 文件。只要集群里存在哪怕一台节点拿着旧 Ring，请求就会被新旧两套视图路由到不同位置，制造出所谓的「幽灵副本」和磁盘冷热严重不均。
+
+所以生产排查的第一条铁律就是：**只要怀疑 Ring 不均、副本缺失或读写行为诡异，先查 `swift-recon --md5` 核对全节点 Ring 版本一致，再查 `ring-builder` 有没有未满足约束，最后核对各磁盘的 `weight` 是否与实际容量匹配。**
+
+第二段输出里 `low: 41%, high: 79%` 的磁盘使用率断层说明已经出现明显倾斜，而 `quarantined: 3` 则提示 `auditor` 实锤抓出了 3 个静默损坏文件，需要顺藤摸瓜检查对应节点的磁盘 `SMART` 健康度；第三段 `swift-dispersion-report` 通过往全集群均匀撒下探针对象，把纸面上的「3 副本配置」换算成了实测的持久性得分（`99.96%`，3 个分区各缺 1 份副本），它比单纯看进程存活可靠得多，如果某天它从 `99.96%` 持续下跌而不收敛，往往意味着 `replicator` 被堵死了。
+
+另外三类经典故障同样需要建立正确的处置反射：
+
+第一类是磁盘写满与 `507 Insufficient Storage`。很多新手看到客户端报 `507` 会下意识去重启 `proxy-server`，其实 `507` 是后端 `object-server` 拒绝写入的存储层报错，根因往往是权重配错（把 `1 TB` 盘配成了 `2000` 权重）或某个热点账号把少数分区打满了。处置时绝对不能直接 `rm` 磁盘上的对象文件去「腾空间」（那会人为制造副本缺口甚至引发墓碑异常），正确做法是在 Ring 里把该满盘权重调低或设成 `0` 先停止接收新写入，执行 `rebalance` 并全量推送 Ring 让 `replicator` 把数据安全迁走，随后再修盘或换盘重新入列。
+
+第二类是 `replication` 风暴。当一台宕机了好几天的存储节点重新开机入网，或者运维一次性往小集群里塞进了占比过半的新磁盘时，`replicator` 会瞬间并发拉起海量分区同步流量，把业务读写的网卡与磁盘 I/O 彻底打穿。防住它的短期手段是调低 `object-server.conf` 中 `[object-replicator]` 的 `concurrency` 与 `rsync_bwlimit` 参数，根本手段则是在变更规划期控制单次扩容步幅不超过集群当前容量的 `20%`，并且配合 `rebalance` 分批推送。
+
+第三类是容易被误诊为「数据回退 bug」的时间戳冲突。假设业务方抱怨某个对象刚刚明明更新成了新内容，过一会儿再读却偶尔回退成旧版本，而集群磁盘、网络与 `auditor` 全都一片绿色。这通常是并发覆盖写撞上了 `Last-Write-Wins` 时间戳仲裁——两个客户端几乎同时写同一个对象键名，落在不同副本节点上的时间戳在毫秒级竞态或 NTP 微小偏差下发生倒置，窗口期里不同副本各自胜出。解药不在存储侧而在应用侧：把容易发生并发覆盖写的对象改成带版本号或唯一 UUID 后缀的追加路径，让覆盖写退化为不可变追加写，冲突就从根源上消失了。
+
+## Swift 还是 Ceph RGW：把架构差异算成一张选型与容量账
+
+走到这里，我们已经把 Swift 的出身、三层架构、Ring 数学机制、自愈循环和典型故障全部摊开了，现在终于可以正面回答那个在社区里争论了十年的问题：在真实生产环境里新建对象存储时，到底该选 Swift，还是选 Ceph RGW？
+
+我们先别急着站队，把两套系统最核心的八个工程维度摆进同一张对照表里逐项过一遍，其中 Ceph RGW 的具体网关与多租户细节也可以参考 [[中间件/Ceph/09 RGW 对象存储——S3 兼容网关与多租户|Ceph RGW 篇]]。
+
+| 评估维度 | OpenStack Swift | Ceph RGW（基于 RADOS） |
 | :--- | :--- | :--- |
-| replicator | 副本同步：比对本地与远端的分区散列，把缺失或陈旧的数据推给对端 | 数据的"搬运工" |
-| auditor | 完整性巡检：持续抽读对象文件，校验 ETag 与元数据，发现损坏即隔离并触发修复 | 数据的"质检员" |
-| updater | 异步更新统计：高负载时 container 对 account 的计数更新走队列，由 updater 补发 | 账本的"补录员" |
-| expirer | 过期删除：执行 X-Delete-After 等过期指令，到点清理对象 | 数据的"殡仪员" |
+| 协议与 S3 生态 | 原生 Swift API 完整；S3 兼容靠中间件翻译，Multipart、Lifecycle、IAM 存在语义损耗 | 原生支持 S3 与 Swift 双协议，S3 生态兼容性已成为开源事实标准 |
+| 一致性模型 | 最终一致性（多数派写入 + 时间戳校验读取） | 强一致性（RADOS 主 OSD 同步复制到全部确认副本或纠删分片） |
+| 数据分布机制 | 离线 `Ring` 查找表，运行时 `O(1)` 内存查表，变更需全量推送 | 在线 `CRUSH` 算法推演，依靠 Monitor `cluster map` 自动演进 |
+| 架构与运维复杂度 | 组件极少、无强外部依赖、故障路径短且高度可预测 | MON、MGR、OSD、RGW 角色众多，PG、CRUSH 与 BlueStore 调优门槛陡峭 |
+| 统一存储能力 | 仅专注对象存储单一形态 | 一套底座同时提供 RBD 块存储、CephFS 文件系统与 RGW 对象存储 |
+| 硬件资源复用 | 需维护独立的对象存储物理集群，资源池隔离 | 可与 Cinder 块存储、Glance 镜像共用同一套存储集群，硬件复用度高 |
+| 社区活跃度与生态 | 进入成熟稳定维护期，核心大厂沿用但新增生态平缓 | 活跃度极高，云原生（Rook）与商业发行版支撑广泛 |
+| 典型规模边界 | PB 级至数十 PB 级静态对象、十亿级对象数量长期验证 | 同样经受超大规模生产验证，支持跨机房多站点（Multisite）复制 |
 
-replicator 是其中最核心的一个。它的工作方式是**散列比对而非逐文件传输**：每个分区目录维护一棵对象散列树，replicator 先比对两端的散列摘要，摘要一致则跳过整个分区，不一致才下钻到具体文件做增量同步——这与 rsync 的思路同源，但为 Swift 的目录结构做了定制。散列树让"检查是否有差异"的成本与数据总量解耦，replicator 因此可以高频巡检而几乎不产生 I/O，只在真正有差异时才动带宽。顺带一提，replicator 在对象层与数据库层的工作方式并不相同：
+这张表把两者的取舍照得清清楚楚。其实从技术史的角度看，**Swift 与 Ceph RGW 之间从来不是「谁淘汰了谁」的优劣之争，而是「纯对象专精」与「统一存储底座」的定位之争。**
 
-| 层次 | 同步对象 | 比对方式 | 触发方式 |
-| :--- | :--- | :--- | :--- |
-| object replicator | 分区目录下的对象文件 | 对象散列树逐级比对 | 周期巡检 + 本地变更 |
-| db replicator | account/container 的 SQLite 库 | 整库时间戳与行级合并 | 周期巡检 |
+如果把这场选型进一步压到架构评审会真正争吵的深水区，你会看到决定胜负的往往是三道硬邦邦的分水岭：
 
-数据库副本的同步比对象文件更微妙——SQLite 是单文件库，整库拷贝会撞上写入中的状态，db replicator 因此借用了 SQLite 自带的复制机制做行级合并，两套 replicator 各管一摊、互不越界。auditor 则回答另一个问题：静默损坏（bit rot）谁来发现？ 磁盘会在无报错的情况下悄悄损坏数据，RAID 与文件系统都未必能拦住，auditor 以持续抽读的方式给每份数据定期"体检"，发现校验不符就把坏文件隔离到待清理区，让 replicator 从健康副本重新补一份。检测与修复分离成两个进程，是职责单一原则在存储系统里的漂亮落地。
+第一道分水岭是一致性语义契约。Swift 选择最终一致性，哪怕发生机柜断电或网络分区，只要多数派节点存活就依然接纳写入，事后靠时间戳 `Last-Write-Wins` 与反熵进程收敛，窗口期内不同客户端可能看到短暂的旧版本或旧列表；而 Ceph RGW 依赖的 RADOS 是强一致架构，每次写入由主 OSD 同步复制给全部活跃副本并达到 `min_size` 才返回成功，任何网关读后写立刻全局可见，但代价是一旦某个 PG 存活副本跌破 `min_size` 就会果断停写阻塞（进入 `peering` 或 `inactive` 状态），宁可暂时不可用也绝不吐出陈旧分叉数据。
 
-updater 与 expirer 处理的是"热路径上做不完的事"。容器数量巨大时，每次对象写入都同步更新 account 的统计计数会成为瓶颈，Swift 的做法是把更新请求先落进本地队列，updater 异步消化——代价是 account 的统计数字短暂不准（对象写入了、账号的"对象数"还没加一），收益是写入热路径上少一次跨层事务。expirer 则把"对象自动过期"从请求路径挪到后台：客户端写入时带上 X-Delete-After（多少秒后删除），对象同时进入一个内部过期队列，expirer 按到点时间逐批清理。凡是能从关键路径上挪走的工作，都挪走——这四个进程合起来，就是这句话的完整注脚。
+第二道分水岭是小对象写放大与元数据瓶颈。写入一个 `16 KB` 的小对象时，Swift 会落成一个 XFS 普通文件、写一次 `xattr` 并触发一次容器 SQLite 记录更新，加上每次写入的 `fsync` 刷盘，机械硬盘的随机 IOPS 很快会成为上限；而在 Ceph RGW（BlueStore 引擎）里，虽然绕开了 POSIX 文件系统双重日志的开销，但每一个小对象依然要经历 RADOS 三倍网络复制、RocksDB WAL 写入与后续 Compaction，以及存储桶索引（Bucket Index）在 OMAP 中的更新——如果一个纯 HDD 集群没有为 BlueStore 的 `block.db` 和 WAL 单独配置 SSD/NVMe，也没有提前调大 `rgw_override_bucket_index_max_shards` 做桶索引分片，千万级小对象场景下的写放大与列举延迟毛刺同样会迅速失控。
 
-### 4.4 对象版本控制与过期删除
+第三道分水岭是统一存储的运维成本与故障爆炸半径。用一套 Ceph 集群同时扛下 Cinder RBD、Glance 和 RGW，确实砍掉了一半的物理机架闲置与两套存储团队的人力成本，但也意味着对象备份峰值、OSD 掉盘 Recovery 以及大版本升级都和生产云盘共享同一张底盘，必须依赖 CRUSH `device-class`（SSD 与 HDD 物理池拆分）和 `mClock` QoS 严格限流才能防止业务互踩；反过来，Swift 虽然要求你单独维护一套纯对象物理集群，但它把故障边界彻底物理隔离开来，并且把排障面压缩在了 HTTP、XFS 文件和一份静态 Ring MD5 之上，对于人数精简、只承接冷归档与静态文件的团队反而更省心。
 
-Swift 在 API 层面为"不可变对象"提供了两个逃生舱。其一是对象版本控制（versioning）：给容器配置版本位置（X-Versions-Location 指向另一个容器）后，对该容器内对象的每次覆盖写都会把旧版本存进版本容器，删除操作也只是把当前版本移入版本容器——误删误覆盖有了后悔药。其二是**过期删除**：4.3 节的 X-Delete-After 与绝对时间的 X-Delete-At，让"日志保留 30 天""临时文件当天清理"这类生命周期策略有了原生支持，不必外挂定时任务遍历删除。
+光有定性表格还不够，做基础设施选型最终总得落到容量和 I/O 的硬账本上。举个最常见的例子：假设你的团队接到一个需求，要为全公司的数据库与日志归档提供「每日增量 `5 TB`、保留 `365` 天」的对象存储服务。
 
-两个特性好用，但有几个边界要提前知道：
+我们来现场算一笔账：一年累计净数据量是 `5 TB × 365 = 1,825 TB`（约 `1.83 PB`）；如果采用标准 3 副本冗余，裸容量需求直接翻到 `1,825 × 3 = 5,475 TB`（约 `5.48 PB`）；再留出 `30%` 的安全余量用于应对 Ring 或 CRUSH 再平衡、单盘故障缓冲和业务突发增长，最终你需要采购规划的物理磁盘总池大约是 `5.475 ÷ 0.7 ≈ 7.82 PB`（若按在 `5.48 PB` 上直接加三成余量算，则是约 `7.12 PB`——两种口径都说明必须把总池放到 `7 PB` 以上，并且要提前按终局规模锁死 `part_power` 或 Ceph `pg_num`）。
 
-- 版本容器与源容器**不能是同一个**，且版本容器的写入不计入配额的地方各有约定，规划容量时两处都要算
-- 过期删除由 expirer 异步执行，**到期不等于立刻消失**，存在分钟级的清理延迟
-- 版本控制只对覆盖写与删除生效，并发写同一对象时的版本行为仍受时间戳仲裁支配，不能当作并发控制用
+算出容量账之后，还要接着问一句性能耦合账：如果机房里已经有一套跑着虚拟机块存储的 Ceph 集群，而且剩余可用空间确实塞得下这 `5.48 PB`，直接开启 RGW 固然省下了重建集群和双套运维团队的人力成本，但你必须核对清楚「夜间批量备份峰值」会不会把同一批 OSD 的磁盘 IOPS 与前端网络吞吐打满，进而反过来拖慢白天的云盘虚拟机响应——在统一存储里，不同业务是共穿一条裤子的邻居，一个业务的突发就是所有业务的延迟毛刺。
 
-两个特性都是容器级的开关，粒度粗但够用——Swift 对元数据功能的克制一如既往，它宁愿把复杂语义留给上层应用，也不愿在核心路径上堆砌特性。S3 的生命周期规则比它精细得多，但对"备份归档"这类主战场，Swift 的粗粒度版本与过期已经覆盖了九成的真实需求。
-
-### 4.5 与 S3 语义的对照——迁移者的对照表
-
-不少团队评估 Swift 时的实际处境是"应用已经按 S3 语义写的"，因此把两套 API 的关键概念做一次对照，比空谈兼容性更有用：
-
-| S3 概念 | Swift 对应物 | 语义差异 |
-| :--- | :--- | :--- |
-| bucket | container | 基本等价，命名规则略有差异 |
-| object | object | 等价，元数据键名前缀不同（x-amz- 与 x-object-） |
-| multipart upload | SLO（或 DLO） | S3 分片可并发补传，SLO 需预先规划清单 |
-| lifecycle rule | X-Delete-After / X-Delete-At | Swift 只有按对象过期，无前缀级规则引擎 |
-| versioning | X-Versions-Location | 语义相近，S3 版本可枚举恢复，Swift 靠版本容器管理 |
-| IAM policy | Keystone policy + ACL | 模型差异大，细粒度授权需中间件补足 |
-
-这张表的结论与 5.3 节的选型判断互为印证：Swift 的 API 是为自家语义设计的，S3 兼容是翻译出来的二手能力——轻度的对象读写翻译无损，但 multipart、lifecycle、细粒度 IAM 这些 S3 生态的"深水区"，翻译过去总有损耗。按 Swift 原生 API 写的应用享受最完整的语义，按 S3 写的应用迁移前要做兼容性盘点，这是两条路线之间不可省略的尽调动作。
-
----
-
-## 第 5 章 运维视角与选型——Swift 还是 Ceph RGW
-
-### 5.1 容量管理与监控指标
-
-Swift 的运维模型围绕一个简单的事实展开：**容量就是磁盘**。集群总容量等于所有磁盘权重对应的可用空间，扩容就是加盘、调权重、rebalance、推送 Ring 四步，缩容反向操作。因为对象不可变、无随机写，Swift 的磁盘负载模式非常友好——顺序写为主、无碎片、填充率由 Ring 精确调配，容量规划因此可以做得相当线性：业务增速乘以副本数，除以单盘容量，就是扩容节奏。这套可预测性是对象存储相对块存储（参见 [[云原生/OpenStack/08 Cinder 块存储——卷生命周期与 Ceph RBD 后端|08 Cinder 块存储]] 的 RBD 后端）在运维上的隐性红利。
-
-监控指标建议按三层组织：
-
-| 层次 | 关键指标 | 异常信号 |
-| :--- | :--- | :--- |
-| 服务层 | proxy 的请求速率、延迟分位数、5xx 比例 | 5xx 突增（往往是磁盘满或 Ring 不一致） |
-| 数据层 | replicator 的同步队列长度、搬迁吞吐、副本缺失计数 | 队列持续增长（搬迁速度跟不上变更速度） |
-| 硬件层 | 各磁盘使用率、auditor 发现的损坏数、磁盘错误计数 | 磁盘使用率偏离权重应有值、损坏数非零 |
-
-Swift 自带两个专用巡检工具值得写进值班手册：swift-recon 汇总集群各节点的状态（Ring 一致性、磁盘负载、复制统计），swift-dispersion-report 则从"持久性"角度做体检——它在集群里撒一批探针对象，检查每个探针的副本是否都落在应有的位置，以此量化"数据到底有多安全"。副本数是配置，持久性是实测，dispersion 报告就是把配置承诺换算成实测分数的那杆秤，建议每周跑一次并留存趋势。
-
-日常巡检则建议固化为一张命令清单，把问题消灭在爆发之前：
-
-| 命令 | 看什么 | 异常信号 |
-| :--- | :--- | :--- |
-| swift-recon --md5 | 各节点 Ring 文件一致性 | md5 不一致（推送不完整） |
-| swift-recon --disk | 各磁盘使用率与权重应有值 | 偏离超过数个百分点 |
-| swift-recon --replication | 复制进度与失败计数 | 失败计数持续增长 |
-| swift-dispersion-report | 副本分布达标率 | 低于 100% 且持续不收敛 |
-| swift-recon --auditor | auditor 的损坏发现数 | 非零（有静默损坏在发生） |
-| proxy 访问日志聚合 | 5xx 比例与延迟分位数 | 507 集中出现（磁盘满前兆） |
-
-巡检的价值同样在趋势而非快照：磁盘使用率每周的爬升斜率、dispersion 达标率的波动、auditor 损坏数的基线，这些趋势线才是"何时扩容、哪块盘该换"的决策依据。单次巡检只能证明"此刻没事"，连续的巡检数据才能回答"还能撑多久"——这与本系列监控篇的方法论完全同构。
-
-### 5.2 常见故障：Ring 不均、磁盘满与 replication 风暴
-
-Swift 的故障谱系不长，但有三类模式值得提前认识。
-
-**Ring 不均**：症状是部分磁盘使用率远超其他盘，根因几乎总是三类之一——权重配错（新盘权重没按容量设）、zone 拓扑不合理（builder 迭代不收敛，日志里有未满足项却没被处理）、Ring 推送不完整（部分节点拿着旧 Ring，数据按旧布局写入）。排查顺序正好按反方向来：
-
-1. `swift-recon --md5` 核对全节点 Ring 文件是否一致——不一致先补推送，问题往往到此结束
-2. 查 ring-builder 的迭代报告，看有无"未满足约束"的分区被静默放过
-3. 核对各设备的权重与实际容量是否对应，纠正后 rebalance
-
-Ring 是集群的宪法，宪法不一致，一切下游现象都是幻觉——这句口诀值得贴在值班台的显示器边上。
-
-**磁盘满**：对象写入失败，proxy 返回 507。Swift 对此有结构性防御——Ring 按权重调配填充率，各盘应当同步增长——但防御会被两件事击穿：一是权重与实际容量不符（配了 2TB 权重的 1TB 盘会先满），二是写入突发集中在少数分区（热点 account）。处置磁盘满不是简单清文件（对象文件删了会造成副本缺失），标准动作是：先摘除该盘的写入（Ring 里调低权重或标记故障），让 Ring 把新写入引走，再让 replicator 把该盘数据匀给别处，最后修复或更换磁盘后重新入列。存储运维的铁律：满盘的处置目标是"让它不再接收写入"，而不是"腾出空间"——后者治标，前者治本。
-
-三类故障之外，把值班中最常见的几个误判也归拢成清单，供对照自查：
-
-- 把 507 当成 proxy 故障——507 是 object-server 报告的存储层错误，先查磁盘再查进程，顺序别反
-- 把 replicator 队列增长当成故障——扩容后的队列增长是设计内的正常现象，只有"增长不停"才是异常
-- 把 dispersion 未达标当成数据丢失——未达标只说明副本位置未收敛，数据本身通常安然无恙
-- 把 Ring 推送当成可以分批拖延的事——新旧 Ring 并存期间集群行为不可预测，推送要在变更窗口内一次完成
-
-replication 风暴：一台宕机数日的节点重新上线，或一批新盘入列时，replicator 要在短时间内同步海量数据，复制流量可能挤占正常读写带宽，表现为集群延迟全面上涨。Swift 的缓解手段是限速（replicator 的带宽与并发可配）与分批（rebalance 后分多次推送 Ring，每次只挪一部分分区），但更根本的解法在规划期：扩容的步幅不要超过集群总量的两成，搬迁压力就永远在系统可消化的范围内。这与第 4 章的结论呼应——Swift 的所有后台机制都假设"变更是小步的"，把变更做成大跃进，再好的架构也会被自己的恢复机制拖垮。
-
-> [!warning] 一类容易被误诊的故障：时间戳冲突
-> 还有一类故障模式值得单独提醒：应用侧报告"对象内容偶尔回退到旧版本"，排查磁盘与网络均无异常。这往往是**并发覆盖写**撞上了 4.1 节的时间戳仲裁——两个写入者各写各的副本，时间戳新的胜出，但"新"的判定在每个副本上独立进行，窗口期内读到的版本可能来回摆动。这类问题的根因不在 Swift 而在使用方式：把"只应有一个写入者"的对象路径交给了多个写入者。处置方案在应用层——为对象路径引入版本号或唯一后缀（每次写入用新路径），让覆盖写变成追加写，冲突自然消失。存储系统的一致性语义是契约，违约的症状出现在存储侧，解药却常常在应用侧，排障时别只盯着集群日志。
-
-### 5.3 Swift 与 Ceph RGW 的选型对比
-
-行文至此，可以正面回答那个悬了五章的问题了。把两个系统放在同一张表里逐项过：
-
-| 维度 | Swift | Ceph RGW |
-| :--- | :--- | :--- |
-| 协议生态 | 原生 Swift API，S3 兼容靠中间件（成熟度一般） | 原生 S3 + Swift 双协议，S3 生态兼容性是事实标准 |
-| 一致性模型 | 最终一致（多数派写 + 校验读） | 强一致（RADOS 副本写全部确认） |
-| 数据分布 | 一致性哈希 Ring，离线构建、显式推送 | CRUSH，在线计算、map 自动演进 |
-| 运维复杂度 | 低：组件少、无强依赖、行为可预测 | 高：MON/OSD/MGR 多角色，参数空间大，调优门槛陡 |
-| 统一存储 | 否，只做对象存储 | 是，一套底座供 RBD/CephFS/RGW |
-| 硬件利用 | 对象存储专用集群，资源单一 | 与块存储共享集群，资源可复用 |
-| 社区活跃度 | 稳定维护，热度平平 | 活跃度高，生态与厂商支持广泛 |
-| 规模心智 | 十亿级对象、PB 级容量有长期生产验证 | 同样超大规模验证（Rook 等云原生场景加持） |
-
-逐项权衡下来，两条选型主线清晰可见。**如果你的需求是纯对象存储**——备份归档、日志留存、静态资源、图片视频——Swift 的优势是结构性的：组件少意味着故障模式少，最终一致意味着写入路径短，Ring 的显式性意味着行为可预测、排障有章法，且它不需要为"块存储"支付任何多余的复杂度。**如果你的需求是统一存储**——既要给虚拟机供块设备（Cinder 的默认后端），又要给容器供文件系统，还要顺带提供对象网关——Ceph 几乎是唯一解，RGW 是搭车的那一部分，此时为对象存储单独再养一套 Swift 反而是运维浪费。中间地带则要小心：需要 S3 协议与强一致的对象存储场景（譬如自建兼容 S3 的应用后端），RGW 是更顺的选择，Swift 的 S3 中间件兼容度不足以支撑重度 S3 语义的应用。
-
-选型之外，容量账也要算给读者看。以"每日增量 5TB 的备份归档、保留一年"为例：净数据量约 1800TB，3 副本下裸容量需求 5.4PB，再加三成余量应对再平衡与突发，规划 7PB 左右的磁盘池；若同样的负载放进已有 Ceph 集群，则要评估 OSD 的剩余容量能否再吃下 5.4PB 的对象流量，以及备份写入峰值（夜间批量）会不会挤占块存储的 IOPS——统一存储的账本是合在一起记的，一个业务的突发就是所有业务的邻居。这笔账没有标准答案，但它演示了选型落地的完整动作：语义需求定协议，容量与性能定底座，团队能力定运维形态。
-
-### 5.4 因地制宜
-
-最后收束全文。Swift 与 Ceph RGW 的十年之争，本质上不是技术优劣之争，而是**定位之争**：一个把对象存储做到深而专，一个把统一存储做到广而全。Swift 用最终一致性换来了写入路径的简洁与规模的从容，用 Ring 的显式性换来了运维的可预测，代价是放弃了强一致语义与 S3 生态的主场地位；Ceph 用 CRUSH 的在线计算与统一底座换来了场景通吃，代价是一套所有维度都在场的复杂系统。没有哪个是银弹——集群规模、协议需求、团队运维能力、是否已有 Ceph 底座，这四个问题各有答案之后，选型自然浮出水面。技术选型的第一职责从来不是找到"最好"的系统，而是找到与你的约束最匹配的那一个。
-
-把决策过程整理成一张流程图，供读者对照自己的处境：
+为了方便你在评审会上快速梳清决策主干，我把整个选型判断收敛成了下面这张决策流程图。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
-graph TD
-    Q1{"已有 Ceph 底座？<br/>（块存储/文件系统在用）"} -->|"是"| R1["直接启用 RGW<br/>对象需求搭统一底座的便车"]
-    Q1 -->|"否"| Q2{"重度依赖 S3 语义？<br/>（multipart/lifecycle/IAM）"}
-    Q2 -->|"是"| R2["优先 Ceph RGW<br/>S3 兼容是主场能力"]
-    Q2 -->|"否"| Q3{"纯对象存储场景？<br/>（备份/归档/静态资源）"}
-    Q3 -->|"是"| R3["Swift 是干净的选择<br/>组件少、行为可预测"]
-    Q3 -->|"否"| Q4{"需要强一致性读写？"}
-    Q4 -->|"是"| R2
-    Q4 -->|"否"| R3
+flowchart TD
+    Q1{"现有环境是否已经运行<br/>Ceph 集群且容量与 IOPS 有余量？"} -->|"是，且可隔离池/QoS"| R1["优先启用 Ceph RGW<br/>复用统一底座与既有运维经验"]
+    Q1 -->|"否，或需物理故障域完全隔离"| Q2{"业务是否重度依赖 S3 深水语义？<br/>（Multipart / Lifecycle / 细粒度 IAM）"}
+    Q2 -->|"是"| R2["选择独立部署 Ceph RGW<br/>原生 S3 协议兼容性风险最低"]
+    Q2 -->|"否"| Q3{"是否要求强一致性读后写？<br/>（写入后立即可跨节点读到最新）"}
+    Q3 -->|"是"| R2
+    Q3 -->|"否"| Q4{"是否属于纯对象存储归档/静态资源<br/>且团队偏爱极简可控运维？"}
+    Q4 -->|"是"| R3["选择 OpenStack Swift<br/>无强依赖、Ring 透明可预测"]
+    Q4 -->|"否"| R2
 
     classDef q fill:#44475a,stroke:#8be9fd,color:#f8f8f2
     classDef r fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+
     class Q1,Q2,Q3,Q4 q
     class R1,R2,R3 r
 ```
 
-流程图的每个分叉都对应本章的一个论断，但请把它当思考框架而非判决书——真实的选型还要叠加团队的技术栈熟悉度、招聘市场的人才供给、既有监控体系的覆盖范围这些"非技术权重"。至于 Swift 本身，它比 OpenStack 还年长，见证并参与了对象存储从概念到标配的整个历程，今天它依然是这个领域里设计最诚实、行为最透明的系统之一——读懂了它的 Ring，你读懂的不只是一个组件，而是所有大规模分布式存储共同的那条脊梁。
+图 5 面向容量、一致性与协议约束的 Swift 与 Ceph RGW 选型决策路径
 
----
+如上图所示，四个判断分叉点分别对应了现实中最硬的四条边界约束：已有底座复用度、S3 协议兼容性、一致性契约，以及运维复杂度承受上限。
+
+如果你正在建设的是一套给虚拟机供盘、同时还要接少量对象桶的私有云，为对象存储再独立养一套 Swift 集群通常是典型的运维浪费；反过来，如果你的业务完全是纯静态资源、日志备份或冷归档，不依赖复杂的 S3 策略引擎，且希望故障排查路径短到只看几份静态文件和本地日志，Swift 依然是分布式存储领域里设计最透明、行为最诚实的选择之一。
+
+需要明确的是，图 5 里的决策树只是一份技术约束骨架，真正拍板时你还要把「团队更熟悉哪套存储的故障排查」「招聘市场里 Ceph 和 Swift 的工程师供给比例」以及「纠删码（Erasure Coding）对冷归档裸容量成本的节省幅度」一并放进天平里——要知道，在 `1.83 PB` 净数据的冷备份场景下，纠删码（例如 `EC 8+3` 或 `EC 4+2`）可以把存储放大倍数从 `3.0` 压到 `1.375` 至 `1.5`，不过它也会带来更高的恢复读写放大与小对象开销，这一点在两套系统里都需要结合对象大小分布做实测验证。
+
+## 总结
+
+在今天这篇文章中，我为你详细讲解了 OpenStack Swift 对象存储的起源、核心架构、环状数据结构 Ring、后台自愈循环以及它与 Ceph RGW 的选型取舍。
+
+沿着整条推演主线，我们先从比 OpenStack 更早的 Cloud Files 出发，理解了 Swift 为何能摆脱外部组件依赖独立运行，又为何在 CAP 的天平上坚定选择最终一致性；随后我们剖析了「一横三纵」的全对称架构，看清了 `proxy-server` 中间件管道、SQLite 元数据层、普通文件加 `.ts` 墓碑布局、多数派写入仲裁以及 DLO 与 SLO 大对象边界；紧接着我们拆开了 Ring 最核心的 `partition` 中间层设计与 `swift-ring-builder` 实操，并与 Ceph CRUSH 的在线推演做了横向对照；最后借助 `replicator`、`auditor`、`updater`、`expirer` 四个后台进程、`swift-recon` 故障排查和 `7 PB` 归档容量账，把架构原理落到了真实运维决策上。
+
+说到底，读懂了 Swift 的 `partition` 与 Ceph 的 `PG`，你也就握住了理解几乎所有大规模分布式存储系统数据分布骨架的钥匙。而在前面十篇文章里，我们已经把 OpenStack 的全景、控制面地基、计算、网络、块存储、镜像与对象存储全部拆解完毕；接下来在下一篇文章中，我们将迈出真正把它推向生产的第一步——深入讲解如何用 Kolla-Ansible 把这套庞大的分布式系统容器化地部署起来，以及在现场变更、配置覆盖与 SLURP 滚动升级中如何守住回滚的底线。
 
 ## 参考资料
 
-1. OpenStack 官方文档——Swift 架构与 Ring：https://docs.openstack.org/swift/
-2. Swift 官方文档——Ring 与 ring-builder 机制说明：https://docs.openstack.org/swift/latest/overview_architecture.html
-3. Karger, D. et al.（1997），《Consistent Hashing and Random Trees: Distributed Caching Protocols for Relieving Hot Spots on the World Wide Web》
-4. DeCandia, G. et al.（2007），《Dynamo: Amazon's Highly Available Key-value Store》，SOSP '07
-5. Weil, S. et al.（2006），《CRUSH: Controlled, Replicated And Fully Distributed Hash Function》，FAST '06
-6. Rackspace 开源 Swift 与 OpenStack 诞生的社区史料（2010）：OpenStack 基金会发布记录
-7. 相关篇章：[[云原生/OpenStack/08 Cinder 块存储——卷生命周期与 Ceph RBD 后端|08 Cinder 块存储]] · [[云原生/OpenStack/09 Glance 镜像服务——镜像流水线与制作实战|09 Glance 镜像服务]] · [[云原生/OpenStack/01 OpenStack 全景——从 NASA 与 Rackspace 的联姻到开源云操作系统|01 OpenStack 全景]] · [[云原生/OpenStack/02 控制面三件套——MariaDB、RabbitMQ 与 Keystone|02 控制面三件套]]
-
----
-
-> [!note] 思考题
-> 1. 集群有 3 个 zone、副本数为 3，此时再新加第 4 个 zone 并扩容一批磁盘，Ring builder 会把新写入的副本均匀分布到 4 个 zone 吗？反过来，若集群只有 2 个 zone 而副本数为 3，builder 会怎么处理，运维日志里会看到什么？由此说明 zone 数量与副本数的匹配关系应如何写进新集群的规划清单。
-> 2. 某对象写入返回 201 成功后，客户端立刻发起读取，偶尔会读到 404 或旧版本，但稍后重试即恢复。请用本章的 quorum 仲裁、proxy 的元数据校验与 replicator 的补齐机制，完整解释这个现象的因果链；再设计一个应用层的规避方案（提示：写入后校验、版本号、容器元数据各能做什么）。
-> 3. 你的团队要为"每日增量 5TB 的备份归档"新建对象存储，现有环境已有一套承载虚拟机块设备的 Ceph 集群（OSD 使用率 55%）。请分别评估"在现有 Ceph 上启用 RGW"与"新建 Swift 集群"两条路线在容量规划、故障隔离、运维人力三个维度上的取舍，并给出你的选择与理由——如果备份流量的写入峰值可能拖慢块存储的 IOPS，你的结论会变吗？
+1. OpenStack Official Documentation, *Swift Architecture & Ring Overview*: https://docs.openstack.org/swift/latest/overview_architecture.html
+2. OpenStack Official Documentation, *Swift Ring Builder & Administration Guide*: https://docs.openstack.org/swift/latest/admin/objectstorage-ringbuilder.html
+3. David Karger et al., *Consistent Hashing and Random Trees: Distributed Caching Protocols for Relieving Hot Spots on the World Wide Web* (STOC '97): https://dl.acm.org/doi/10.1145/258533.258660
+4. Giuseppe DeCandia et al., *Dynamo: Amazon's Highly Available Key-value Store* (SOSP '07): https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf
+5. Sage A. Weil et al., *CRUSH: Controlled, Replicated, Scalable, Decentralized Placement of Replicated Data* (SC '06): https://ceph.io/assets/pdfs/weil-crush-sc06.pdf
+6. Ceph Official Documentation, *RADOS Gateway (RGW) Overview*: https://docs.ceph.com/en/latest/radosgw/

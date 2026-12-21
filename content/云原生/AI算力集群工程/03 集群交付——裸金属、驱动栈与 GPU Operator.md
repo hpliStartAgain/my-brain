@@ -1,281 +1,353 @@
 ---
-title: "集群交付——裸金属、驱动栈与 GPU Operator"
-date: 2026-12-01
+title: "03 集群交付——裸金属、驱动栈与 GPU Operator"
+date: 2026-12-16
 tags: [Kubernetes, 云原生, GPU, 运维, 容器]
-keywords: [GPU Operator, ClusterPolicy, 容器化驱动, NVIDIA Container Toolkit, nvidia-operator-validator, nvidia.ko, NCCL, DCGM Exporter]
-aliases: []
+keywords: [GPU Operator, ClusterPolicy, 容器化驱动, NVIDIA Container Toolkit, nvidia-operator-validator, nvidia.ko, NCCL, DCGM Exporter, CDI]
+aliases: [GPU集群交付, GPU Operator原理, 驱动与CUDA版本约束]
 ---
 
 # 03 集群交付——裸金属、驱动栈与 GPU Operator
 
 **摘要：**
 
-一台 GPU 服务器从机柜上架到能被 `kubectl` 调度起来跑训练，中间隔着九道工序：BIOS 与固件、操作系统、内核与内核头文件、GPU 驱动、CUDA 工具链、容器运行时、NVIDIA Container Toolkit、Device Plugin，以及把它们组织成一套可维护状态的 GPU Operator。每一道工序都有自己的版本约束，而且这些约束是单向咬合的：新驱动可以跑旧 CUDA 程序，反过来不成立；内核升了级，为旧内核编译的 `nvidia.ko` 立刻失效；toolkit 与底层 libnvidia-container 分包发布，版本一错位，容器里就没有设备节点。本文先把这条链条摊开，给出驱动与 CUDA、内核与内核模块、toolkit 与 libnvidia-container 三组约束的边界；再把 GPU Operator 拆成「一个控制器 + 一组由 ClusterPolicy 驱动的 DaemonSet」，说明它为什么是 Operator 而不是安装脚本，以及容器化驱动在内核升级与滚动升级上的真实代价；随后对照镜像预装、Operator 全自动、手工 Ansible 三条交付路径，与裸金属、直通虚机、vGPU 三种基础设施形态的取舍；最后给出一份十二项、每项都带命令与期望输出的验收清单。全篇的落点不是背下版本号，而是建立一条可复核的判断顺序：从内核态往上逐层确认，再谈容量与调度。
+一台全新的八卡 GPU 服务器插电上架后，`kubectl get nodes` 很快就会显示 `Ready`，但你提交的训练 Pod 依然可能卡在 `Pending` 里提示找不到 `nvidia.com/gpu`，或者直接报错 `no runtime for "nvidia" is configured`。原因在于从机柜通电到第一个 GPU Pod 跑通，中间串联着九道强耦合工序，分别掌握在服务器厂商、发行版维护者、CNCF 运行时社区、算法框架团队与平台运维团队五个不同组织手里：BIOS 与固件、操作系统、内核与头文件、GPU 驱动 `nvidia.ko`、CUDA 工具链、容器运行时、NVIDIA Container Toolkit、Device Plugin 以及把它们收敛为声明式终态的 GPU Operator。本文沿着「交付链条拆解 → 三组单向版本约束 → GPU Operator 与 ClusterPolicy → 容器化驱动升级代价与 validator 四段闸门 → 交付路径、底座形态与十二项验收清单」这条主线，带你理清向后兼容、次版本兼容与 `cuda-compat` 向前兼容三条规则，揭开 `nvidia-smi` 右上角 `CUDA Version` 的常见误读，拆解 `v25.10.0` 起默认开启的 CDI 规范注入与六项版本基线，讲透容器化驱动重启换件的五步停机窗口、`nvidia.com/gpu-driver-upgrade-state` 状态机与 `drain.enable` 误驱逐风险，并对比镜像预装、Operator 全自动与手工运维三条路径及裸金属、直通虚机、vGPU 三种底座形态的适用边界，最终给出一套从 `lsmod` 到 `all_reduce_perf` 且带归档要求与横向基线比对标准的十二项可复核验收闭环。
 
----
+## 节点显示 Ready 却跑不了卡：一条由五个团队共同咬死的链条
 
-## 第 1 章 从机柜到第一个 GPU Pod
+今天我和你分享的主题是：GPU 算力集群的交付工程，以及怎么把从裸金属上架到 Kubernetes 可调度算力之间那条容易互相咬死的软件链条真正管起来。
 
-### 1.1 一条被误认为一个软件的链条
+在上一篇文章 [[云原生/AI算力集群工程/02 GPU 硬件与互联拓扑——NVLink、NVSwitch 与 PCIe 的带宽账|GPU 硬件与互联拓扑]] 中，我们已经把一台机器内部三级带宽的物理账和 `nvidia-smi topo -m` 的拓扑约束彻底算清了。
 
-在 CPU 集群的语境里，交付一件相当轻的事：装好操作系统、装好容器运行时、把 kubelet 拉起来，节点进入 `Ready`，工作负载就能落上去。内核、驱动、运行时之间的耦合很浅，多数发行版组合都能直接工作。
+不过，再漂亮的物理连线，如果不能稳稳当当地变成 `kubectl get nodes` 下面可调度的 `nvidia.com/gpu: 8`，它就只是一排耗电发热的铁盒子。
 
-GPU 集群把这件事的复杂度提高了一个数量级。一台八卡服务器通电之后，`kubectl get nodes` 显示 `Ready` 只说明 kubelet 与 API Server 的心跳正常，它既不保证驱动装载成功，也不保证调度器看得见那一块块卡。从「机器在机柜里」到「训练任务拿到 `nvidia.com/gpu: 8`」，中间要做九件事，每一件都有自己的版本约束与失效模式，而且这些约束是串行咬合的——前面一环的版本选错，后面所有环都在错误的前提上搭建。
+在普通 CPU 集群里，交付其实是一件相当轻快的事：装好 Linux 操作系统、拉起 `containerd` 和 `kubelet`，节点一进 `Ready`，业务 Pod 就能无缝落上去运行。内核、驱动与容器运行时之间的耦合非常浅，绝大多数发行版组合随便拼一拼都能跑通。
 
-这九环是：
+可到了 GPU 集群现场，事情的画风一下子就变了。
 
-1. 上架与 BIOS、固件设置
-2. 操作系统安装
-3. 内核版本与内核头文件
-4. NVIDIA GPU 驱动（`nvidia.ko` 与用户态库）
-5. CUDA 工具链与 `cuda-compat` 一类兼容包
-6. 容器运行时（containerd 或 CRI-O）
-7. NVIDIA Container Toolkit 与 libnvidia-container
-8. NVIDIA Device Plugin
-9. GPU Operator（把 4 到 8 变成被控制器持续管理的状态）
+我见过太多次这样的尴尬场景：新批次 32 台八卡机器刚刚完成上架验收，运维同学兴奋地在群里贴出截图说「节点全部 `Ready` 了」，结果算法团队一提交训练作业，一半 Pod 死死卡在 `Pending` 提示 `Insufficient nvidia.com/gpu`，另一半 Pod 好不容易调度上去，又秒退报出 `no runtime for "nvidia" is configured`。
 
-> [!info] 本列的边界
-> 本列讲的是 xPU 算力集群从交付到治理的工程问题。GPU 硬件规格与互联拓扑的带宽账在 [[02 GPU 硬件与互联拓扑——NVLink、NVSwitch 与 PCIe 的带宽账]]；一张卡如何被切成多份、Device Plugin 的资源模型与 MIG 的隔离强度在 [[04 GPU 调度——Device Plugin、MIG 与共享方案]]；卡跑起来之后看什么指标、XID 怎么分类在 [[08 xPU 可观测——DCGM、XID 与慢节点检测]]。控制器与调和循环的一般原理不在这里重讲，见 [[09 控制器模式与协调循环：从 Deployment 到 Operator]] 与 [[12 CRD 与 Operator 模式：自定义控制器与扩展 K8s]]。
+之所以会这样，是因为 **`kubectl get nodes` 显示 `Ready` 只证明 `kubelet` 和 API Server 的心跳正常，它既不证明内核态的驱动模块装好了，也不保证容器里真能摸到那八张卡。**
 
-### 1.2 九个环节与各自的责任方
+把「机柜通电」到「容器拿到 `nvidia.com/gpu: 8`」这段黑盒拆开看，你会发现中间硬生生串联着九道环环相扣的工序：
 
-把这九环画成一条链，能看清一件容易被忽略的事实：整条链上真正属于「GPU 厂商」的只有第 4、5、7、8 环的软件部分，其余每一环的归属都在别处——BIOS 归服务器厂商，操作系统与内核归发行版与内核维护者，容器运行时归 CNCF 项目，第 9 环才轮到做集成的人。
+1. 上架与 BIOS、固件设置（`Above 4G Decoding`、`SR-IOV`、`IOMMU` 与 GPU 微码）；
+2. 操作系统安装（发行版与小版本号基线）；
+3. 内核版本与精准匹配的内核头文件（`kernel-headers` 或 `kernel-devel`）；
+4. NVIDIA GPU 驱动（内核态模块 `nvidia.ko` 与用户态动态库）；
+5. CUDA 工具链以及跨大版本补位用的 `cuda-compat` 兼容包；
+6. 容器运行时（`containerd` 或 `CRI-O`，参见 [[云原生/容器运行时与镜像原理/04 现代容器运行时链路——CRI、containerd、shim v2 与 runc 进程模型|现代容器运行时链路]]）；
+7. NVIDIA Container Toolkit 与底层 `libnvidia-container` 组件；
+8. NVIDIA Device Plugin（向 kubelet 上报 `nvidia.com/gpu` 资源并做健康检查）；
+9. GPU Operator（把第 4 到第 8 环收敛成由控制器持续维护的声明式状态）。
+
+顺手画一张责任归属图，你就会立刻看懂为什么 GPU 交付总是比 CPU 集群难上十倍。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
 flowchart LR
-    A[上架与 BIOS/固件] --> B[操作系统]
-    B --> C[内核与内核头文件]
-    C --> D[GPU 驱动 nvidia.ko]
-    D --> E[CUDA 工具链]
-    E --> F[容器运行时 containerd]
-    F --> G[NVIDIA Container Toolkit]
-    G --> H[Device Plugin]
-    H --> I[GPU Operator 接管持续状态]
-    C -. 内核版本约束模块编译 .-> D
-    D -. 驱动版本约束 CUDA 运行时 .-> E
-    G -. 与 libnvidia-container 同源分包 .-> F
-    I -. reconcile 前四环并校验 .-> D
+    B1["1. BIOS / 固件<br/>（服务器厂商）"] --> B2["2. 操作系统<br/>（平台团队）"]
+    B2 --> B3["3. 内核与头文件<br/>（发行版维护者）"]
+    B3 --> B4["4. GPU 驱动 nvidia.ko<br/>（GPU 厂商）"]
+    B4 --> B5["5. CUDA 工具链<br/>（框架 / 算法团队）"]
+    B5 --> B6["6. containerd / CRI-O<br/>（CNCF / 平台团队）"]
+    B6 --> B7["7. Container Toolkit<br/>（GPU 厂商 / 平台）"]
+    B7 --> B8["8. Device Plugin<br/>（平台团队）"]
+    B8 --> B9["9. GPU Operator<br/>（集成与控制面）"]
+
+    B3 -.->|"内核 ABI 强绑定模块编译"| B4
+    B4 -.->|"驱动上限单向约束运行时"| B5
+    B7 -.->|"与 libnvidia-container 同源分包"| B6
+    B9 -.->|"持续 reconcile 与校验"| B4
+
+    classDef hw fill:#44475a,stroke:#ffb86c,color:#f8f8f2
+    classDef os fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef gpu fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+    classDef op fill:#44475a,stroke:#ff79c6,stroke-width:2px,color:#f8f8f2
+
+    class B1 hw
+    class B2,B3,B6 os
+    class B4,B5,B7,B8 gpu
+    class B9 op
 ```
 
-按责任方拆开看，情况更清楚。同一台机器上，五个不同的组织在写同一份软件基线，任何一方独立升级，都会把整条链的平衡打破。这是交付困难的根源，跟技术本身是否复杂关系不大。
+图 1 从服务器上架到 GPU Operator 接管的九道串行工序与责任归属
 
-| 环节 | 交付物 | 失败时的表征 | 变更归属 |
-| :--- | :--- | :--- | :--- |
-| BIOS 与固件 | Above 4G Decoding、SR-IOV、IOMMU、GPU 微码 | 卡识别不全、PCIe 降速、虚机直通失败 | 服务器厂商 |
-| 操作系统 | 发行版与版本 | 驱动容器找不到对应包源 | 平台团队 |
-| 内核与头文件 | `kernel`、`kernel-headers`/`kernel-devel` | 驱动容器报无法解析内核版本 | 发行版 |
-| GPU 驱动 | 内核模块与用户态库 | `nvidia-smi` 失败、模块装载报错 | GPU 厂商 |
-| CUDA 工具链 | 运行时与编译器 | 应用报错要求更新驱动 | 框架/训练团队 |
-| 容器运行时 | containerd、CRI-O | 运行时找不到 nvidia 处理器 | 平台团队 |
-| Container Toolkit | 注入 GPU 的 hook 与 CDI 规范 | 容器内无设备、`no runtime for "nvidia"` | 平台团队 |
-| Device Plugin | 上报 `nvidia.com/gpu` 资源 | 节点可见但资源为 0 | 平台团队 |
-| GPU Operator | 上述组件的版本与状态 | 节点长期 `NotReady`、组件反复重启 | 平台团队 |
+如上图所示，整条链条上真正只归 GPU 厂商管辖的，其实只有第 4、5、7、8 环里的软件部分；其余环节分别攥在服务器厂商、Linux 发行版维护者、CNCF 运行时社区、算法框架团队和平台运维团队手里。
 
-### 1.3 失败会记在同一个账上
+拿最容易被人遗忘的第 1 环 BIOS 设置举一个真实反例。在一批新上架的八卡 80 GB 显存机型上，如果服务器厂商出厂 BIOS 默认关闭了 `Above 4G Decoding`（允许在 4 GB 以上物理地址空间映射大型 PCIe BAR），哪怕你后面操作系统、内核、驱动全装对了，开机时内核也无法为八块超大显存 BAR 分配地址窗口，结果就是 `lspci` 里要么少认两张卡、要么直接报错资源分配失败。同样地，如果打算做 PCIe 直通虚机或开启 GPUDirect RDMA，BIOS 里的 `SR-IOV`、`IOMMU`（Intel VT-d / AMD-Vi）以及 PCIe ACS 开关一旦配反，后半段软件栈怎么折腾都救不回来。
 
-链条串行的一个直接后果是：错误的现象出现在链尾，根因常常在链头。节点上 GPU Pod 起不来，可能是 Device Plugin 没上报资源，也可能是 toolkit 注入失败，但真正的起因可能是三个月前一次内核升级，让驱动模块再也编不出来。
+同一台服务器的软件基线同时由五个不同组织各写一段，任何一方悄无声息地独立升了一个小版本，都会把整条串联的平衡瞬间敲碎——交付之所以困难，根源往往不在某一项技术有多高深，而在多方变更耦合带来的失配爆炸。
 
-排障之所以会绕远路，是因为每一环的报错都在自己的抽象层讲自己的语言。内核说 `module verification failed`，驱动容器说 `Could not resolve Linux kernel version`，containerd 说找不到名为 `nvidia` 的运行时，kubelet 说 Pod 沙箱创建失败，调度器只说资源不足。同一件事故，五种叙述，而它们并不指向同一处。
+更折磨人的是，链条串行还会制造出极具迷惑性的「错误回声」。
+
+比如三个月前有人放开了 `unattended-upgrades` 自动升了一次内核，重启后 `nvidia.ko` 根本编译不出来；可是等到三个月后故障爆发时，内核日志说的是 `module verification failed`，驱动容器说的是 `Could not resolve Linux kernel version`，`containerd` 报错找不到 `nvidia` 运行时，`kubelet` 事件写的是 Pod 沙箱创建失败，而调度器只冷冰冰地扔出一句 `0/32 nodes are available: Insufficient nvidia.com/gpu`。
+
+同一件事故在五个抽象层讲出五种完全不同的方言，而它们全都在替链头那个失效环节背黑锅。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
 flowchart TD
-    S[节点 Ready 但没有 GPU 资源] --> A{驱动模块在不在}
-    A -- 不在 --> A1[内核与头文件不匹配<br/>重建驱动容器]
-    A -- 在 --> B{nvidia-smi 能不能出卡}
-    B -- 不能 --> B1[驱动与用户态库版本错位<br/>或卡本身故障]
-    B -- 能 --> C{容器里有没有设备}
-    C -- 没有 --> C1[toolkit 与运行时配置缺失]
-    C -- 有 --> D{资源计数正不正常}
-    D -- 为 0 --> D1[Device Plugin 未上报<br/>或被判为不健康]
-    D -- 正常 --> E[问题在调度侧<br/>不在交付侧]
+    S["节点 Ready 但 GPU Pod 跑不起来"] --> A{"内核态 nvidia.ko<br/>是否已装载？"}
+    A -->|"否"| A1["排查内核与头文件匹配度<br/>重编或重建驱动容器"]
+    A -->|"是"| B{"宿主机 nvidia-smi<br/>能否正常枚举全部卡？"}
+    B -->|"否"| B1["驱动与用户态库版本错位<br/>或物理卡/NVRM 故障"]
+    B -->|"是"| C{"容器内部能否<br/>看到设备节点？"}
+    C -->|"否"| C1["检查 Toolkit、CDI 规范<br/>或运行时处理器配置"]
+    C -->|"是"| D{"allocatable GPU 计数<br/>是否等于物理卡数？"}
+    D -->|"否（为 0 或缺卡）"| D1["检查 Device Plugin 状态<br/>与 XID 健康剔除日志"]
+    D -->|"是"| E["交付链本身已通畅<br/>问题转向调度器/配额侧"]
+
+    classDef q fill:#44475a,stroke:#f1fa8c,stroke-width:2px,color:#f8f8f2
+    classDef fix fill:#44475a,stroke:#ff79c6,stroke-width:1px,color:#f8f8f2
+    classDef ok fill:#44475a,stroke:#50fa7b,stroke-width:2px,color:#f8f8f2
+
+    class S,A,B,C,D q
+    class A1,B1,C1,D1 fix
+    class E ok
 ```
 
-这张图的取用顺序是自下而上的：先确认内核态有没有模块，再确认用户态能不能出卡，然后才看容器与资源计数。倒过来查，会花大量时间在调度器与 Pod 事件上兜圈子，而那里通常只是别人错误的回声。
+图 2 自下而上排查 GPU 节点就绪异常的判定顺序
 
----
+从上图中不难看出，交付顺序和排障顺序正好相反：搭集群是自下而上逐层叠加，排障时也必须死守自下而上的核验顺序，先确认内核模块在不在、再确认用户态出不出卡、然后才轮到容器注入和调度器计数。
 
-## 第 2 章 版本约束：一条会互相咬死的依赖链
+如果你倒过来一头扎进 `kubectl describe pod` 的调度事件里兜圈子，往往花掉整个下午也只能反复阅读最上层传递出来的回声。
 
-### 2.1 驱动与 CUDA：兼容只朝一个方向开放
+## 三组单向咬合的版本约束：驱动、内核与容器运行时
 
-把 GPU 软件栈的版本关系说成「驱动版本要大于等于 CUDA 版本」是不准确的，准确的说法是三条不同的兼容规则在同时生效。
+理顺了排障顺序，接下来我们必须把藏在第 3 到第 7 环里面的三组硬约束彻底扒开——它们之所以被称为「版本地狱」，是因为绝大多数兼容关系并不是对称的，而是严丝合缝地朝一个方向单向咬合。
 
-第一条是向后兼容（backward compatibility）。用旧版 CUDA 编译的程序，在新版驱动上可以直接运行，这条规则从 CUDA 早期就成立，也是整个生态能滚动升级的基础。
+第一组约束是 GPU 驱动与 CUDA 工具链之间并非一句「驱动版本 ≥ CUDA 版本」就能概括，而是由三条不同规则叠加生效的。
 
-第二条是次版本兼容（Minor Version Compatibility），从 CUDA 11 开始成为默认行为。它允许用同一个大版本族内任意 CUDA 工具链编译的应用，跑在「足够新」的驱动上。按 NVIDIA 官方兼容性文档的口径，CUDA 12.x 要求驱动不低于 525 分支，CUDA 13.x 要求不低于 580 分支；在此之上还有一条容易混淆的边界——同一大版本族内的工具链可以跨小版本运行，但功能集合受限。文档给出的三个限制值得记住：依赖新版本驱动才有的特性会返回 `cudaErrorCallRequiresNewerDriver`；编译到 PTX 的应用在旧驱动上会出运行时问题；编译时必须显式指定目标架构（`nvcc -arch=sm_xx`）。
+第一条规则叫向后兼容（Backward Compatibility）：用旧版 CUDA 工具链编译出来的二进制程序，直接扔到新版驱动上跑几乎永远没问题，这也是整个 GPU 生态能够做滚动升级的底气。
 
-第三条是向前兼容（Forward Compatibility），从 CUDA 10.0 引入，用于跨大版本族——让用新工具链编译的应用跑在旧驱动上。它不是驱动自身的能力，而是一个额外安装的兼容包，包名形如 `cuda-compat-<主版本>-<次版本>`，例如 `cuda-compat-13-5`，安装后驱动库落在 `/usr/local/cuda-13.5/compat/`，需要通过 `LD_LIBRARY_PATH` 或加载器配置让它被找到。这条路有明确的前提：只适用于 NVIDIA 数据中心 GPU、部分 NGC Server Ready 的 RTX 型号与 Jetson；只覆盖 CUDA，不覆盖 OpenGL/Vulkan 互操作；跨分支组合是否成立要查官方兼容矩阵，不能凭感觉配对。
+第二条规则叫次版本兼容（Minor Version Compatibility），从 CUDA 11 开始默认生效。它允许同一个大版本族里的任意 CUDA 工具链应用，运行在「足够新」的驱动分支上——按 NVIDIA 官方兼容性文档口径，CUDA `12.x` 要求驱动分支不低于 `525`，CUDA `13.x` 要求驱动分支不低于 `580`。
 
-三条规则合起来，能推出一个在交付现场最常被问错的问题的答案。`nvidia-smi` 右上角那一行 `CUDA Version: xx.x` 不是「本机装的 CUDA 版本」，而是「这个驱动能支持的最高 CUDA 运行时版本」。它反映的是驱动侧的上限，容器里实际装的是哪个 CUDA toolkit，`nvidia-smi` 根本不知道。把这一行当成 CUDA 版本去排障，方向从第一步就偏了。
+不过这条便利背后带着三个容易踩雷的硬限制：第一，如果业务代码调用了只有新版驱动才提供的新特性 API，在旧驱动上会直接抛出 `cudaErrorCallRequiresNewerDriver`；第二，编译输出为 PTX 中间码的应用在旧驱动上可能出现运行时编译兼容故障；第三，编译时必须显式传入目标计算能力架构参数（如 `nvcc -arch=sm_xx`）。
 
-还有一条容易被跳过的边界：驱动侧的兼容是**单向**的。新驱动跑旧程序可以，旧驱动跑新程序要么被次版本兼容兜住，要么必须上兼容包，兼容包本身还有矩阵限制。想通过「只升级容器里的 CUDA」来绕开驱动升级，多数情况下绕不过去。
+第三条规则叫向前兼容（Forward Compatibility），从 CUDA 10.0 起引入，专门用来解决「跨大版本族让新 CUDA 应用跑在旧驱动上」的僵局。需要注意的是，这并不是驱动自带的魔法，而是靠额外安装一个名叫 `cuda-compat-<主版本>-<次版本>` 的独立兼容包来实现——例如 `cuda-compat-13-5` 安装后，新驱动用户态库会落在 `/usr/local/cuda-13.5/compat/` 目录下，你必须正确配置 `LD_LIBRARY_PATH` 或动态加载器路径让进程优先找到它，否则磁盘上白装了兼容包，程序启动时依然会傻乎乎地去加载旧驱动库。
 
-### 2.2 内核与驱动模块：nvidia.ko 只在匹配的内核上成立
+而且向前兼容包的适用边界卡得很死：它只覆盖 NVIDIA 数据中心 GPU、部分 NGC Server Ready 的 RTX 型号以及 Jetson，只覆盖 CUDA 而不支持 OpenGL 或 Vulkan 互操作，跨分支到底能不能配对必须死查官方兼容矩阵，绝对不能凭感觉瞎凑。
 
-驱动不是一个纯用户态的库包。它的核心是一个内核模块 `nvidia.ko`，必须针对具体的内核版本、具体的发行版内核 ABI 编译出来，然后由内核装载。内核与模块之间的关系不像动态库与进程那样宽松，它是强绑定的：内核版本变了，原先编译好的模块要么装不上，要么装上了也不安全。
-
-这就解释了容器化驱动为什么必须把内核头文件当成依赖。GPU Operator 的驱动容器不是把一个预编译好的模块塞进内核，它在节点上执行安装，需要与运行内核版本精确对应的 `kernel-headers` 或 `kernel-devel` 包。当节点运行的 kernel 不是仓库里最新的那个版本，容器可能找不到对应版本的包头，官方文档记录的典型报错是 `Could not resolve Linux kernel version`。文档给出的绕行办法是把归档仓库（譬如 CentOS 的 vault）通过 ConfigMap 挂进驱动容器，让它能装到旧内核对应的头文件。
-
-反过来，内核升级的破坏力也是从这条约束来的。内核包一升级，重启后运行内核变了，为旧内核准备的模块不再匹配，`nvidia-smi` 会以「驱动没加载」这一类方式失败，卡在 `lspci` 里还看得见，在容器里却一个都看不见。内核自动升级与 GPU 驱动之间的冲突，几乎都是这一个机制造成的，后文第 9 章会专门复盘。
-
-### 2.3 toolkit、libnvidia-container 与容器运行时
-
-NVIDIA Container Toolkit 这一层常被当成一个包，实际是分工明确的一组组件。按官方安装文档的口径，在 Debian 系上一套完整的安装要装四个包：`nvidia-container-toolkit`、`nvidia-container-toolkit-base`、`libnvidia-container-tools`、`libnvidia-container1`，而且文档示例里这四个包用的是同一个版本变量。这不是排版偷懒，而是因为它们本来就是同源发布、内部协议对齐的一套东西：`nvidia-container-toolkit` 提供 `nvidia-ctk` 与运行时处理器，`libnvidia-container` 负责真正把设备节点与驱动库挂进容器。
-
-上层还要接住容器运行时。对 containerd，`nvidia-ctk runtime configure --runtime=containerd` 会写一个 drop-in 文件并调整 `config.toml` 的 `imports`，让运行时认识名为 `nvidia` 的处理器；CRI-O 走各自的 drop-in 目录。这一段配置的失效模式很典型：kubelet 尝试创建 Pod 沙箱时报 `no runtime for "nvidia" is configured`，说明运行时配置里没有这个处理器，而处理器是 toolkit 加进去的——所以这条报错的根因通常在 toolkit 启动失败，或者在驱动容器还没就绪时 toolkit 就抢先启动。
-
-版本错位的表现不像内核问题那么戏剧化：容器能起来，`nvidia-smi` 可能报 NVML 初始化失败，也可能干脆看不到设备；hook 报错被 kubelet 吞进 Pod 事件里，看上去像运行时故障。这一层的排障靠 `nvidia-ctk` 的版本、libnvidia-container 的版本与驱动版本三者对照，任何一个不知道版本，结论都不成立。
-
-### 2.4 打破约束会发生什么
-
-把三组约束和它们的破坏方式放在一张表里，交付时按图索骥，能省掉大量猜测。
-
-| 约束对 | 约束方向 | 典型破法 | 破掉之后的现象 |
-| :--- | :--- | :--- | :--- |
-| 驱动 ↔ CUDA 运行时 | 新驱动兼容旧 CUDA；旧驱动对新 CUDA 需要次版本兼容或兼容包 | 只升容器里的 CUDA 镜像，不动驱动 | 启动报错要求更新驱动，或 `cudaErrorCallRequiresNewerDriver` |
-| 驱动 ↔ CUDA 大版本族 | 跨大版本族要 `cuda-compat-<主>-<次>` 包 | 装了兼容包但没配 `LD_LIBRARY_PATH` | 兼容包在磁盘上，程序仍用旧驱动库 |
-| 内核 ↔ `nvidia.ko` | 模块必须对应运行内核 | 内核自动升级后重启 | 卡可见但驱动未加载，`nvidia-smi` 失败 |
-| 内核 ↔ 头文件包 | 驱动容器安装时需要精确匹配的头文件 | 节点运行旧内核，仓库已滚到新内核 | 驱动容器报无法解析内核版本，模块不编译 |
-| toolkit ↔ libnvidia-container | 同源发布，版本需一致 | 单独升级其中一个包 | hook 失败，容器内无设备节点 |
-| toolkit ↔ 容器运行时 | 运行时需被写入 nvidia 处理器 | 重装运行时覆盖了配置 | `no runtime for "nvidia" is configured` |
-| Device Plugin ↔ 驱动 | 插件通过 NVML 读设备 | 驱动在但插件版本过旧 | 资源计数缺卡，或 MIG 资源名不符 |
-
-```mermaid
-%%{init: {'theme': 'dracula'}}%%
-flowchart TB
-    subgraph kernel[内核侧]
-        K[Linux 内核版本]
-        H[kernel-headers / kernel-devel]
-        M[nvidia.ko 内核模块]
-    end
-    subgraph user[用户态]
-        D[GPU 驱动用户态库]
-        C[CUDA 运行时 / 工具链]
-        CC[cuda-compat 兼容包]
-    end
-    subgraph container[容器侧]
-        T[NVIDIA Container Toolkit]
-        L[libnvidia-container]
-        R[containerd / CRI-O]
-        P[Device Plugin]
-    end
-    H -->|精确匹配| M
-    K -->|强绑定| M
-    M -->|NVML 接口| D
-    D -->|支持上限| C
-    CC -.->|跨大版本族时补位| C
-    T -->|同源发布 版本一致| L
-    T -->|写入运行处理器| R
-    D -->|设备与库注入| L
-    P -->|读取设备清单| D
-```
-
-这张图给出的阅读顺序与交付顺序相反：交付是自上而下搭，排障是自下而上查。两者都成立，但混着用必然绕路。关于卡与卡之间、节点与节点之间的带宽如何构成训练的瓶颈，那个面向在 [[02 GPU 硬件与互联拓扑——NVLink、NVSwitch 与 PCIe 的带宽账]]，本列不再展开。
-
-### 2.5 一次交付要留下哪些版本
-
-版本约束之所以反复变成事故，一半原因在记录：交付单上写「驱动已装」，排障时要的是六项具体版本。缺了其中任何一个，上面三组约束的判定就只能靠猜。
+为了把这三条兼容规则在实际容器镜像里落到可执行的验证动作，我们来看一个非常典型的现场场景：宿主机还停留在稳定的 `535` 驱动分支（对应 CUDA 12.x），但算法团队急着验证一个刚基于 CUDA `13.x` 编译的新版推理容器镜像。如果在镜像启动前既没升级宿主机驱动、又没挂载对应的 `cuda-compat` 库路径，容器内程序一调用新运行时就会立刻报错。正确的核验步骤应当是进入容器确认兼容包动态库是否真的存在并且被 `LD_LIBRARY_PATH` 优先拾取：
 
 ```bash
-uname -r                                          # 运行内核
-dpkg -l | grep -E 'linux-headers|linux-image'     # 头文件是否与内核匹配
-nvidia-smi --query-gpu=driver_version --format=csv,noheader
-nvidia-ctk --version                              # toolkit 版本
-dpkg -l | grep -E 'nvidia-container-toolkit|libnvidia-container'
-containerd --version
+# 确认镜像或挂载卷内存在向前兼容动态库
+$ ls -l /usr/local/cuda-13.5/compat/libcuda.so*
+
+# 检查动态链接环境变量是否将 compat 目录置于系统库路径之前
+$ echo "$LD_LIBRARY_PATH"
+
+# 检查进程启动时实际加载的 libcuda.so 来自 compat 目录而非宿主机旧库
+$ ldd /app/my_cuda_bin | grep libcuda
 ```
 
-这六条命令的输出构成一份节点**版本基线**，应当随交付记录保存，而不是留在某次终端的滚动缓冲里。原因在前面的表格里已经给过：驱动与 CUDA 的边界靠驱动版本判断，模块编译靠内核与头文件判断，设备注入靠 toolkit 与运行时判断。四个判断，六条命令，缺一条就退化成经验判断——而经验恰好在事故当中最不可靠。
+你可以重点盯住最后一行 `ldd` 的输出：只要 `libcuda.so.1` 依然解析到 `/usr/lib/x86_64-linux-gnu/libcuda.so.1`，就说明 `cuda-compat` 只是安静地躺在磁盘上睡大觉，根本没有拦截住动态链接器的加载顺序；只有它指向 `/usr/local/cuda-13.5/compat/` 下面且硬件型号在支持矩阵之内，向前兼容才算真正生效。
 
----
+说到这里，我一定要顺手拆穿交付现场被问错频率最高的一个误读：你在终端里敲下 `nvidia-smi`，右上角那行醒目的 `CUDA Version: 12.x`（或者 `13.x`），它根本不是这台机器上安装的 CUDA Toolkit 版本，而是当前这份驱动最高能支持的 CUDA 运行时上限。
 
-## 第 3 章 GPU Operator：reconcile 出一组控制器
+换句话说，`nvidia-smi` 只管报告驱动这头的上限，至于你容器镜像里打包的到底是 CUDA 11.8、12.4 还是 12.8，`nvidia-smi` 一无所知。把右上角这个数字当成「机器已装 CUDA 版本」去查依赖报错，第一步就已经南辕北辙了。
 
-### 3.1 安装脚本与 Operator 的结构性差别
+第二组约束是 Linux 内核与 `nvidia.ko` 内核模块之间的强绑定。
 
-处理这条链条有两种思路。一种是写一套脚本，把九环依次装一遍，跑通就收工；另一种是装一个控制器，让它把「这台机器应该有驱动、有 toolkit、上报名为 `nvidia.com/gpu` 的资源」当成一个可以反复收敛的目标状态。
+很多刚从纯软件开发转做 AI 基础设施的同学，会下意识地把 GPU 驱动当成一个普通的 `.so` 动态库包。其实驱动真正的命脉在内核态的 `nvidia.ko` 模块上——它必须严格针对节点当前运行的内核版本号和发行版内核 ABI 编译出来，再由内核校验并装载进内核空间。
 
-两者的差别不在自动化程度，而在处理变化的能力。脚本的输入是人脑里的环境快照——作者当时知道内核是哪个版本、驱动要装哪一版、容器运行时配置文件在哪、节点上有没有预装的驱动。这些假设没有写在任何地方，所以脚本只能成功一次；节点扩容进来、内核升级、发行版换版，脚本就变成一份过期的说明书。
+一旦内核版本变了，原先编译出来的 `nvidia.ko` 就立刻失效：轻则装载失败，重则触发签名或符号校验错误。
 
-Operator 把这些输入显式化到一份 CR 里，再用调和循环把 CR 与现场对齐。它至少做三件脚本做不了的事。节点新加入集群时，标签出现，DaemonSet 自动补齐组件，不需要人工重新执行一次安装。内核或驱动版本变化时，控制器重新计算期望状态，把需要重建的组件重建。版本升级时按状态机滚动，每个节点的推进、暂停、失败都留下可观察的痕迹。
+这也正好解释了为什么后面的容器化驱动依然绕不开宿主机内核头文件这个依赖。GPU Operator 拉起的驱动容器，并不是把一个万能预编译模块直接往内核里一塞就完事，而是在目标节点上现场编译或校验安装，必须拿到与 `uname -r` 一模一样版本的 `kernel-headers` 或 `kernel-devel` 包。
 
-不过这不意味着 Operator 是「更聪明的安装脚本」。它引入的是另一种成本：排障从一层变成两层。第一层是 operand 为什么不健康，第二层是控制器为什么不去修它。前者是组件本身的问题，后者常常是标签、污点、RBAC 或 CR 配置的问题，两层混在一起看，最容易得出「Operator 有问题」这种没有信息量的结论。
+倘若节点为了稳妥而停留在某个较老的内核小版本上，而系统的软件源仓库早已经滚到了新版内核，驱动容器就会在启动时直接报错 `Could not resolve Linux kernel version`；此时官方文档给出的标准解法，是把发行版的归档仓库（例如 CentOS 的 vault 源）做成 ConfigMap 挂进驱动容器，让它能够精准抓取与旧内核对应的头文件。
 
-### 3.2 组件分工
+具体落到 Kubernetes 配置上，通常就是先在 `gpu-operator` 命名空间里创建一份包含归档源定义的 ConfigMap（键名为 `.repo` 文件），再在 `ClusterPolicy` 或 Helm 参数的 `driver.repoConfig.configMapName` 字段中引用它，示意片段如下：
 
-一次默认安装会在每个 GPU worker 节点上拉起一组工作负载，它们各管一段，而不是一个巨无霸容器。按官方文档的描述，默认安装会部署 NVIDIA GPU 驱动、NVIDIA Container Toolkit、NVIDIA Device Plugin、DCGM Exporter 与 MIG Manager，Node Feature Discovery 作为依赖默认也由 Operator 一并部署。
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: custom-vault-repo
+  namespace: gpu-operator
+data:
+  CentOS-Vault.repo: |
+    [vault-base]
+    name=CentOS Vault Base - Old Kernel
+    baseurl=http://<内部归档镜像源>/centos/$releasever/os/$basearch/
+    enabled=1
+    gpgcheck=0
+```
+
+在生产内网或离线机房环境里，这套 `repoConfig` 机制几乎是救命稻草：只要把与目标节点精确匹配的 `kernel-headers` 和 `kernel-devel` 镜像到内部 HTTP 归档源并挂进驱动容器，就能在不冒险重启升级全机房内核的前提下，稳稳当当地把 `nvidia.ko` 编译出来。当然，千万记得在验证完成后锁定内核版本，避免下次 `yum update` 又把整个问题原样重演一遍。
+
+第三组约束发生在容器侧：`nvidia-container-toolkit`、`libnvidia-container` 与容器运行时之间必须同源对齐。
+
+很多人以为 Toolkit 只是一个孤零零的命令行工具包，其实按 NVIDIA 官方安装文档口径，在 Debian 系发行版上一套完整的安装需要同时齐装四个版本严格一致的组件包：`nvidia-container-toolkit`、`nvidia-container-toolkit-base`、`libnvidia-container-tools` 和 `libnvidia-container1`（在官方示例命令里，这四个包共用同一个版本环境变量）。
+
+这是因为它们本来就是同源发布、内部调用协议紧耦合的一套组件：`nvidia-container-toolkit` 负责提供 `nvidia-ctk` 配置工具与运行时处理器入口，而真正干活、在容器启动刹那把 `/dev/nvidia*` 设备节点与宿主驱动动态库精准挂载进容器根文件系统的，是底层的 `libnvidia-container`。
+
+往上一层，Toolkit 还要接住宿主机上的容器运行时：对于 `containerd`，执行 `nvidia-ctk runtime configure --runtime=containerd` 会在配置目录里生成 drop-in 文件并修改 `/etc/containerd/config.toml` 中的 `imports`，把名为 `nvidia` 的处理器注册进去（`CRI-O` 则走对应的 drop-in 目录）。
+
+一旦这一步配置漏掉或者在重装 `containerd` 时被覆盖，kubelet 拉起 GPU Pod 就会当场报出 `no runtime for "nvidia" is configured`；而如果单独升级了 `toolkit` 却漏掉了 `libnvidia-container`，症状会变得非常诡异——容器表面上能启动，里面的 `nvidia-smi` 却报 NVML 初始化失败，或者压根看不到任何卡，真实 hook 报错往往被 kubelet 悄无声息地吞进 Pod 事件的角落里。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
 flowchart TB
-    CP[ClusterPolicy/cluster-policy] --> OP[gpu-operator 控制器 Deployment]
-    OP -->|生成并维持| DS1[nvidia-driver 驱动]
-    OP --> DS2[nvidia-container-toolkit]
-    OP --> DS3[nvidia-device-plugin]
-    OP --> DS4[nvidia-dcgm-exporter]
-    OP --> DS5[nvidia-mig-manager]
-    OP --> DS6[gpu-feature-discovery]
-    OP --> NFD[node-feature-discovery]
-    OP --> VAL[nvidia-operator-validator]
-    NFD -->|打 PCI 厂商标签| NODE[GPU 节点]
-    DS1 --> NODE
-    DS2 --> NODE
-    DS3 -->|上报 nvidia.com/gpu| NODE
-    VAL -->|校验通过后打 deploy 标签| NODE
-    NODE -->|标签 gate 各 operand 是否部署| OP
+    subgraph KRN["内核态强绑定层"]
+        K["Linux 运行内核 uname -r"]
+        H["kernel-headers / kernel-devel"]
+        M["nvidia.ko 内核模块"]
+    end
+    subgraph USR["用户态驱动与运行时层"]
+        D["GPU 驱动用户态库 / NVML"]
+        C["CUDA 工具链 / 应用镜像"]
+        CC["cuda-compat 兼容包"]
+    end
+    subgraph CTR["容器注入与编排层"]
+        T["nvidia-container-toolkit"]
+        L["libnvidia-container"]
+        R["containerd / CRI-O"]
+        P["NVIDIA Device Plugin"]
+    end
+
+    H -->|"版本精确匹配"| M
+    K -->|"ABI 强绑定"| M
+    M -->|"暴露 NVML 接口"| D
+    D -->|"单向决定最高运行时上限"| C
+    CC -.->|"跨大版本族补位<br/>需配 LD_LIBRARY_PATH"| C
+    T -->|"同源发布 版本严格一致"| L
+    T -->|"写入 nvidia handler 或 CDI 规范"| R
+    D -->|"注入驱动库与设备节点"| L
+    P -->|"通过 NVML 枚举与健康检测"| D
+
+    classDef k fill:#44475a,stroke:#ffb86c,color:#f8f8f2
+    classDef u fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef c fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+
+    class K,H,M k
+    class D,C,CC u
+    class T,L,R,P c
 ```
 
-| 组件 | 形态 | 职责 | 失败时的表征 | 依赖 |
+图 3 内核、驱动模块、CUDA 兼容包、Toolkit 与容器运行时的单向依赖图
+
+如上图所示，这三组约束像齿轮一样从左到右、从内核到容器层层咬死。为了不在未来每次故障复盘时翻遍聊天记录猜「这台机器当初装的是哪版软件」，我强烈建议你在每台 GPU 节点交付完成时，把下面六条命令的输出原封不动存成节点的「版本基线」归档起来。
+
+```bash
+# 1. 运行内核版本与对应头文件包是否齐备
+$ uname -r
+$ dpkg -l | grep -E 'linux-headers|linux-image'
+
+# 2. GPU 驱动精确版本号
+$ nvidia-smi --query-gpu=driver_version --format=csv,noheader
+
+# 3. Container Toolkit 与同源 libnvidia-container 分包版本
+$ nvidia-ctk --version
+$ dpkg -l | grep -E 'nvidia-container-toolkit|libnvidia-container'
+
+# 4. 宿主机容器运行时版本
+$ containerd --version
+```
+
+这六行输出恰好覆盖了前面三组约束的全部关键判据：第 1、2 行核验内核与头文件能不能编出模块，第 3 行判定驱动与 CUDA 之间的单向边界，第 4、5、6 行则彻底锁定容器设备注入路径是否自洽。交付单上光写一句「驱动已安装」毫无信息量，真正能在凌晨三点救命的，永远是这六行可比对的具体版本号。
+
+## 为什么必须上 GPU Operator：从 ClusterPolicy 到组件依赖链
+
+面对上面那九环工序与三组严酷的版本约束，工程团队自然会走到一个岔路口：我是自己写一套大而全的 Shell/Ansible 安装脚本逐台刷机省事，还是引入 NVIDIA GPU Operator 把它们全塞进 Kubernetes 控制面呢？
+
+其实，理解 GPU Operator 存在的意义，你只需要回想我们在 [[云原生/Kubernetes核心原理与架构/09 编排其实很简单——控制器模型、PodTemplate 与 Deployment 滚动更新机制|控制器模型]] 与 [[云原生/Operator与控制面扩展/01 从使用者到扩展者——CRD 扩展机制与 controller-runtime 的 Manager、Cache、Client|CRD 与 Operator 扩展机制]] 里反复强调过的那条铁律：脚本只处理「一次性安装时的环境快照」，而 Operator 处理的是「持续变化下的期望终态」。
+
+安装脚本的致命盲区在于，它的全部前提——当时内核是哪个版本、目标驱动用哪一版、运行时配置文件放在哪个路径、机器上有没有预装旧驱动——都藏在写脚本的人的脑子里，并没有声明成系统对象。
+
+因此脚本往往只能圆满成功一次：新机器扩容进集群、节点内核升级或者发行版换版之后，老脚本就立刻退化成一份过期的说明书。
+
+而 GPU Operator 把这些隐含假设全部显式写进了一份名叫 `ClusterPolicy` 的集群级自定义资源（CR）里，再用调和循环（Reconcile Loop）持续把现场状态往期望状态对齐：新节点加进集群并带上 GPU PCI 标签，DaemonSet 自动补齐整条组件栈；驱动或组件版本发生变更，控制器按状态机逐节点滚动推进、停顿与上报进度。
+
+不过，你绝对不能把 GPU Operator 浪漫地理解成「更聪明的安装脚本」——**它用自动化换来了另一重真实成本，那就是排障面从「组件本身」一层变成了「Operand 与控制器」两层。**
+
+在传统手工装机时代，驱动报错你只要查组件本身；上了 Operator 之后，第一层要查的是 Operand（如驱动容器、插件容器）本身为什么不健康，第二层要查的是 `gpu-operator` 控制器为什么压根没去创建或修复它——后者往往卡在节点标签、污点、RBAC 权限、Pod Security Admission（`privileged` 标签）或 `ClusterPolicy` 字段校验上。
+
+如果不先分清这两层，排障结论就会退化成毫无营养的一句「Operator 好像抽风了」。
+
+那么一次默认安装下去，`gpu-operator` 到底会在你的集群里拉起哪些协同工作负载呢？你可以直接看下面的结构图和组件分工表。
+
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart TB
+    CP["ClusterPolicy / cluster-policy<br/>（唯一集群级期望状态）"] --> OP["gpu-operator 控制器<br/>（Deployment）"]
+    OP -->|"部署并持续调和"| NFD["node-feature-discovery<br/>（探测 PCI 0x10de 厂商标签）"]
+    OP --> DS1["nvidia-driver<br/>（编译并装载 nvidia.ko）"]
+    OP --> DS2["nvidia-container-toolkit<br/>（配置运行时 / 生成 CDI）"]
+    OP --> DS3["nvidia-device-plugin<br/>（上报 nvidia.com/gpu）"]
+    OP --> DS4["nvidia-dcgm-exporter<br/>（:9400/metrics 遥测）"]
+    OP --> DS5["nvidia-mig-manager<br/>（按标签应用 MIG 几何）"]
+    OP --> DS6["gpu-feature-discovery<br/>（型号 / MIG 特征标签）"]
+    OP --> VAL["nvidia-operator-validator<br/>（四段 Init 体检闸门）"]
+
+    NFD --> NODE["GPU Worker 节点"]
+    VAL -->|"校验通过后打 deploy 标签"| OP
+    DS3 -->|"allocatable 资源计数"| NODE
+
+    classDef cr fill:#44475a,stroke:#f1fa8c,stroke-width:2px,color:#f8f8f2
+    classDef ctrl fill:#44475a,stroke:#ff79c6,stroke-width:2px,color:#f8f8f2
+    classDef ds fill:#44475a,stroke:#8be9fd,stroke-width:1px,color:#f8f8f2
+    classDef node fill:#44475a,stroke:#50fa7b,stroke-width:1px,color:#f8f8f2
+
+    class CP cr
+    class OP ctrl
+    class NFD,DS1,DS2,DS3,DS4,DS5,DS6,VAL ds
+    class NODE node
+```
+
+图 4 GPU Operator 通过 ClusterPolicy 调和各节点 DaemonSet 的控制面架构
+
+如上图所示，`gpu-operator` 并不是把所有功能打包进一个臃肿的巨无霸容器，而是拆成了一个控制面 Deployment 加上一组各司其职的节点级工作负载。
+
+| 组件名 | 部署形态 | 核心职责 | 典型失败表征 | 强依赖上游 |
 | :--- | :--- | :--- | :--- | :--- |
-| gpu-operator | Deployment | 调和 ClusterPolicy，生成各 operand | 组件不出现、CR 状态非 ready | 无 |
-| nvidia-driver | DaemonSet | 容器内安装驱动、编译装载模块 | 模块缺失，其余组件全部 `Init` | 内核头文件 |
-| nvidia-container-toolkit | DaemonSet | 写入运行时配置、生成 CDI 规范 | 容器无设备，报没有 nvidia 运行时 | 驱动 |
-| nvidia-device-plugin | DaemonSet | 上报 `nvidia.com/gpu`，健康检查 | 节点资源为 0 或少卡 | 驱动、toolkit |
-| nvidia-dcgm-exporter | DaemonSet | 暴露 `/metrics` 的 GPU 遥测 | 指标为空，可观测断链 | 驱动 |
-| nvidia-mig-manager | DaemonSet | 按节点标签应用 MIG 几何 | MIG 配置状态长期 pending | 驱动、MIG 机型 |
-| gpu-feature-discovery | DaemonSet | 打产品型号、MIG、共享策略标签 | 调度器无法按型号选节点 | device-plugin |
-| nvidia-operator-validator | DaemonSet | 跑四段校验决定节点是否就绪 | 节点长期无 GPU 资源 | 驱动、toolkit、插件 |
-| node-feature-discovery | DaemonSet + Deployment | 探测硬件并打标准标签 | 节点不被识别为 GPU worker | 无 |
+| `gpu-operator` | Deployment | 调和 `ClusterPolicy`，维护全部 Operand 生命周期 | 组件压根不创建、CR 非 `ready` | 无 |
+| `node-feature-discovery` | Deployment + DaemonSet | 探测硬件特征并打 `pci-10de.present` 等标准标签 | 新节点不被识别为 GPU worker | 无 |
+| `nvidia-driver` | DaemonSet | 在容器内安装驱动、编译并装载 `nvidia.ko` | 模块缺失，其余组件全部停在 `Init` | 内核头文件 |
+| `nvidia-container-toolkit` | DaemonSet | 写入运行时处理器配置、生成 CDI 设备规范 | 容器无卡、报缺 `nvidia` 运行时 | 驱动 |
+| `nvidia-device-plugin` | DaemonSet | 向上报 `nvidia.com/gpu` 资源并做设备健康检查 | 节点可用卡数为 `0` 或少卡 | 驱动、Toolkit |
+| `nvidia-dcgm-exporter` | DaemonSet | 在 `:9400/metrics` 暴露 GPU 遥测指标 | 监控指标为空、可观测断链 | 驱动 |
+| `nvidia-mig-manager` | DaemonSet | 根据节点标签自动下发 MIG 实例几何切分 | MIG 配置状态长期卡在 `pending` | 驱动、MIG 机型 |
+| `gpu-feature-discovery` | DaemonSet | 给节点打产品型号、MIG 能力与共享策略标签 | 调度器无法按机型筛选节点 | Device Plugin |
+| `nvidia-operator-validator` | DaemonSet | 运行四段顺序 Init 校验充当节点准入闸门 | 节点长期没有 `nvidia.com/gpu` 资源 | 驱动、Toolkit、插件 |
 
-这张表里最值得留意的是最后一列。依赖关系是一条直线：驱动不到位，toolkit 起不来；toolkit 不到位，插件没有设备可报；插件不到位，validator 的 `plugin-validation` 一定失败；validator 失败，节点上的其他组件不会被继续放行。所以看到一个组件 `Init:0/1`，正确的第一反应是去看它依赖的那个上游，而不是给它加资源或者重启它。
+读懂这张表的钥匙就在最右边一列：整条组件栈是一条单向直线依赖。驱动没起来，Toolkit 一定在等；Toolkit 没到位，Device Plugin 拿不到设备；插件没就绪，validator 里的 `plugin-validation` 必定卡住。所以在线上看到一堆 DaemonSet 全停在 `Init:0/1` 时，第一反应绝不是给它们调大内存限制或者疯狂重启，而是沿着最右列一路向上游溯源。
 
-### 3.3 节点准入靠标签，不靠直觉
+顺便解开两个在 GPU Operator 群里天天被提问的困惑。
 
-Operator 如何知道哪台机器是 GPU 节点？这里的原则是**标签决定归属**，不靠人工标注。第一层标签来自 Node Feature Discovery 的硬件探测，其中 `feature.node.kubernetes.io/pci-10de.present=true` 是关键，`0x10de` 是 NVIDIA 的 PCI 厂商号。
+第一个困惑是「为什么我的节点已经 `Ready`、宿主机 `nvidia-smi` 也正常出卡了，可集群里压根看不到 `nvidia-device-plugin` 的 Pod？」。
 
-组件是否落到某台节点，则取决于另一组标签。每个 operand 的 DaemonSet 用 `nvidia.com/gpu.deploy.<组件名>` 作为节点选择器，这些标签由控制器在合适的时候打上——包括 validator 通过之后才给下游组件打。这解释了两个常见困惑。
+原因在于 GPU Operator 的节点准入完全靠标签驱动，不靠猜：先由 Node Feature Discovery 探测到 NVIDIA 的 PCI 厂商号 `0x10de` 并打上 `feature.node.kubernetes.io/pci-10de.present=true`；再由控制器为每个 Operand 打上 `nvidia.com/gpu.deploy.<组件名>` 选择器标签——包括等到 validator 通过校验后才进一步放行下游组件。在灰度上线和维护窗口里，你也可以主动给节点打上 `nvidia.com/gpu.deploy.operands=false`（跳过该机全部组件）或 `nvidia.com/gpu.deploy.driver=false`（仅跳过驱动），代价是一旦忘记摘掉标签，排障时很容易以为这台机器「坏得莫名其妙」。
 
-其一，为什么节点 `Ready`、`nvidia-smi` 也能出卡，但 `nvidia-device-plugin` 的 Pod 根本不存在。因为 `nvidia.com/gpu.deploy.device-plugin` 这个标签还没被打上，而控制器在等 validator 的结论。其二，为什么在 GPU 节点上执行 `kubectl get ds -n gpu-operator`，所有 DaemonSet 的期望数都是 0。因为节点带了 `NoSchedule` 污点而 DaemonSet 没有相应容忍，官方排障文档记录的正是这个场景，处置办法是去掉污点或者给 DaemonSet 加容忍。
+第二个困惑是「为什么执行 `kubectl get ds -n gpu-operator` 发现所有 DaemonSet 的期望数（DESIRED）全都是 `0`？」。
 
-调试期间还可以主动干预：给节点打 `nvidia.com/gpu.deploy.operands=false` 可以让所有组件跳过这台机器，打 `nvidia.com/gpu.deploy.driver=false` 可以只跳过驱动。这两个开关在做分批上线和维护窗口时很有用，代价是它们属于非常规状态，排障时如果看到某台节点行为与集群其余节点不同，先检查这类标签。
+官方排障文档明确记录了最常见的原因：目标 GPU 节点身上带着 `NoSchedule` 污点，而对应的 DaemonSet 没有配置匹配的容忍（Toleration）。此外，如果集群启用了 Pod Security Admission（PSA），却忘了给 `gpu-operator` 命名空间打上 `privileged` 特权级别标签，或者 RBAC 收得太紧导致控制器连创建 DaemonSet 的权限都没有，表面症状同样是「什么也没拉起来，连报错都看不见」。
 
-还有一处与准入相关但常被漏掉的准备：Operator 自身与它的组件都需要较高权限。集群若启用了 Pod Security Admission，需要把 Operator 所在命名空间标为 `privileged`，官方安装步骤里专门列了这一步；RBAC 被收得很紧的集群里，症状通常是组件根本不出现，而不是组件报错，因为控制器连创建 DaemonSet 的权限都没有。这类失败看起来像「Operator 不工作」，实际是入口就被拦下了。
+在展开 `ClusterPolicy` YAML 之前，还有一个近两年影响极深的技术转向必须交代清楚，那就是 CDI（Container Device Interface）的全面接棒。
 
-### 3.4 CDI 带来的注入方式转向
+过去，容器拿到 GPU 靠的是让 Toolkit 往 `containerd` 或 `CRI-O` 里注册一个叫作 `nvidia` 的运行时处理器（再配合 `RuntimeClass` 挂载设备与动态库）；而现在，社区正全面转向标准化的 CDI——直接把每张 GPU 及其依赖库声明成一份标准的 JSON 或 YAML 规范文件，由容器运行时原生读取注入。
 
-容器拿到 GPU 的方式正在换代。过去 toolkit 往容器运行时里写一个名为 `nvidia` 的运行时处理器，RuntimeClass 指向它，由 hook 在容器启动时挂载设备与驱动库。现在的方向是 CDI（Container Device Interface），设备以 JSON 规范的形式声明，由运行时原生解析。
+按当前 GPU Operator 文档的 Helm 参数口径，自 `v25.10.0` 起 `cdi.enabled` 已默认设为 `true`，Operator 不再把 `nvidia` 运行时设为默认处理器，而是改用运行时的原生 CDI 支持（曾经的 `cdi.default` 字段也自 `v25.10.0` 起被忽略弃用；具体版本行为请以你部署版本的官方文档为准）。
 
-这个变化在版本上是有明确分界的。按当前 GPU Operator 文档的 Helm 参数说明，`cdi.enabled` 自 v25.10.0 起默认为 `true`，此时 Operator 不再把 `nvidia` 运行时配置成默认处理器，而改用 containerd 或 CRI-O 的原生 CDI 支持来注入 GPU；被弃用的 `cdi.default` 字段从 v25.10.0 起会被忽略。相关版本以对应版本文档为准。
-
-对交付的意义在于排障时不能只看一条线索。在较新的默认配置下，`no runtime for "nvidia" is configured` 这类报错本不该再出现；如果它出现了，说明 CDI 通道没建立起来，或者集群里混着旧版本的配置残留。反之，在明确关闭 CDI 的集群里，运行时处理器不存在才是第一个要查的点。
-
----
-
-## 第 4 章 ClusterPolicy：一份 CR 决定一条链
-
-### 4.1 字段地图
-
-GPU Operator 把「装什么、装哪个版本、怎么装」收敛到一份集群级的 CR：`ClusterPolicy`，实例通常名为 `cluster-policy`，**一份 CR 决定一条链**。查它的状态是一行命令，输出为 `ready` 才说明控制器认为当前配置已经收敛。
+你可以亲自在启用了 CDI 的节点上跑下面两条命令，亲眼看看现代 GPU 注入路径与过去到底有什么本质区别：
 
 ```bash
-kubectl get clusterpolicy
-# NAME             STATUS   AGE
-# cluster-policy   ready    2026-06-05T17:28:22Z
+# 查看节点上由 nvidia-ctk 生成的 CDI 设备规范文件摘要
+$ ls -l /etc/cdi/ /var/run/cdi/
+$ nvidia-ctk cdi list
+nvidia.com/gpu=0
+nvidia.com/gpu=1
+nvidia.com/gpu=all
+
+# 若仍使用旧版 runtime handler 路径，则检查 containerd 配置中是否存在 nvidia 段
+$ grep -n -A 5 'runtimes.nvidia' /etc/containerd/config.toml /etc/containerd/conf.d/*.toml 2>/dev/null
 ```
 
-一份能覆盖大多数场景的 CR 大致长这样。字段名与取值都取自当前版本文档，跨版本迁移时要对照自己集群的 CRD 校验，不要假设字段在所有版本上都存在。
+你可以重点比对这两套注入机制在 `containerd` 上的行为差异：旧路径高度依赖 `config.toml` 里手动拼进去的 `runtimes.nvidia` 二进制处理器钩子，一旦别的运维脚本重装 `containerd` 或者覆盖了 `config.toml`，整台机器立刻报 `no runtime for "nvidia" is configured`；而在 CDI 路径下，所有设备节点路径（`/dev/nvidia0`、`/dev/nvidiactl`、`/dev/nvidia-uvm`）、宿主机挂载的 `.so` 库列表与环境变量，全都白纸黑字地写进一份遵循统一 Schema 的 `/var/run/cdi/nvidia.yaml`（或 `/etc/cdi/nvidia.yaml`）规范里，由 `containerd` 开启 `enable_cdi = true` 后原生解析注入，彻底消除了非标运行时钩子的耦合隐患。
+
+当然，这也给老运维提了个醒：如果集群正处在从旧版 GPU Operator 向 `v25.10.0+` 跨版本升级的过渡期，排查容器内看不到卡时，第一件事就是先确定当前节点走的是 CDI 规范还是旧版 `nvidia` 运行时处理器，否则拿老经验去翻 `config.toml` 里的 `default_runtime_name` 只会越查越糊涂。
+
+接下来，我们直接打开一份能覆盖大多数自建集群场景的 `ClusterPolicy` 实例 YAML，逐个看懂核心开关往两个方向拨各自要付出什么代价。
 
 ```yaml
 apiVersion: nvidia.com/v1
@@ -284,10 +356,10 @@ metadata:
   name: cluster-policy
 spec:
   driver:
-    enabled: true                 # 预装驱动的集群必须设为 false
-    version: ""                   # 留空由 Operator 选择默认驱动，具体版本以对应版本文档为准
+    enabled: true                 # 节点已有预装驱动时必须改为 false
+    version: ""                   # 留空则使用 Operator 默认驱动版本
     kernelModuleType: auto        # auto / proprietary / open
-    usePrecompiled: false         # true 时 version 填分支号，如 525
+    usePrecompiled: false         # true 时 version 需填写分支号（如 525）
     upgradePolicy:
       autoUpgrade: true
       maxParallelUpgrades: 1
@@ -296,7 +368,7 @@ spec:
         force: false
         timeoutSeconds: 300
       drain:
-        enable: false             # 默认关闭，开启会驱逐节点上所有 Pod
+        enable: false             # 默认关闭；开启后会驱逐节点上全部 Pod
   toolkit:
     enabled: true
     env:
@@ -316,75 +388,48 @@ spec:
     enabled: true
 ```
 
-把其中会影响交付节奏的参数单独拎出来，标清往两个方向调各自付出什么，比死记默认值更有用。
+核验这份配置有没有成功收敛，只需要敲一行 `kubectl get clusterpolicy`，看到状态变成 `ready` 才算控制器认为整条链对齐了。上面这份 YAML 里有几个直接决定交付节奏与安全半径的关键旋钮，值得逐个把权衡摆在桌面上：
 
-| 字段 | 作用 | 调大/调严的代价 | 调小/调松的代价 |
-| :--- | :--- | :--- | :--- |
-| `driver.version` | 指定驱动版本 | 追新可拿到新卡支持与新特性，但每换一次就是全集群停机换件 | 保守版本稳定，但可能无法支撑新 CUDA 或新卡型 |
-| `driver.kernelModuleType` | `auto`/`proprietary`/`open` | 选 `open` 便于配合新内核与部分新特性，但旧卡型不支持 | 选 `proprietary` 覆盖广，但新内核适配更慢 |
-| `driver.usePrecompiled` | 用预编译模块容器 | 省掉节点编译时间，但只覆盖文档列出的发行版 | 关掉最通用，代价是每个节点都要现场编译 |
-| `upgradePolicy.maxParallelUpgrades` | 并行升级节点数 | 调大缩短窗口，但故障面同时放大 | 调小更稳，集群大时窗口按节点数线性拉长 |
-| `upgradePolicy.maxUnavailable` | 允许同时不可用比例 | 放宽能提速，但滚动期间可用算力下降 | 收紧更安全，可能与并行数互相压制而停滞 |
-| `upgradePolicy.drain.enable` | 驱逐兜底 | 开启后能清掉不守规矩的 GPU 负载，但会驱逐节点上所有 Pod | 关闭更温和，但残留进程会让模块卸载失败 |
-| `upgradePolicy.gpuPodDeletion` | 先删 GPU Pod | 激进删除能推进升级，但会打断长训练任务 | 保守等待更安全，但队列里的任务可能让升级长期停在原地 |
-| `cdi.enabled` | 用 CDI 注入设备 | 打开是新路径，排障资料少 | 关闭回退旧处理器，长期看是技术债 |
-| `mig.strategy` | `single` 或 `mixed` | `mixed` 支持多 profile，但资源名碎片化 | `single` 清单简单，但要求每卡 MIG 几何一致 |
+- `driver.kernelModuleType` 可以在 `auto`、`proprietary` 和 `open` 之间切换：选 `open` 更容易跟进新内核与新一代架构特性，但老卡型不支持；选 `proprietary` 覆盖面更广，但适配新内核往往慢半拍。
+- `driver.usePrecompiled` 打开后能直接拉取预编译模块容器，省掉每台机器现场编译的时间，代价是仅覆盖官方文档列出的发行版矩阵，且 `driver.version` 必须改填驱动分支号（如 `525`）而不是完整小版本号；关掉它最通用，代价是每台机器冷启动都要自己编一次模块。
+- `upgradePolicy.maxParallelUpgrades` 和 `maxUnavailable` 共同约束滚动升级的速度与爆炸半径：调大能压短升级窗口，但同时停机的算力池面跟着扩大；调小更稳当，但千卡集群的升级总时长会线性拉长，甚至当两个参数互相卡死时直接导致升级队列长期停滞。
+- `upgradePolicy.gpuPodDeletion`（含 `force` 与 `timeoutSeconds`）和 `drain.enable` 决定怎么处理「正在占用 GPU 的业务负载」：放宽超时等待并关闭强杀对长跑训练任务最友好，代价是一旦有僵尸测试容器赖着不退就会把整个升级窗口拖死；打开 `force: true` 或 `drain.enable: true` 能强力清场推进升级，代价是随时可能无差别打断正在跑关键实验甚至非 GPU 服务的节点负载。
+- `mig.strategy`（在开启 MIG 的集群里）提供 `single` 和 `mixed` 两档：`single` 要求每张卡切成完全一致的几何形状，清单极简；`mixed` 允许混配多种规格，代价是节点上报的资源名迅速碎片化。
 
-### 4.2 driver.enabled 的判据
+再单独讲一下极其容易被误读的 `driver.enabled` 分支。当节点镜像里已经预装了驱动（如云厂商 GPU 镜像或 DGX Base OS），正确的做法是把 `driver.enabled` 明确设为 `false`；不过就算你忘了关，GPU Operator 也没有傻到直接覆写覆盖——它的 init container 会先探测宿主机预装驱动，给节点打上跳过标记后自行退出，不再调度驱动 Pod，并继续放行 Toolkit 与后续组件。在线上看到驱动 Pod「启动一半自己退出了」，先别当 Bug 追，看清楚是不是走到了预装检测分支。
 
-`driver.enabled` 默认为 `true`，含义是「由 Operator 在容器里装驱动」。把它设为 `false` 的场合是节点上已经有驱动——云厂商镜像、DGX Base OS、或者用配置管理工具统一推的驱动。
+在真实的混合部署场景里，你还会碰到两种常见组合：第一种是「驱动容器化、但 Toolkit 预装」，因为容器化驱动把安装目录放在 `/run/nvidia/driver` 而非系统根目录，此时你必须把 `/etc/nvidia-container-runtime/config.toml` 里被注释掉的 `root` 项指向 `/run/nvidia/driver`，同时设置 `toolkit.enabled=false`；第二种是「驱动和 Toolkit 全预装」（典型的 DGX Base OS），此时同时把 `driver.enabled=false` 和 `toolkit.enabled=false`，并提前确认运行时默认入口已经是 `nvidia`（或相应 CDI 配置就绪）。
 
-这里有一个会被误读的行为。如果节点上已装驱动而你没有设 `driver.enabled=false`，驱动的 init container 会检测到预装驱动，给节点打上标记，然后驱动 Pod 终止并不会再被调度到该节点，Operator 继续启动 toolkit 等后续组件。看上去像「驱动装了一半自己退了」，实际是设计好的分支。知道这一点，就不会去追一个不存在的故障。
+> [!note] 备注：驱动升级时千万别忽视 `k8s-driver-manager` 这个隐藏角色
+> 很多人去翻驱动 Pod 的日志时，只知道看主容器 `nvidia-driver-ctr`，其实真正负责在安装或升级前干脏活的，是排在前面的 init container `k8s-driver-manager`。正是它在升级窗口里按顺序停掉 GPU 客户端进程、卸载宿主内核里旧的 `nvidia.ko` / `nvidia_uvm` 模块（哪怕只剩一个挂着 `/dev/nvidia*` 文件句柄的孤儿进程都会让卸载直接卡住），然后才把舞台交给主容器去编译和装载新版本模块。因此，只要看到驱动 Pod 长期停在 `Init` 状态不动，先查 `k8s-driver-manager` 往往一秒就能抓到那个不肯放开设备句柄的钉子户进程。
 
-判据可以简化为三个问题。驱动是否需要由平台团队统一控制版本？内核是否会被频繁升级？节点是否只有一种操作系统？
+需要牢牢划清一条边界：用 `ClusterPolicy` 统一管理容器化驱动时，所有 GPU Worker 节点必须是同一种操作系统版本。如果你的机房历史包袱重、同一座集群里混跑着多个 OS 版本或差异巨大的内核，硬套单份 `ClusterPolicy` 是走不通的，必须切到按节点池划分的 `NVIDIA Driver` CRD 模型。
 
-三个都是「是」，容器化驱动合适，因为版本与配置集中在 CR 里，内核变化时控制器会重建。出现「节点上已经有厂商维护的驱动与固件组合」或者「驱动必须装配在系统镜像里以满足合规」这类约束，就设 `driver.enabled=false`，把驱动交给镜像与配置管理，Operator 只负责后面几环。
+这里顺便帮你在脑海里算清一个常见架构选择题：既然同一座集群里混跑了 Ubuntu 22.04 和 Rocky Linux 9 两种 OS 的 GPU 节点，我是该用按节点池拆分的 `NVIDIA Driver` CRD 把它们养在同一座 Kubernetes 集群里，还是干脆直接拆成两套物理独立的集群呢？其实判据很简单：如果两批机器共用同一套训练调度队列、共享存储和统一的租户配额，拆成两座集群会制造新的资源孤岛和调度碎片，用 `NVIDIA Driver` CRD 在控制面按 `nodeSelector` 隔离驱动镜像更加划算；相反，如果这两批节点本来就分属完全不同的业务域（比如一套跑保密推理、一套跑千卡预训练），且网络隔离与变更窗口要求迥异，直接拆集群反而能大幅压缩控制面爆炸半径。
 
-### 4.3 预装与容器化的混合形态
+## 容器化驱动的真实代价：升级状态机与 validator 四段闸门
 
-真实集群里更常见的是混合：驱动预装，toolkit 容器化；或者两者都预装，只让 Operator 管插件与 exporter。这两种形态都有明确的配置要求。
+聊到这里，很多团队都会觉得容器化驱动简直完美无缺，但我们必须冷静下来算清它背后的真实代价——容器化驱动绝对不是「把应用塞进 Docker 镜像，随手重启就能热更新」。
 
-驱动容器化但 toolkit 预装时，要把 toolkit 配置里的 root 指向驱动容器的安装目录，因为容器化驱动把驱动装在 `/run/nvidia/driver`，而 toolkit 默认在根目录找驱动库。官方文档给的做法是改 `/etc/nvidia-container-runtime/config.toml` 里被注释掉的 `root` 一行，并让 `toolkit.enabled=false`。
+官方文档对驱动升级的描述非常克制却直击要害：驱动容器真正持有的不是普通进程状态，而是已经装载进 Linux 内核空间的内核模块；**任何驱动 Pod 的重启，本质上都是一次带停机窗口的「内核模块换件作业」。**
 
-驱动与 toolkit 都预装时（DGX Base OS 这类场景），`driver.enabled=false` 与 `toolkit.enabled=false` 要同时设置，并且安装前必须确认容器运行时的默认运行时是 `nvidia`。
+一次完整的驱动容器滚动升级，底层必须老老实实地走完五个串行动作：先禁用所有正在访问驱动的客户端进程，再把旧版本 `nvidia.ko` 从内核卸载掉，随后拉起新版本驱动 Pod，在节点上安装并装载新模块，最后恢复客户端放行。这意味着哪怕只是重启一次驱动 Pod，这台机器上的加速卡也会短暂从操作系统视野里蒸发掉，并且容器化丝毫没有消灭内核头文件依赖，它只是把编译环境从宿主机搬进了驱动容器里，还顺带把体积极大的驱动镜像拉取时间也记进了每台节点的冷启动成本里。
 
-还有一条边界值得提前确认：使用 ClusterPolicy 管理驱动时，所有运行 GPU 负载的 worker 必须是同一个操作系统版本。要在同一集群里混多种 OS 与内核，得改用 NVIDIA Driver CRD 那套按节点池划分的模型。异构节点是很多自建集群的现状，这条约束不满足，容器化驱动这条路根本走不通。
+在实际环境里，不同交付阶段的时间预算大致遵循下面这组量级（按公开资料与常见机房环境估算，实际数值受镜像仓库距离、带宽和机型影响，不作为基准测试承诺）：冷启动拉取体积极大的驱动镜像通常需要数分钟（内部就近搭建缓存仓库可压进一分钟以内）；节点本地现场编译内核模块大约在分钟级；Toolkit 配置与运行时重载在秒级到分钟级（使用 CDI 时通常无需反复重启 `containerd`）；`validator` 四段校验含一次真实 CUDA 跑测，大约也需要分钟级。把它们串起来算，**一台全新节点从开机加入集群到真正上报 `nvidia.com/gpu`，端到端冷启动往往需要数分钟到十余分钟**，而整座千卡集群的滚动升级窗口则会随 `maxParallelUpgrades` 与节点总数近似线性叠加。
 
----
+更细节的一处坑是：按当前版本 Helm 参数默认值，驱动容器的健康检查带有 `60 秒` 初始延迟（通过定期执行 `nvidia-smi` 并设超时上限来判定），在首次拉镜像并编译模块的节点上等待时间只会更长——看到驱动 Pod 半天没进 `Ready`、下游全挂在 `Init`，千万别急着 `kubectl delete pod` 强杀重启，先去翻日志和 `dmesg` 确认它是不是正在安安静静地编模块。
 
-## 第 5 章 容器化驱动的代价
-
-### 5.1 容器持有的是模块，不是固件
-
-容器化驱动常被理解成「把驱动打包成镜像，像装个应用一样装它」。这个理解漏掉了最关键的一点：驱动容器真正在做的事是编译并装载内核模块，运行期间它必须持续持有这些模块的加载状态。
-
-官方文档对升级特殊性的解释很直白：驱动 DaemonSet 在升级时需要特别考虑，因为内核模块必须在每次驱动容器重启时卸载并重新加载。完整的升级动作是五步——禁用所有对驱动的客户端、卸载当前内核模块、启动新版本驱动 Pod、安装并装载新模块、恢复客户端。这不是一次软件包替换，而是一次有明确停机窗口的**换件作业**。
-
-由此可以推断三件事。第一，驱动 Pod 的重启不是无副作用的操作，任何让驱动容器重建的动作都等于让这台机器上的 GPU 短暂消失。第二，容器持有的是模块，不是固件，因此容器化并不能免掉内核头文件依赖，它只是把编译环境搬进了容器。第三，镜像拉取被算进了交付时间，因为每台机器都要拉一个体积不小的驱动镜像。
-
-### 5.2 内核升级是第一个雷
-
-内核与模块的强绑定，在容器化驱动下表现为一个非常具体的失败：节点重启进入新内核，驱动容器按新内核重新编译模块，如果仓库里没有与新内核对应版本的头文件包，编译直接失败。
-
-这也是 `driver.usePrecompiled` 存在的原因。打开它，Operator 会尝试使用带预编译内核模块的驱动容器，省掉现场编译；代价是覆盖范围受限于文档列出的发行版，而且 `driver.version` 要填驱动分支号而不是完整版本号。反过来，关掉它最通用，代价是每个节点都要现场编译一次，交付时间随节点数增长。
-
-编译这件事的耗时是能感知的。按公开资料与常见服务器的实测经验推算，单节点模块编译在分钟级，驱动镜像拉取在数分钟量级，二者相加就是每台机器从「节点加入」到「驱动就绪」的固定开销。具体数字与网络、镜像缓存、镜像仓库位置强相关，这里给的是量级判断而不是基准。
-
-驱动容器的启动还有一段固定的观察期。按当前版本的 Helm 参数说明，驱动容器的健康检查默认带 60 秒初始延迟，检查动作本身是执行 `nvidia-smi`，并带有超时上限，集群里 `nvidia-smi` 响应慢时该值需要相应放宽；在首次编译模块的节点上，这段等待只会更长。这解释了一种常见现象：驱动 Pod 明明在正常工作，却长时间没有进入 Ready，下游组件于是一直停在 `Init`。看到这个状态不要急着删 Pod，先给日志与 `dmesg` 留出观察时间，再判断它究竟卡住了还是在编译。
-
-### 5.3 升级状态机与驱逐策略
-
-改驱动版本不复杂，一行 patch 就行。
+当你真的需要全集群升级驱动版本时，修改动作本身只有一行命令：
 
 ```bash
-kubectl patch clusterpolicies.nvidia.com/cluster-policy \
+$ kubectl patch clusterpolicies.nvidia.com/cluster-policy \
   --type='json' \
   -p='[{"op": "replace", "path": "/spec/driver/version", "value": "<目标版本>"}]'
 ```
 
-字段结构本身也在演进：较早版本的文档用取值固定的策略字段承载驱逐行为，当前版本把它换成了对象式的 `upgradePolicy`，跨版本迁移时以对应版本文档为准，不要照着旧文章抄字段名。
+需要注意的是，较早版本的文档曾用取值固定的旧策略字段承载驱逐逻辑，而当前版本已经切换为对象式的 `upgradePolicy`，跨版本抄配置前务必用 `kubectl explain clusterpolicy.spec.driver.upgradePolicy` 核对现场 CRD 结构。
 
-复杂的是接下来控制器做什么。当前版本的 GPU Operator 默认启用升级控制器，让每台节点逐个经过一串状态，状态以节点标签 `nvidia.com/gpu-driver-upgrade-state` 的形式呈现，这个设计让「升级卡在哪一步」变成一个可查询的事实，而不是猜测。
+这行 patch 一旦落盘，真正精密的戏码才刚刚开场：GPU Operator 内置的升级控制器会接管整批节点，逐台通过节点标签 `nvidia.com/gpu-driver-upgrade-state` 推进下面这条完整状态机。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -399,270 +444,171 @@ stateDiagram-v2
     state "uncordon-required" as UC
     state "upgrade-done" as DN
     state "upgrade-failed" as FL
-    [*] --> UR: 检测到驱动 Pod 版本落后
-    UR --> CR: 准备升级
-    CR --> WJ: 等待指定任务收敛
-    WJ --> PD: 删除占用 GPU 的 Pod
-    PD --> DR: 仍有 GPU Pod 未被删除且开启 drain
-    PD --> PR: GPU Pod 已清理
-    DR --> PR: 节点完成驱逐
-    PR --> VR: 重建驱动容器
-    VR --> UC: 校验通过
-    UC --> DN: 恢复可调度
-    VR --> FL: 校验失败
-    DR --> FL: 驱逐超时
+
+    [*] --> UR: "检测到驱动 Pod 版本落后"
+    UR --> CR: "准备隔离调度"
+    CR --> WJ: "等待指定任务收敛"
+    WJ --> PD: "清理占用 GPU 的 Pod"
+    PD --> DR: "仍有残留且已开 drain"
+    PD --> PR: "GPU Pod 清理完成"
+    DR --> PR: "完成节点全量驱逐"
+    PR --> VR: "重建驱动容器并重载模块"
+    VR --> UC: "validator 校验通过"
+    UC --> DN: "恢复节点可调度"
+    VR --> FL: "校验失败"
+    DR --> FL: "驱逐超时"
     DN --> [*]
     FL --> [*]
 ```
 
-看清楚两个默认值，就能理解大部分「升级把训练任务打断了」的事故。一是驱逐默认是关的：`drain.enable` 默认为 `false`，控制器的常规手段是先删除持有 GPU 的 Pod（`gpuPodDeletion`），只有在删除失败且显式开启 `drain` 时才会走到 `drain-required`。二是 `drain` 一旦打开，驱逐范围是节点上的所有 Pod，包括与 GPU 无关的负载，官方文档把它明确标注为会中断节点上所有工作负载的操作，并建议只在 Pod 删除策略不足时启用、且用 `podSelector` 限制范围。
+图 5 GPU Operator 节点级驱动升级标签 `gpu-driver-upgrade-state` 的完整状态机
 
-监控手段是配套的。节点标签看单点状态，Operator 暴露的 `gpu_operator_nodes_upgrades_in_progress`、`gpu_operator_nodes_upgrades_done`、`gpu_operator_nodes_upgrades_failed`、`gpu_operator_nodes_upgrades_pending` 这类指标看集群整体进度，事件流里 `GPUDriverUpgrade` 记录了每次状态迁移。三者结合，才能回答「这次升级现在到哪了」。
+从上图中不难看出，每次排查「升级卡住了」或「训练任务突然全军覆没」，你只需要盯死 `upgradePolicy` 的两个默认行为边界。
 
-一张判据表收束这一节。
+第一，`drain.enable` 默认是 `false`：控制器的常规手段是先按 `gpuPodDeletion` 清理真正占着 GPU 的 Pod，只有在删除失败且你显式开启 `drain.enable: true` 后才会进入 `drain-required`。第二，`drain` 一旦打开，执行的可是 `kubectl drain` 的全量驱逐语义——节点上连跟 GPU 毫无关系的监控采集器、日志 Agent 甚至业务 CPU 服务都会被无差别清场，所以官方文档明确建议仅将其作为兜底，并务必搭配 `podSelector` 缩小影响面；需要临时延后升级的 VIP 训练节点，则提前打上 `nvidia.com/gpu-driver-upgrade.skip=true` 跳过标记。
 
-| 维度 | 容器化驱动 | 预装驱动 |
-| :--- | :--- | :--- |
-| 版本控制权 | 集中在 ClusterPolicy，改 CR 即生效 | 分散在镜像与配置管理工具 |
-| 内核升级后的恢复 | 控制器重建驱动容器，自动重编译 | 需重装驱动或依赖 DKMS，链路由镜像方决定 |
-| 交付时间 | 每节点拉镜像加编译，分钟级起步 | 随镜像发布，节点加入即就绪 |
-| 停机面 | 驱动容器重启即短暂失卡，滚动升级需驱逐 | 内核与驱动升级同样需要重启，但可与 OS 变更合并 |
-| 异构节点 | ClusterPolicy 要求 GPU worker 同 OS | 可混 OS，由镜像方负责 |
-| 排障复杂度 | 两层：operand 与控制器 | 一层：系统包与内核 |
-| 适用场景 | 自建裸金属、追求统一版本与自动化 | 云上 GPU、DGX、强合规镜像 |
-
----
-
-## 第 6 章 validator：节点为什么一直 NotReady
-
-### 6.1 四段校验
-
-`nvidia-operator-validator` 是这条链上最容易被忽略、也最值得先看的一个组件。它本身不提供任何 GPU 能力，作用是给节点做体检，把「这条链到底通不通」压缩成一个 Pod 的状态。
-
-它的实现是一个带四个 init container 的 DaemonSet，四个容器按序执行：`driver-validation`、`toolkit-validation`、`cuda-validation`、`plugin-validation`，分别对应驱动、工具包、CUDA 与设备插件四段。这个结构在 `kubectl get pods` 的输出里显示为 `Init:0/4`，看到这个数字就是在等第一段。
-
-先把两件事分开：节点的 `Ready` 由 kubelet 决定，与卡是否可用没有关系；validator 决定的是这台机器上的 GPU 资源能不能被暴露给调度器。校验结论不是形式，它是**准入闸门**。控制器依据校验结果决定是否给节点打上游标签，进而决定后续组件要不要部署到这台机器上。所以「节点没有 `nvidia.com/gpu` 资源」这件事，在资源层面表现为调度器看不到容量，在控制层面表现为 validator 没通过、标签没打、插件没被部署。跳过 validator 直接去看 Pod 为什么 Pending，等于跳过体检报告去猜病灶。
-
-MIG 场景下这个闸门会重跑一次。官方 MIG 文档的 MIG Manager 日志示例里能看到这样的输出：应用完新的 MIG 几何之后，它会主动删除 validator Pod 以重新执行全部校验，同时临时停掉各类 GPU 客户端。这意味着一台刚改过 MIG 配置的节点短暂没有 GPU 资源是正常过程，把它当成新故障去查，会白跑一遍排查路径。
-
-### 6.2 从 Pod 状态到 dmesg 的路径
-
-排查路径本身是固定的，从 validator 的状态往里走，一层层落到内核。下面这张图是从「节点没有 GPU」出发的实际走法。
-
-```mermaid
-%%{init: {'theme': 'dracula'}}%%
-flowchart TD
-    A[kubectl get pods -n gpu-operator] --> B{validator 状态}
-    B -- Init:0/4 长期不动 --> C[逐段看 init 容器日志]
-    C --> C1[driver-validation 失败]
-    C --> C2[toolkit-validation 失败]
-    C --> C3[cuda-validation 失败]
-    C --> C4[plugin-validation 失败]
-    C1 --> D[看驱动容器日志与 dmesg]
-    D --> D1{是否有 NVRM 或 Xid}
-    D1 -- 有 Xid 79 类报错 --> D2[卡或链路故障 转硬件排查]
-    D1 -- 无 但模块未装载 --> D3[内核头文件或签名问题]
-    C2 --> E[检查运行时配置与 CDI]
-    C3 --> F[检查驱动版本与 CUDA 版本边界]
-    C4 --> G[检查资源上报与健康状态]
-    B -- Running 但节点无资源 --> H[检查 deploy 标签与污点容忍]
-```
-
-具体命令按这个顺序来。先看组件的整体状态，把结论锁定到某一段校验上。
+我们可以把日常滚动升级驱动时用来实时盯盘的三条观察命令攒在一起，方便你在真实变更窗口里随时掌握全局进度：
 
 ```bash
-kubectl get pods -n gpu-operator -o wide
-kubectl describe pod -n gpu-operator -l app=nvidia-operator-validator
-kubectl logs -n gpu-operator <validator-pod> -c driver-validation
+# 1. 按节点维度查看每台机器卡在升级状态机的哪一个标签阶段
+$ kubectl get nodes -L nvidia.com/gpu-driver-upgrade-state
+
+# 2. 筛选出与 GPU 驱动升级控制器相关的状态迁移事件
+$ kubectl get events -n gpu-operator --field-selector reason=GPUDriverUpgrade --sort-by='.lastTimestamp'
+
+# 3. 查询 gpu-operator 暴露的集群级升级进度 Prometheus 指标
+$ curl -s http://<gpu-operator-metrics-svc>:8080/metrics | grep gpu_operator_nodes_upgrades_
 ```
 
-驱动这一段失败时，日志不足以说明问题时往内核看。官方排障文档给的建议是查 `dmesg`，并可以用 `NVRM` 与 `Xid` 两个关键词过滤，前者是驱动内核模块的输出前缀，后者是 NVIDIA 的错误分类码。
+上面这三条命令正好构成「单点标签、事件轨迹、全局计数」三维监控面。一旦某台节点在 `pod-deletion-required` 或 `validation-required` 停留超过预期窗口，你一眼就能从 `gpu_operator_nodes_upgrades_in_progress` 和 `gpu_operator_nodes_upgrades_failed` 看出是不是触发了熔断停滞，而不必靠猜去盲目扩大并发度。
+
+此外，为了让你在「容器化驱动 vs 预装驱动」的长期架构拍板上少走弯路，把两条路的核心取舍并排念一遍也很有帮助：容器化驱动赢在版本控制权集中在 `ClusterPolicy`、内核升级后控制器会自动重编译恢复，输在每台节点多付拉镜像和编译耗时、排障变成两层且受制于单 `ClusterPolicy` 同 OS 要求；预装驱动赢在镜像发布即就绪、天然兼容异构 OS 且排障面只有系统包这一层，输在版本分散在各套镜像与 Ansible 里、升级驱动同样需要结合节点重启并自行解决 DKMS 一致性。简单讲，自建同构裸金属主力池倾向容器化驱动，云上弹性节点、DGX Base OS 与强合规镜像场景更适合预装驱动。
+
+讲完升级，我们再来看看整条交付链上最容易被新手忽略、却偏偏握着生杀大权的一个组件：`nvidia-operator-validator`。
+
+它本身不提供任何算力服务，而是一个带了四个顺序 `initContainers` 的体检 DaemonSet：`driver-validation`、`toolkit-validation`、`cuda-validation` 与 `plugin-validation`。平时你在 `kubectl get pods -n gpu-operator` 里看到的 `Init:0/4`，就是在等第一段驱动体检通过。
+
+关键在于，这份体检报告绝不是走过场的形式主义，它是控制器决定要不要把这台机器上的 GPU 资源正式放行给调度器的准入闸门。
+
+只有当四段验证全部绿灯，上游标签才会被打齐，节点上才能稳稳冒出 `nvidia.com/gpu`。顺带提醒一句，在开启 MIG 的机器上，MIG Manager 每次下发新的切分几何之后，都会主动删掉旧的 validator Pod 让四段体检重新跑一遍，期间该节点短暂失去 GPU 资源属于正常收敛流程，别误当成新故障去慌张排查。
+
+一旦 validator 长期卡在 `Init:0/4` 或崩溃退出，直接按下面这组自上而下、再钻进内核的命令顺序取证：
 
 ```bash
-kubectl exec -n gpu-operator <driver-pod> -c nvidia-driver-ctr -- dmesg
-sudo dmesg | grep -i NVRM
-sudo dmesg | grep -i Xid
+# 1. 先定位卡在哪一个组件与哪一段 Init 校验
+$ kubectl get pods -n gpu-operator -o wide
+$ kubectl describe pod -n gpu-operator -l app=nvidia-operator-validator
+$ kubectl logs -n gpu-operator <validator-pod> -c driver-validation
+
+# 2. 若驱动启动或升级前卸载异常，同时看 k8s-driver-manager 与主容器 dmesg
+$ kubectl logs -n gpu-operator <driver-pod> -c k8s-driver-manager
+$ kubectl exec -n gpu-operator <driver-pod> -c nvidia-driver-ctr -- dmesg
+
+# 3. 宿主机内核日志精准过滤驱动前缀 NVRM 与错误分类码 Xid
+$ sudo dmesg | grep -i NVRM
+$ sudo dmesg | grep -i Xid
 ```
 
-如果驱动容器的 init 阶段就报错，还要看 `k8s-driver-manager` 容器的日志，它负责在升级或安装前卸掉旧模块、停掉客户端。这两段日志合起来，才能判断是「模块编译不出来」还是「编译出来了但装载被拒」。
+走完这三步，线上九成以上的交付疑难杂症都会落进下面五个高频终点之一：
 
-### 6.3 五个常见终点
+- 全部组件卡在 `Init` 且 validator 停在 `Init:0/4`：驱动压根没起来，直奔驱动日志与 `dmesg`，优先排查内核头文件匹配和模块签名。
+- 驱动容器报错 `Could not resolve Linux kernel version`：节点停在旧内核而仓库已滚动，安装精准匹配的头文件或通过 ConfigMap 挂载归档仓库源。
+- validator 崩溃并提示系统尚未初始化：在 DGX/HGX 这类 NVSwitch 机型上，前面几段校验看似全过却漏了建立内存 Fabric 的 `fabric manager` 服务，去查驱动容器的探测逻辑与 `fabric manager` 日志，而不是死磕 `ClusterPolicy` 字段。
+- 驱动正常出卡但容器里没有设备节点：注入通道断裂——若开启了 CDI 则核对 JSON 规范与运行时原生支持，若回退旧路径则检查 Toolkit 日志和 `nvidia` 处理器配置，两条路排查点截然不同，切忌混查。
+- `allocatable` 计数为 `0` 或少于物理卡数：检查 Device Plugin 日志里的 XID 健康剔除记录（例如 `Xid 79` 类掉卡报错直接转入硬件排查，详见 [[云原生/AI算力集群工程/08 xPU 可观测——DCGM、XID 与慢节点检测|xPU 可观测]]）。
 
-排查走到最后，多数情况会落在下表这几处。这张表的用法是反向的：先看现象，直接跳到最可能的终点，再回验证。
+> [!warning] 注意：交付验收绝不能忽略「节点与节点之间」的横向基线漂移
+> 哪怕单台八卡服务器顺顺利利通过了从 `lsmod` 到 `all_reduce_perf` 的全部十二项检查，如果你把整个机柜的 32 台新机器当成 32 份孤立的报告各自打勾归档，依然有可能放过最难排查的「出厂亚健康机」。比如某一台节点因为光模块衰减或 PCIe 插槽轻微接触不良，`busbw` 只有同批次其他 31 台机器的 85%——在单点阈值里它也许勉强合格，只有把整批数据排成分布直方图才能一眼挑出这颗定时炸弹。
 
-| 现象 | 最可能的终点 | 处置方向 |
-| :--- | :--- | :--- |
-| 全部组件卡在 `Init`，validator `Init:0/4` | 驱动没起来 | 看驱动容器日志与 `dmesg`，优先怀疑内核头文件 |
-| 驱动容器报无法解析内核版本 | 节点内核与仓库头文件不匹配 | 装对应头文件，或挂归档仓库 ConfigMap |
-| validator 崩溃且日志提示系统未初始化 | NVSwitch 机型缺 fabric manager | 确认驱动容器是否探测到 NVSwitch，查 fabric manager 日志 |
-| 驱动起来了但容器内无设备 | 运行时配置或 CDI 未生效 | 检查 toolkit 日志与运行时配置来源 |
-| 资源数为 0 或少于实际卡数 | 插件把设备判为不健康 | 查插件日志中的 Xid 记录与设备的健康状态 |
+另外顺便把「一次交付的真实时间成本」摊在桌面上给项目排期留出缓冲：在没有做本地镜像缓存的千卡自建机房里，如果所有节点同时拉取数 GB 体积的驱动镜像、同时各自在本地跑一遍内核模块编译，再叠加 `validator` 的四段体检，不仅网络带宽会被瞬间打满，整批机器冷启动拉平往往需要拉长到数十分钟乃至数小时。因此，**提前在机房内网搭好镜像缓存与归档源、并在验收后分批放行节点标签，是中大规模集群压低交付耗时的唯一硬招。**
 
-表里第三行值得多说一句。NVSwitch 机型（DGX、HGX 这类）在驱动装载之后还需要建立内存 fabric，缺了这一步，前面几段校验看起来都能过，validator 却会以「系统尚未初始化」的方式崩溃。这种失败极其像软件 bug，实际是硬件拓扑少了一个服务，处置方向在驱动容器的探测逻辑与 fabric manager 的日志里，而不是在 CR 的字段里。
+最后把三种常见基础设施形态的「交付与调度适配边界」再浓缩一下，方便你在立项评审会上快速对齐预期：如果是自建百卡到千卡以上稳态训练集群，优先上裸金属加容器化驱动（配合本地缓存与锁定内核），换取完整 NVLink/NVSwitch 拓扑与零虚拟化损耗；如果是需要借用现有 OpenStack 或虚拟化资源池做弹性隔离的中小团队，走整卡直通虚机并严控宿主机与虚机双侧 NUMA/BIOS 对齐（虚机内跑 MIG 与裸金属流程一致）；如果是面向教学、开发调试或轻量推理的高密度切分场景，才考虑 vGPU 并提前把 NVIDIA License System 高可用与许可 Secret 挂载纳入验收项。
 
-第四行的排查要点是分清两种注入方式。CDI 生效时，设备通过规范文件注入，`nvidia-ctk` 的运行时配置只起辅助作用；旧路径下则依赖运行时处理器。两条路径的检查点不同，混着查会得出互相矛盾的结论。
+## 三条交付路径、基础设施形态与十二项验收清单
 
----
+把视角从单个控制器拉远到整个数据中心，同一批服务器上线交付，本质上无非落进三条路径：镜像预装、Operator 全自动与手工/Ansible。三者真正的差别不在脚本写得漂不漂亮，而在版本控制权到底攥在谁的手里。
 
-## 第 7 章 三条交付路径与三种基础设施形态
+镜像预装（云厂商 GPU 镜像、DGX Base OS 或内部黄金 IDC 镜像）把驱动、CUDA、运行时提前焊进镜像，节点扩容启动即带卡，交付时间最短，漂移也由镜像保证一致；代价是版本控制权让渡给了镜像提供方，Operator 必须设 `driver.enabled=false` 避免打架，一旦内核升级通常需要重新打镜像或补装驱动。
 
-### 7.1 三条路径
+Operator 全自动把驱动到插件收归 `ClusterPolicy` 声明管理（搭配 GitOps 流程维护基线尤为顺手，详见 [[云原生/平台工程与IaC/04 GitOps 与应用交付——Helm、Kustomize、ArgoCD 与漂移检测|GitOps 与应用交付]]），版本控制权完全落在平台团队手里且持续消除漂移；代价是每节点多出几分钟拉镜像与编译耗时、排障面变成两层，且单份 `ClusterPolicy` 强要求 GPU Worker 操作系统一致。
 
-同一批 GPU 服务器，交付方式通常落在三条路径上。三者的差别不是自动化程度的差别，而是**版本控制权**落在谁手里的差别。
+手工或 Ansible 批量推包胜在每条命令完全透明、天然兼容异构操作系统与老旧特殊机型；代价是没有持续调和能力，节点数跨过几百台之后，收敛耗时和隐性配置漂移很快就会让运维崩溃。真实大型集群里最务实的做法通常是按池分层：主力同构训练池走 Operator 全自动，弹性扩缩节点走镜像预装并关闭驱动托管，极少数异构试验机型留给 Ansible 单独维护——只要守住「版本归谁管，谁就背这条链的观测和故障责任」，就不会出现两不管的孤儿机器。
 
-第一条是镜像预装，云厂商的 GPU 镜像、厂商的 Base OS、内部统一 IDC 镜像都属于这一类，驱动、CUDA、运行时一次装好，机器起来就带卡。它的优势是快，节点扩容到可调度之间没有编译与配置的等待；代价是不可控，镜像里的版本是别人定的，Operator 要么被关掉驱动安装，要么与之打架。前文提到的那个分支在此处最容易踩到：镜像里已有驱动却忘了设 `driver.enabled=false`。
+除了软件交付路径，底座基础设施形态（裸金属、PCIe 直通虚机、vGPU 与云上 GPU）同样深刻决定着「从物理卡到容器之间还夹着几层软件、还能不能拿到完整拓扑与 MIG 切分」。
 
-第二条是 Operator 全自动，驱动到插件全部容器化，版本写进 ClusterPolicy。它把版本控制权收回到平台团队手里，代价是排障面变成两层，并且每台节点都要付镜像拉取与模块编译的时间。这条路对节点的要求也最硬——同一个 ClusterPolicy 管驱动时，GPU worker 必须同一 OS。
+裸金属走的是最短直连路径，PCIe、NVLink 和 NVSwitch 完整可用，在 Ampere 及以上架构（计算能力 `≥ 8.0`，如 A100、H100、H200、B200）上还能原生开启 MIG，单张卡最多切成 `7` 个强隔离实例；代价是弹性弱、不可超分。
 
-第三条是手工或 Ansible 这类配置管理，逐台或逐批推到目标状态。它最可控，每条命令都能审阅，也不依赖 K8s 控制器；代价是不可扩展，节点数上去之后收敛速度与状态一致性都会崩塌，而且没有持续调和的能力，配置漂移只能靠巡检发现。
+PCIe 直通虚机把整张卡穿透给单个虚机，拓扑与 MIG 能力在受支持的管理程序下基本完整保留（官方 MIG 文档明确确认直通状态下工作流与裸金属一致），代价是多出 IOMMU 与中断虚拟化开销、无法超分、热迁移基本受限，且宿主机与虚机两侧的 BIOS/NUMA 对齐变成了双倍工序。
 
-| 维度 | 镜像预装 | Operator 全自动 | 手工/Ansible |
-| :--- | :--- | :--- | :--- |
-| 版本控制权 | 镜像方 | 平台团队，集中在 CR | 平台团队，分散在 playbook |
-| 节点就绪耗时 | 随镜像发布，最短 | 拉镜像加编译，分钟级 | 批量执行，随并发度线性下降 |
-| 配置漂移 | 由镜像保证一致 | 控制器持续收敛 | 需额外巡检发现 |
-| 内核升级后的恢复 | 需重新出镜像或补装驱动 | 控制器重建驱动容器 | 手工重装 |
-| 异构节点支持 | 取决于镜像矩阵 | 需同 OS，或改 Driver CRD | 天然支持 |
-| 排障面 | 一层，但缺少内部视角 | 两层，有完整状态与事件 | 一层，日志散落在各机 |
-| 适合规模 | 中小集群、云上弹性节点 | 自建中大规模集群 | 试验环境、特殊机型 |
+vGPU 则面向高密度推理与桌面等场景，把一张卡切给多台虚机并允许超分与强弹性调度，代价是单实例看不到卡间物理拓扑、不适合大规模同步训练，而且**必须依赖 NVIDIA License System 许可服务**——许可证、vGPU 驱动版本与卡型三者必须严格对齐，接入 Kubernetes 时还得把许可配置与客户端令牌打包成 Secret 交给 Operator。如果某些场景既想跑虚机又需要硬件强隔离，还可以进一步叠加宿主机侧 MIG 划分后再透出 vGPU（这属于 AI Enterprise 覆盖的高级形态，交付链也随之拉长到宿主、管理程序、许可服务器与客户机四层）。
 
-实践中很少有纯一条路径的集群。更常见的组合是：主力训练节点走 Operator，弹性节点走镜像预装并关闭驱动管理，特殊机型（老卡、异构 OS）留在 Ansible 里单独维护。分层的判据是「版本由谁负责，谁就承担这条链的可观测性」，两头都不管的节点，最后一定是最难排障的那批。把版本基线写进 Git、用控制器或流水线去执行，是让这套责任划分真正落地的做法，交付流水线本身的工程细节见 [[05 应用交付——Helm Kustomize 与 GitOps]]。
+更进一步，当你面对「裸金属 vs 直通虚机 vs vGPU」这三选一命题时，只需要抓紧一条核心判据：**问清楚业务究竟需要「整卡加完整卡间互联」，还是「按比例切开的独立算力片」。**
 
-### 7.2 裸金属、直通虚机与 vGPU
+大模型预训练、高频跨卡跨机 NCCL 集合通信、重度依赖 NVLink 带宽的张量并行作业，几乎只有裸金属和整卡直通虚机能承接，一旦掉进 vGPU，单实例隔离掉的拓扑和虚拟化链路开销会直接吞掉扩展效率；反之，小模型微调、批量离线推理与交互式开发调试对卡间通信不敏感，采用 vGPU 甚至容器侧共享方案换取更高的卡密度和弹性调度能力，整体账面成本才会最划算。
 
-基础设施形态决定的是另一样东西：从 GPU 到容器，中间是否还夹着别的软件层。这一层的深浅直接决定了「能不能拿到完整拓扑」和「能不能切分」。
+（关于裸金属之外在多租户安全域里的容器隔离选择，比如要不要进一步切进 Kata MicroVM 沙箱，你可以延伸查阅 [[云原生/容器运行时与镜像原理/06 容器安全边界与沙箱容器——Capabilities、Seccomp 与 Kata、gVisor 架构对比|容器安全边界]]。）
 
-裸金属是最短路径，PCIe 直连、NVLink 与 NVSwitch 全部可用，MIG 在硬件支持的前提下完整可用——按官方 MIG 文档的口径，MIG 从 Ampere 架构起支持，也就是计算能力不低于 8.0 的卡，A100、H100、H200、B200 这些型号都在支持列表里，单卡最多七个实例。
+至于云上 GPU，它相当于把上述底层选择权部分收归云厂商手里：通常需设 `driver.enabled=false` 只让 Operator 接管后续层，而真正决定大规模训练能不能跑出预期扩展效率的，其实只有四件事——实例背后的真实互联能力（PCIe 代数与有无 NVLink）、跨节点放置组与拓扑连续保证、镜像预装的驱动与 CUDA 上限，以及是否放行 RDMA 与 GPUDirect 数据面组件。
 
-GPU 直通虚机（PCIe passthrough）把整张卡交给一台虚机，拓扑大体保留，虚机内跑 MIG 的流程与裸金属一致，官方文档明确说明在受支持的管理程序上、卡处于直通状态时，MIG 的工作流、工具与 profile 都可用。代价在别处：多了 IOMMU 与中断虚拟化的开销，卡无法超分，热迁移基本不可用，宿主机与虚机的 BIOS、固件、NUMA 对齐都变成两道工序。
+当一台新 GPU 节点走完所有工序并宣称「交付完成」时，你绝不能只看一眼 `kubectl get pods -n gpu-operator` 全是 `Running` 就签字放行。
 
-vGPU 是另一条路，把一张物理卡切成多个虚拟 GPU 分给多台虚机，追求的是密度而不是单实例性能。它的前提条件比前两者都重：vGPU 必须配合 NVIDIA License System 使用，客户需要 License Server 或委托许可服务，许可证、vGPU 驱动版本与卡型三者要对得上；配置到 Kubernetes 时需要把许可配置与客户端令牌做成 Secret 交给 Operator。MIG 与 vGPU 还能叠加，但那要求先在宿主机做 MIG 划分，属于 AI Enterprise 文档覆盖的场景，交付链比前两者都长。
+历史上吃过太多闷亏：有因为节点开启自动更新导致内核重启后整批卡静默消失的；有开启 `drain.enable` 没配 `podSelector` 一次 patch 顺手把整机非 GPU 服务和监控全清场的；也有所有 Pod 都 `Running`，但 validator 没打完标签或者某张卡被插件剔除后节点实际只报了 `7` 张卡的。
 
-| 维度 | 裸金属 | 直通虚机 | vGPU |
-| :--- | :--- | :--- | :--- |
-| 拓扑完整性 | 完整，NVLink/NVSwitch 原生 | 基本完整，依赖整卡直通 | 单实例看不到卡间拓扑 |
-| MIG 可用性 | 支持机型上完整可用 | 直通状态下与裸金属一致 | 需宿主机侧 MIG 划分配合 |
-| 是否可超分 | 不可 | 不可 | 可，多虚机共享一卡 |
-| 许可依赖 | 无 | 无 | 必须有许可服务 |
-| 迁移与弹性 | 弱 | 弱，受直通限制 | 强，虚机级调度 |
-| 训练适用性 | 最适合 | 适合，注意 NUMA 与中断开销 | 不适合大模型训练 |
+**只有带着精确命令、期望输出与失败归因，按内核态到集合通信从下往上逐项验完，交付才算真正落袋为安。**
 
-### 7.3 训练该落在哪种形态
+下面这份十二项交付验收清单可以直接抄进你的上线 SOP 里使用；任意一项不通过，立刻停下来回溯对应环节，无需继续往后空跑。
 
-判断标准可以收敛成两条：训练需要的是「整卡加完整互联」，还是「按比例切片的算力」。
-
-需要整卡与完整互联的场景——大模型预训练、需要 NCCL 跨卡跨机高频通信的作业、依赖 NVLink 带宽的并行策略——只有裸金属与直通虚机能满足，vGPU 的单实例网络与卡间路径会直接吃掉扩展效率。通信量小的场景，譬如小模型微调、批量推理、开发调试，切片的价值才显现出来，密度带来的成本摊薄可以覆盖性能损失。
-
-云上 GPU 是第四条隐含路径，它把前三者的选择权部分收走。驱动栈由云厂商镜像控制，Operator 通常设 `driver.enabled=false`，只负责 toolkit、插件与 exporter；节点形态（是否直通、是否有 NVLink、跨节点是否同轨）由实例规格与放置策略决定，不在自己手里。用云上 GPU 做大规模训练，真正要核对的不是驱动版本，而是四件事：实例规格背后的互联能力（PCIe 代数、有无 NVLink）、跨节点的放置与拓扑保证、镜像里的驱动与 CUDA 是否覆盖框架要求、以及是否允许安装 RDMA 与 GPUDirect 这类数据面组件。前两项决定扩展效率的上限，后两项决定能不能跑通，四件事都核对完再谈容量。至于拓扑如何换算成通信量，那个面向属于 [[02 GPU 硬件与互联拓扑——NVLink、NVSwitch 与 PCIe 的带宽账]] 的范围。
-
----
-
-## 第 8 章 交付验收清单：十二项
-
-### 8.1 顺序为什么从下往上
-
-验收清单的价值不在条目多，而在每一项都给出一组**命令加期望输出**。「检查一下 GPU 是否正常」这种条目，两个人执行会得出两个结论，等于没检查。
-
-下面这份清单按链条顺序从下往上排：先确认内核态模块，再确认用户态出卡，然后确认容器注入，接着确认 K8s 资源可见，最后确认端到端能跑通信。这个顺序与排障顺序一致，任意一项不通过，后面的项都不用做，直接回到对应章节。
-
-| 序 | 检查项 | 命令 | 期望输出 | 不通过说明什么 |
+| 序 | 检查项 | 验收命令 | 期望输出 | 不通过说明什么 |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | 内核模块已装载 | `lsmod \| grep -E '^nvidia'` | 出现 `nvidia`、`nvidia_uvm` 等模块 | 驱动未装或未装载，回到第 2 章 |
-| 2 | 内核日志无报错 | `sudo dmesg \| grep -i nvrm` | 只有初始化信息，无 error 与 Xid | 模块编译或装载有问题 |
-| 3 | 卡能被枚举 | `nvidia-smi -L` | 逐行列出全部卡，含 UUID | 上架、BIOS 或卡故障 |
-| 4 | 驱动与 CUDA 边界清楚 | `nvidia-smi` | 驱动版本符合预期，`CUDA Version` 不低于目标运行时下限 | 版本配对错误 |
-| 5 | 拓扑符合硬件 | `nvidia-smi topo -m` | 卡间为 `NV#`，同交换机为 `PIX`/`PXB`，跨 Socket 为 `SYS` | 插槽错位、PCIe 降速或降宽 |
-| 6 | NVLink 链路正常 | `nvidia-smi nvlink -s` | 每条链路状态正常，无不可用项 | 仅 NVLink 机型需要，链路或连接器问题 |
-| 7 | Operator 配置已收敛 | `kubectl get clusterpolicy` | 状态为 `ready` | CR 有字段不被接受，或控制器异常 |
-| 8 | 组件全部就绪 | `kubectl get pods -n gpu-operator` | 全部 `Running` 或 `Completed` | 有组件不健康，按第 6 章路径查 |
-| 9 | 节点资源数量正确 | `kubectl get nodes -o json \| jq '.items[] \| select(.status.allocatable["nvidia.com/gpu"] != null) \| {name: .metadata.name, gpus: .status.allocatable["nvidia.com/gpu"]}'` | 每台 GPU 节点的数量等于物理卡数 | 缺卡通常意味着插件把设备判为不健康 |
-| 10 | GPU 遥测有数 | `curl -s <dcgm-exporter>:9400/metrics \| grep DCGM_FI_DEV` | 出现带 GPU UUID 标签的指标行 | exporter 默认监听 `:9400`，无数据则遥测断链 |
-| 11 | 容器内能看到卡 | 在申请了 `nvidia.com/gpu: 1` 的 Pod 内执行 `nvidia-smi` | 输出一张卡，与请求一致 | 注入环节失败，回到第 3 章 |
-| 12 | 端到端通信达标 | `./build/all_reduce_perf -b 8 -e 8G -f 2 -g 8` | 输出各消息尺寸的带宽列，大尺寸段 `busbw` 处于链路期望区间 | 单机看 NVLink，多机看网络与 GPUDirect 路径 |
+| 1 | 内核模块已装载 | `lsmod \| grep -E '^nvidia'` | 出现 `nvidia`、`nvidia_uvm` 等模块 | 驱动未装或未装载，回到版本约束排查 |
+| 2 | 内核日志无报错 | `sudo dmesg \| grep -i nvrm` | 仅有正常初始化信息，无 error 与 Xid | 模块编译、签名或装载存在异常 |
+| 3 | 物理卡完整枚举 | `nvidia-smi -L` | 逐行列出全部卡及 UUID | 上架、PCIe 插槽、BIOS 或卡硬件故障 |
+| 4 | 驱动与 CUDA 边界 | `nvidia-smi` | 驱动版本符合基线，`CUDA Version` 不低于目标上限 | 驱动与框架镜像版本错配 |
+| 5 | 节点内拓扑完整 | `nvidia-smi topo -m` | 同域为 `NV#`，同交换机为 `PIX`/`PXB`，跨 Socket 为 `SYS` | 插槽错位、PCIe 降速或降宽 |
+| 6 | NVLink 链路健康 | `nvidia-smi nvlink -s` | 每条链路状态正常无异常项（仅 NVLink 机型） | 链路、桥接器或 NVSwitch 异常 |
+| 7 | ClusterPolicy 收敛 | `kubectl get clusterpolicy` | 状态显示 `ready` | CR 字段被拒或控制器自身异常 |
+| 8 | Operator 组件就绪 | `kubectl get pods -n gpu-operator` | 全部 `Running` 或 `Completed` | 某组件未收敛，顺 validator 链查 |
+| 9 | K8s 资源计数准确 | `kubectl get nodes -o json \| jq '.items[] \| select(.status.allocatable["nvidia.com/gpu"] != null) \| {name: .metadata.name, gpus: .status.allocatable["nvidia.com/gpu"]}'` | 每台节点上报数量严格等于物理卡数 | 缺卡多因 Device Plugin 将卡标为不健康 |
+| 10 | DCGM 遥测端点有数 | `curl -s <dcgm-exporter>:9400/metrics \| grep DCGM_FI_DEV` | 返回带 GPU UUID 标签的指标行（默认端口 `:9400`） | 遥测采集断链，无法支撑后续可观测 |
+| 11 | 容器内可见设备 | 在申请 `nvidia.com/gpu: 1` 的 Pod 内运行 `nvidia-smi` | 正常打印 1 张卡信息，与申请一致 | Toolkit、CDI 或运行时注入断裂 |
+| 12 | 集合通信带宽达标 | `./build/all_reduce_perf -b 8 -e 8G -f 2 -g 8` | 大尺寸段 `busbw` 落在链路期望量级内 | 单机看 NVLink，多机查网络与 GPUDirect |
 
-第 12 项要特别说明判定口径。`all_reduce_perf` 输出的 `busbw` 是算法带宽，含义在 nccl-tests 的 `doc/PERFORMANCE.md` 里有定义，它与链路的物理速率不是同一个量纲；跨机测试还要按 `mpirun -np <进程数> -N <每机卡数> ./build/all_reduce_perf -b 8 -e 8G -f 2 -g 1` 的方式启动，用 MPI 或 `NCCL_COMM_ID` 一类的引导机制把多个进程拉起来。判定时不看单次数字好不好看，而是看它是否与「拓扑能提供的带宽」处于同一量级，并与同批次其他节点横向对比——慢节点往往不是绝对值低，而是在整齐的一排里掉出来一个。
+对第 12 项必须多叮嘱两句口径细节：`all_reduce_perf` 打出来的 `busbw` 是折算后的算法带宽（定义参见 `nccl-tests` 的 `doc/PERFORMANCE.md`），不要直接跟物理线速混为一谈；多机联调测试则应通过 MPI 等引导工具拉起多进程，例如 `mpirun -np <总进程数> -N <每机卡数> ./build/all_reduce_perf -b 8 -e 8G -f 2 -g 1`。真正抓出隐性残次机的杀手锏不是盯着单台数字好看不好看，而是把同批次上架的 32 台机器拉成一排做横向比对——但凡整齐队伍里有一台的 `busbw` 悄悄掉了一档，那就是交付当天白捡的预警，错过了这一刻，等训练作业混进去以后变量早就污染得认不出来了。
 
-### 8.2 耗时的量级
+下面截取一段典型的单机 `all_reduce_perf` 关键输出形态（数值仅作列字段阅读示范，真实阈值随 NVLink 代际和机型差异较大），帮你一眼认准该盯哪几列：
 
-交付计划需要时间预算，下面这些数字是按公开资料与常见环境推算的量级，不是基准测试结论，实际值受网络、镜像仓库位置、机型与发行版影响。
+```text
+#                                                              out-of-place                       in-place
+#       size         count      type   redop    root     time   algbw   busbw #wrong     time   algbw   busbw #wrong
+#        (B)    (elements)                               (us)  (GB/s)  (GB/s)            (us)  (GB/s)  (GB/s)
+    16777216       4194304     float     sum      -1    195.2   85.94   150.4      0    194.8   86.12   150.7      0
+  1073741824     268435456     float     sum      -1   5820.1  184.49   322.9      0   5815.4  184.64   323.1      0
+  8589934592    2147483648     float     sum      -1  45210.0  190.00   332.5      0  45198.2  190.05   332.6      0
+```
 
-| 阶段 | 量级（示例推算） | 主要影响因素 |
-| :--- | :--- | :--- |
-| 驱动镜像拉取 | 数分钟起，就近仓库可压到分钟以内 | 镜像体积、带宽、是否命中缓存 |
-| 内核模块编译 | 分钟级每节点 | 内核头文件是否就绪、CPU 与并发度 |
-| toolkit 配置与运行时重载 | 秒级到分钟级 | 是否需要重启 containerd、是否用 CDI |
-| validator 四段校验 | 分钟级 | CUDA 校验含一次端到端跑测 |
-| 单节点端到端就绪 | 分钟级到十余分钟 | 上述各项叠加，冷启动取上限 |
-| 全集群滚动升级 | 按 `maxParallelUpgrades` 与节点数线性叠加 | 并发数、`maxUnavailable`、驱逐是否触发 |
+读这份输出只需要抓住三个核心列：第一是 `#wrong` 列，只要任何一行出现非零数字，哪怕带宽飙上天也意味着显存或链路存在静默计算损坏，当场一票否决；第二是小消息段（如几 KB 到几 MB）的 `time (us)`，它反映的是通信延迟下限；第三是大消息段（如 `1 GB` 到 `8 GB` 平台期）的 `busbw (GB/s)`，由于它乘上了环形归约系数 `2(N-1)/N`，最适合用来直接和同代 NVLink 或网卡的单向有效载荷带宽做横向对比。
 
-把这些数量级和一个事实放在一起看：一台八卡机器的价格与它的交付时间不是同一个尺度，但交付时间决定了这批机器在财务上什么时候开始产生价值。验收清单不通过就投产，等于把交付时间转成了后续的排障时间，而排障时间的成本通常更高。
+验收跑完之后，别忘了落盘四份永久档案：验收时间与执行人、节点名与六项命令组成的版本基线、十二项结论及关键输出片段（尤其是资源计数与 NCCL 带宽行），以及同批次节点的横向分布比对表。
 
-### 8.3 清单之后留下什么
+最后，我把交付现场最容易踩空的三个反例和 GPU Operator 的责任边界一并交代清楚：第一，绝不能放任宿主机内核自动更新，务必锁定内核包版本、把内核与驱动变更绑进同一窗口，变更后重跑十二项清单；第二，开启 `drain.enable` 却不配 `podSelector` 会误杀整机非 GPU 负载，驱动升级始终把驱逐当兜底而非默认路径；第三，千万别把「Operator Pod 全 `Running`」当验收终点，跳过 validator 闸门和端到端通信测试一定会埋下缺卡与慢节点隐患。
 
-清单跑完，交付并没有结束，因为「通过」是一个带日期、带版本基线的结论，不是一个永久状态。需要落盘的内容有四样：验收时间与执行人；节点名与它那一份**版本基线**（第 2.5 节的六条命令输出）；十二项的通过结论与关键输出片段，尤其是 NCCL 的带宽行与资源计数；以及与同批次节点的横向对比结果。
+至于边界之外的东西，GPU Operator 明确不管：它不管 BIOS 与固件参数、不管 GPU 微码、不管节点操作系统内核选型、不管 NUMA 与 IRQ 亲和绑定、不管并行存储与 RDMA 高速网络配置，也不调和 NVSwitch 机型上 `fabric manager` 安装后的运行健康状态——此外，它面向的是 NVIDIA 生态，异构多 OS 且不想拆节点池或非 NVIDIA 加速卡都不该硬套单份 `ClusterPolicy`。至于交付完之后单卡怎么按独占、时间片或 MIG 分发给多租户，就是下一篇文章 [[云原生/AI算力集群工程/04 GPU 调度——Device Plugin、MIG 与共享方案|GPU 调度与共享方案]] 的主场了。
 
-后一项最容易被省略，也最不该省略。慢节点在单点视图里完全正常，只有在整齐的一排数据里才会显出异常——同样是 `busbw`，八台节点里七台在同一水平，剩下一台低一档，那就是交付当天唯一能拿到的预警。等到训练跑起来再回看，样本已经被新的变量污染了。
+## 总结
 
----
+在今天这篇文章中，我为你详细讲解了 GPU 算力集群从裸金属通电到 Kubernetes 可调度算力的完整交付工程，拆透了版本约束、GPU Operator 控制器机制与端到端验收闭环。
 
-## 第 9 章 反例与边界
+回顾整条推演主线，我们先从「节点显示 `Ready` 却跑不了卡」的典型反常现场切入，扒开分属五个组织维护的九道串行工序，确立了「自下而上从内核态往容器层排障」的核心铁律；随后详细拆解了向后兼容、次版本兼容（CUDA `12.x` ≥ `525`、`13.x` ≥ `580`）与 `cuda-compat` 向前兼容三组规则，破除了对 `nvidia-smi` 右上角 `CUDA Version` 的经典误读，并讲清了内核 ABI 与 `nvidia.ko` 强绑定、Toolkit 四件套同源分包以及 `v25.10.0` 起默认开启的 CDI 注入演进；接着我们剖析了 `ClusterPolicy` 与九个组件的直线依赖、容器化驱动「重启即内核模块换件」的五步停机代价、`gpu-driver-upgrade-state` 状态机与 `drain.enable` 风险，以及 `nvidia-operator-validator` 四段准入闸门的取证路径；最后横向对比了三条交付路径与裸金属、直通虚机、vGPU 三种底座形态，交付了一套涵盖 `lsmod` 到 `all_reduce_perf` 的十二项验收清单。
 
-### 9.1 内核自动升级把整批节点打出集群
-
-第一个反例来自内核自动升级。这是自建集群最常见的一次性事故。节点开着自动更新，某天内核包升级，滚动重启，驱动模块与运行内核不再匹配，`nvidia-smi` 全部失败，节点仍然 `Ready`，只是 GPU 从调度器视野里消失了。
-
-更麻烦的是这种事故的延迟暴露。已经跑起来的训练进程用的是先前装载的模块，重启才会断；新任务落到这些节点上直接 Pending，运维看到的是「资源不足」，而不是「驱动坏了」。等定位到内核版本，通常已经过去一段时间。
-
-预防的三层要做全。内核包在节点上锁定版本，或从仓库排除；驱动走容器化并开启预编译模块，让重建有稳定的包来源；把内核升级纳入与驱动升级同一个变更窗口，升级后必须重跑第 8 章清单，而不是只等节点 `Ready`。节点基线怎么锁、升级窗口怎么排，属于集群层面的变更管理，通用流程见 [[06 集群升级 备份与容灾]]，GPU 节点只是在其中多了一层驱动校验。
-
-### 9.2 容器化驱动升级把训练任务全清掉
-
-第二个反例来自升级策略。开启 `drain.enable` 却没配 `podSelector`，一次驱动版本 patch 之后，控制器按状态机逐节点推进，`drain-required` 一触发就是 `kubectl drain` 语义——节点上所有 Pod 被驱逐，包括与 GPU 无关的监控组件与训练任务。文档对这个行为的描述用词很克制，但结论清楚：它会中断节点上所有工作负载。
-
-正确的姿势是把驱逐当兜底而不是常规手段。先用 `gpuPodDeletion` 与 `podSelector` 处理 GPU 负载，用 `maxUnavailable` 约束同时不可用的比例，把窗口放在业务低峰，并在开始前对需要延后升级的节点打上 `nvidia.com/gpu-driver-upgrade.skip=true`。升级过程看标签与指标，而不是等于所有 Pod 都换成新版本。
-
-### 9.3 只看 Pod Running 跳过 validator
-
-第三种反例最隐蔽：验收时看到 `kubectl get pods -n gpu-operator` 全部 `Running`，就认为交付完成。实际上 validator 可能还没把标签打全，设备插件可能在把某张卡标记为不健康，节点上报的资源是 7 而不是 8。这类问题不会在部署时暴露，只会在训练任务排队、或者跑到扩展效率异常时才浮现。
-
-这也是为什么第 8 章把「资源数量正确」与「端到端通信达标」单列成项。Pod 的运行状态只说明进程还活着，它离「算力可用」隔着一个校验闸门和一次真实通信。
-
-### 9.4 Operator 不管的部分
-
-把**责任边界**说清楚，比把能力说满更有用。GPU Operator 管理的是驱动、工具包、插件、exporter 这些软件组件的生命周期；不管 BIOS 与固件设置、不管 GPU 微码、不管节点的内核版本选择、不管 NUMA 与 IRQ 亲和、不管存储与高速网络的配置。NVSwitch 机型需要的 fabric manager 通常由驱动容器探测并安装，装了之后的运行状态也不在 Operator 的调和范围内。
-
-也不适合硬套的场景有两类。一是操作系统异构且不想分池的集群，ClusterPolicy 管驱动要求同 OS，要用 Driver CRD 那套按节点池划分的模型。二是非 NVIDIA 加速卡，ClusterPolicy 的语义完全不适用，那属于另一条生态。至于调度层面的卡怎么分、分得多细，那是 [[04 GPU 调度——Device Plugin、MIG 与共享方案]] 的主题。
-
----
-
-## 结语
-
-交付这条链的本质，是把散落在五六个组织手里的版本约束，显式地写进一个地方，并让控制器负责维持。GPU Operator 的价值不是省掉安装步骤，而是把「这台机器应该有哪个驱动、哪个工具包、几张可用的卡」从人的记忆里搬到了一个可查询、可回滚、可观测的对象上。
-
-它换来的成本同样真实：排障从一层变成两层，容器化驱动带来内核升级后的重建，滚动升级带来驱逐风险，新版注入方式让旧有的排障经验部分失效。没有哪种交付路径是免费的，镜像预装省掉时间但让出版本控制权，手工方式拿回控制权但失去可扩展性。可行做法是先确定哪些节点由谁负责版本，再决定这条链上哪些环节交给控制器，哪些环节锁死在镜像里。
-
----
+归根结底，GPU Operator 的真正价值不是帮你省掉几行安装命令，而是把散落在五个团队记忆里的版本契约显式收束到一份可观测、可审计、可滚动的声明式对象里；当然，这份自动化也要求你在日常运维里正视两层排障成本、锁定内核变更窗口，并坚持用带归档的十二项基线验收来收尾。而在下一篇文章中，当机器已经带着健康的 `nvidia.com/gpu` 资源池上线之后，我们将一起进入调度层的第一道关口，深入剖析 Device Plugin、MIG 硬件切分、时间片与 HAMi 等共享方案各自的隔离边界与选型取舍。
 
 ## 参考资料
 
-1. GPU Operator 的安装、Helm 参数、验证步骤与预装驱动场景：[Installing the NVIDIA GPU Operator](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/getting-started.html)
-2. 组件故障与排障：validator 校验、驱动容器日志、插件健康检查与 Xid：[Troubleshooting the NVIDIA GPU Operator](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/troubleshooting.html)
-3. 驱动升级控制器、状态机、驱逐策略与升级指标：[GPU Driver Upgrades](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-driver-upgrades.html)
-4. 旧内核导致驱动容器无法解析内核版本的处理：[Considerations when Installing with Outdated Kernels](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/install-gpu-operator-outdated-kernels.html)
-5. MIG 策略、MIG Manager 与节点标签：[GPU Operator with MIG](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-operator-mig.html)
-6. vGPU 场景下的驱动容器与许可配置：[Using NVIDIA vGPU](https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/install-gpu-operator-vgpu.html)
-7. 次版本兼容的边界与限制：[Minor Version Compatibility](https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html)
-8. 向前兼容包与跨大版本族的兼容矩阵：[Forward Compatibility](https://docs.nvidia.com/deploy/cuda-compatibility/latest/forward-compatibility.html)
-9. NVIDIA Container Toolkit 的安装、分包与运行时配置：[Installing the NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
-10. DCGM Exporter 端点、默认端口与 MIG 指标：[DCGM Exporter](https://docs.nvidia.com/datacenter/cloud-native/gpu-telemetry/latest/dcgm-exporter.html)
-11. MIG 在直通虚机与 vGPU 下的使用方式：[NVIDIA Multi-Instance GPU User Guide: Virtualization](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/latest/virtualization.html)
-12. 验收用的集合通信测试与 `busbw` 口径：[NVIDIA/nccl-tests](https://github.com/NVIDIA/nccl-tests)
-
----
-
-> [!note] 思考题
-> 1. 如果节点上的驱动由系统镜像预装、而 Operator 只接管插件与 exporter，那么「驱动坏了」这件事应该由哪一方的监控先发现，责任边界怎么在组织上落定？
-> 2. 容器化驱动把内核头文件变成了一项运行时依赖，这条依赖是否该由操作系统基线统一保证，还是由 GPU 平台自己在驱动容器里解决？
-> 3. 在集群规模从几十台涨到几百台的过程中，`maxParallelUpgrades` 与训练任务的排队时长之间会形成什么关系，这个关系该由谁设定？
-> 4. 同一个集群里存在两种操作系统时，把驱动拆成按节点池管理的 Driver CRD，与直接拆成两个集群，哪一个的长期运维成本更低？
-> 5. 验收清单里第 12 项要求端到端通信达标，如果这一项在交付当天通过、一个月后衰减，衰减的责任属于网络、驱动还是调度？
+1. NVIDIA, *Installing the NVIDIA GPU Operator & Pre-installed Driver Scenarios*: https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/getting-started.html
+2. NVIDIA, *Troubleshooting the NVIDIA GPU Operator & Outdated Kernels*: https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/troubleshooting.html
+3. NVIDIA, *GPU Driver Upgrades (State Machine, Eviction Policies & Metrics)*: https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-driver-upgrades.html
+4. NVIDIA, *CUDA Compatibility: Minor Version Compatibility & Forward Compatibility*: https://docs.nvidia.com/deploy/cuda-compatibility/latest/minor-version-compatibility.html
+5. NVIDIA, *Installing the NVIDIA Container Toolkit*: https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html
+6. NVIDIA, *DCGM Exporter Documentation*: https://docs.nvidia.com/datacenter/cloud-native/gpu-telemetry/latest/dcgm-exporter.html
+7. NVIDIA, *Multi-Instance GPU User Guide: Virtualization*: https://docs.nvidia.com/datacenter/tesla/mig-user-guide/latest/virtualization.html
+8. NVIDIA, *nccl-tests (`all_reduce_perf` & `busbw` Definitions)*: https://github.com/NVIDIA/nccl-tests

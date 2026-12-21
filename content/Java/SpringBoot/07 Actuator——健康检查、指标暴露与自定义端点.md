@@ -212,7 +212,7 @@ flowchart BT
     class R1,R2,R3 out
 ```
 
-这张图刻意画出了一个不对称：全局 `health` 因为 `redis` 与 `payment` 而 `DOWN`，而 `liveness` 组只看 `livenessState`，仍然是 `UP`。这正是探针组存在的理由——"服务整体是否健康"与"这个进程该不该被杀掉"是两个问题。把全局 `/actuator/health` 直接当作 liveness 探针，等于把"依赖抖动"翻译成"重启全部实例"，一个 Redis 的短暂不可用会被放大成整个集群的滚动重启。探针的语义与时序细节属于编排层的账，这里只留一句路由：[[云原生/Kubernetes/kubernetes生命周期管理和服务发现/03 健康检查与就绪探针|健康检查与就绪探针]]。
+这张图刻意画出了一个不对称：全局 `health` 因为 `redis` 与 `payment` 而 `DOWN`，而 `liveness` 组只看 `livenessState`，仍然是 `UP`。这正是探针组存在的理由——"服务整体是否健康"与"这个进程该不该被杀掉"是两个问题。把全局 `/actuator/health` 直接当作 liveness 探针，等于把"依赖抖动"翻译成"重启全部实例"，一个 Redis 的短暂不可用会被放大成整个集群的滚动重启。探针的语义与时序细节属于编排层的账，这里只留一句路由：[[云原生/Kubernetes核心原理与架构/20 kubelet 节点深潜与软多租户边界——SyncLoop、PLEG、拓扑管理器与集群隔离治理|健康检查与就绪探针]]。
 
 ### 3.3 show-details 的三档与泄露面
 
@@ -667,7 +667,7 @@ curl -s -X POST http://127.0.0.1:8090/actuator/loggers/com.example.order \
 
 ## 第 7 章 与 Kubernetes 的配合：Actuator 侧只有三件事
 
-探针怎么配、阈值怎么算、失败怎么退避，属于编排层的账，见 [[云原生/Kubernetes/kubernetes生命周期管理和服务发现/03 健康检查与就绪探针|健康检查与就绪探针]]。站在 Actuator 这一侧，需要做的只有三件事。
+探针怎么配、阈值怎么算、失败怎么退避，属于编排层的账，见 [[云原生/Kubernetes核心原理与架构/20 kubelet 节点深潜与软多租户边界——SyncLoop、PLEG、拓扑管理器与集群隔离治理|健康检查与就绪探针]]。站在 Actuator 这一侧，需要做的只有三件事。
 
 第一件是给出两个语义正确的路径。前面几章铺垫过的分组配置，在 Deployment 里最终表现为两段 `httpGet`：
 

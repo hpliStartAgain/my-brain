@@ -1,8 +1,8 @@
 ---
 title: "17 - 在生产环境中运行Kubernetes"
 date: 2026-05-13
-tags: [Kubernetes, 云原生, 集群管理, 运维]
-keywords: [Kubernetes/Mastering-Kubernetes/生产环境]
+tags: [Kubernetes, 云原生, 运维]
+keywords: [Kubernetes/Mastering-Kubernetes/生产环境, 集群管理]
 ---
 
 # 在生产环境中运行Kubernetes

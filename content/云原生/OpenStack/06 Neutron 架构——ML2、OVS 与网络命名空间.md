@@ -1,502 +1,649 @@
 ---
 title: "06 Neutron 架构——ML2、OVS 与网络命名空间"
-date: 2026-09-04
-tags: [OpenStack]
-keywords: [Neutron, OVS, ML2, 网络虚拟化]
-aliases: []
+date: 2026-12-16
+tags: [OpenStack, 网络, 软件架构, 虚拟化, 云原生]
+keywords: [Neutron, ML2, TypeDriver, MechanismDriver, PortBinding, OVS, NetworkNamespace, qrouter, qdhcp, device_owner, vnic_type]
+aliases: [Neutron控制面架构, ML2插件与PortBinding契约]
 ---
 
 # 06 Neutron 架构——ML2、OVS 与网络命名空间
 
 **摘要：**
 
-如果说 Nova 是 OpenStack 的发动机，Neutron 就是它的血管系统——实例能不能通网、IP 从哪来、安全组为什么没生效，全部落在这套网络服务上。本文从 nova-network 的历史局限讲起，梳理 Quantum 更名 Neutron 的来龙去脉与 Network as a Service 的定位，拆解 neutron-server、ML2 插件框架与 L2/L3/DHCP/metadata 四个 agent 的分工协作，剖析 network/subnet/port/router 四大对象模型，然后用最大篇幅逐段拆解数据面：一块虚拟网卡从 tap 设备出发，经过 qbr、br-int、br-tun、br-ex 最终抵达物理网络的完整路径，以及 Linux 网络命名空间在其中扮演的角色。最后落到运维视角，给出一套网络不通时的分层排查法。读完你应当能回答两个问题：Neutron 为什么把网络从 Nova 手里接过来后变得如此复杂，以及一根网线（抽象意义上的）到底是怎么插进虚拟机的。
+在 Nova 把虚拟机调度并拉起来之后，接下来的关键问题是这台虚拟机到底靠什么拿到一张合法的虚拟网卡、分配到可重叠的多租户 IP 地址，又怎么把虚拟网络的声明翻译成各台计算节点上的网桥和命名空间。本文明确把讨论边界划在 Neutron 控制面抽象层：沿着「`nova-network` 为何撞墙与 `api_workers`/`rpc_workers` 架构拆分 → 四大核心对象、`device_owner` 与可扩展属性契约 → ML2 的 `TypeDriver` 与 `MechanismDriver` 正交分解及 `precommit`/`postcommit` 事务铁律 → Nova 与 Neutron 握手的 `Port Binding` 五字段、`network-vif-plugged` 回调与热迁移多端口绑定 → Agent 与网络命名空间落地总览及控制面分诊边界」一路拆透。至于报文离开虚机网卡后的逐跳抓包、OVS datapath 流表缓存、Overlay MTU 分片实验与 `conntrack`/NAT 连接异常调试，则明确交给相邻的 [[云原生/云网络数据面与故障定位/00 专栏导览|云网络数据面与故障定位]] 专栏，形成清晰的「控制面契约 vs 数据面定位」分工。
 
----
+## 从 nova-network 到 Neutron：为什么网络必须独立成控制面抽象
 
-## 第 1 章 从 nova-network 到 Neutron——网络为什么要独立成服务
+今天我和你分享的主题是：OpenStack Neutron 的控制面架构，重点拆解它的四大核心对象模型、ML2 可插拔驱动框架、以及连接计算与网络的 `Port Binding` 握手契约。
 
-### 1.1 nova-network 的黄金时代与天花板
+在开始拆解之前，我必须先帮你把本篇和相邻两篇内容的边界彻底划清，避免你在学习或排障时来回绕圈。
 
-要理解 Neutron，得先回到它出现之前的世界。早期 Nova 自带一个网络模块 nova-network，它的模型朴素到近乎简陋：每个计算节点上跑一个网络进程，用 Linux bridge（Linux 网桥）与 iptables 组合，实现扁平网络或带浮动 IP 的多主机网络。它的优点与缺点是同一枚硬币的两面——因为简单，所以可靠：没有额外的控制面组件，没有分布式状态同步，网络配置随实例落盘，节点之间互不依赖。不少老运维对 nova-network 的怀念持续至今，理由无他，就是它几乎不会坏。
+本篇聚焦的是控制面抽象与契约——`Network`、`Subnet`、`Port`、`Router` 怎么建模、ML2 插件如何正交解耦、Nova 靠哪些字段和 Neutron 握手挂载网卡、以及 L2/L3/DHCP/Metadata Agent 如何把期望状态落进节点命名空间和网桥骨架；紧接着的下一篇 [[云原生/OpenStack/07 Neutron 进阶——VXLAN、DVR 与安全组|07 Neutron 进阶]] 会深入讲解 VXLAN 封装演进、DVR 分布式路由与安全组/QoS 特性；而真正钻进内核做逐跳报文跟踪、排查 OVS datapath 流表缓存、做 VXLAN/Geneve MTU 分片实验以及诊断 `conntrack`/NAT 超时异常，则完全交给相邻专栏 [[云原生/云网络数据面与故障定位/00 专栏导览|云网络数据面与故障定位]] 去透彻展开。
 
-但简单是有代价的，而这个代价随着租户数量的增长迅速变得不可承受。nova-network 的网络模型里，租户之间无法使用重叠的网段——两个租户不能同时拥有 192.168.1.0/24，因为底层就是一张共享的二层网络，IP 地址是全局资源。公有云要做到规模化，多租户网络重叠（network overlay）是绕不开的门槛，VXLAN、GRE 这类隧道技术在 nova-network 的架构里没有立足之地。此外，nova-network 的实现与 Nova 代码深度耦合，网络功能的迭代节奏被计算服务的发布周期绑死，第三方 SDN 厂商想接入 OpenStack 也找不到干净的扩展点。
+顺着上一篇 [[云原生/OpenStack/05 实例生命周期与迁移实战|05 实例生命周期与迁移实战]] 留下的伏笔，当一台虚拟机被创建或者迁移到新节点时，Nova 从来不自己决定这张网卡走 VLAN 还是 VXLAN，也从不亲自往网桥里塞流表——这些事全权交给了 Neutron。
 
-你不妨把这段历史想象成一条小镇上的老路：车少的时候，谁都能走、维护也便宜；可一旦镇上来了物流公司、公交公司、私家车主，路权之争、扩建之争就全来了。解决之道不是把路修得更宽，而是成立一个专门的"交通管理局"——把网络从 Nova 的职能里剥离出去，交给一个专职的服务统一规划、统一演进。这个专职服务，就是 Neutron 的前身 Quantum。
+不过在 OpenStack 刚起步的那两年里，事情其实并没有这么复杂。早期的 Nova 内置了一个名叫 `nova-network` 的轻量模块，每台计算节点直接跑一个进程，靠 Linux Bridge 和 `iptables` 就能把平面网络和浮动 IP 跑起来。由于没有任何分布式状态同步和额外插件间接层，`nova-network` 简单到极少出毛病，甚至直到今天依然有不少老牌运维偶尔怀念它的朴素。
 
-### 1.2 Quantum 的诞生与更名史
+但随着多租户公有云规模暴涨，`nova-network` 立刻撞上了三堵绕不过去的硬墙。
 
-Quantum 这个名字首次进入 OpenStack 是在 Essex 版本的孵化阶段，到 Folsom 版本（2012 年）正式发布可用——与 Cinder 同一个版本周期，可见"拆分"是当时 OpenStack 的主旋律。不过 Quantum 这个名字只用了不到一年：2013 年的 Havana 版本，社区因为与 Quantum 公司（一家 D-Wave 关联的量子计算企业）的商标纠纷，将项目更名为 Neutron，沿用至今。这段更名史在今天的文档里留下了大量痕迹——数据库表名、配置项、命名空间前缀（qdhcp、qrouter 里的 q 就是 Quantum 的遗存）都还是旧名字，读老资料时看到 Quantum 与 Neutron，指的是同一个东西。
+第一堵墙是租户地址重叠（Overlapping IP）：企业 A 和企业 B 把各自机房的业务迁上云时，都理直气壮地要求保留原有的 `192.168.1.0/24` 网段；可在 `nova-network` 那张全局共享的二层平面里，两个相同的私有地址一发 ARP 就会当场撞车，根本无法支撑 VXLAN 或 GRE 这类叠加隧道。
 
-比名字更关键的是 Neutron 从诞生起就确立的架构取向：可插拔（pluggable）。社区没有把"用哪种技术实现虚拟网络"写死在代码里，而是定义了一套插件接口，让 OVS、Linux Bridge、各家厂商的 SDN 控制器都能以插件形式接入。这个决定在当时争议不小——插件接口的抽象成本让最简单的部署也背上了一层间接性，nova-network 的拥护者批评这是过度设计。但事后看，正是这个取向让 Neutron 活了下来：SDN 十年间的技术潮起潮落（OpenFlow、VXLAN、EVPN、SmartNIC），Neutron 靠着插件框架一次次换引擎而不换车身。
+第二堵墙是发布耦合与扩展僵局：网络能力演进的速度远快于计算管理，如果安全组增强、分布式路由和各类厂商 SDN 控制器都得直接往 Nova 代码里硬塞补丁，那么计算和网络就会互相拖死。
 
-### 1.3 Network as a Service 的定位
+第三堵墙是生态可插拔缺失：商业交换机、DPDK 加速、SR-IOV 硬件直通乃至后来的 OVN 架构，都需要一套独立的网络即服务（NaaS，Network as a Service）API 来承接，而不是绑死在单机 Linux Bridge 上。
 
-Neutron 对自己的定位是网络即服务（Network as a Service，NaaS）：租户通过 API 声明"我要一张网络、一个子网、一台路由器、一个带固定 IP 的端口"，Neutron 负责把这些声明翻译成底层网络设备上的具体配置——网桥、流表、命名空间、路由表、iptables 规则。
+于是，OpenStack 在 2012 年的 Essex 孵化期之后、于 Folsom 版本正式发布了独立网络服务 Quantum，随后在 2013 年的 Havana 版本因为与一家同名科技公司的商标冲突更名为 Neutron 沿用至今——不过这段历史在今天依然处处可见，你登上网络节点执行 `ip netns list` 时看到的 `qdhcp-`、`qrouter-` 以及计算节点混合桥上的 `qbr-` 前缀，里面的那个字母 `q` 正是当年 Quantum 留下的胎记。
 
-这个定位里藏着 Neutron 复杂性的根源。Nova 的抽象对象是虚拟机，底层对应物（QEMU 进程）与抽象几乎一一对应；而 Neutron 的抽象对象是"虚拟网络"，它的底层对应物分散在每一台宿主机的内核与用户态进程里——没有哪个单一组件能看到一张虚拟网络的全貌。租户眼里的"一张网络"，在运维眼里是几十台机器上的网桥、流表、命名空间与隧道的总和。理解了这一点，你就理解了为什么 Neutron 的排障总是"分布式"的：任何一次网络不通，断点都可能落在任何一台节点的任何一层。
+**Neutron 从诞生第一天起就做了一个极其超前的架构选择：把「用户声明的网络意图」与「底层用什么技术落地转发」彻底拆开。** 这个理念后来几乎原封不动地出现在了 Kubernetes 的 CNI（Container Network Interface）体系里——稳定不变的是控制面对象与契约，不断更替的只是背后跑着 OVS、Linux Bridge、SR-IOV 还是 OVN。
 
-### 1.4 不这样会怎样——反事实推演
+当然，任何抽象都不是免费午餐：Neutron 用高可扩展性和多租户隔离，换来了由 `neutron-server`、消息队列、多种常驻 Agent、多座网桥与成百上千个网络命名空间组成的复杂分布式状态系统；从「绝对不会坏但能力贫瘠」变成「能力强大但可能部分收敛延迟」，这正是架构权衡最真实的模样。
 
-不妨做个反事实推演：假如网络仍然留在 Nova 里，今天会是什么局面？其一，多租户重叠网络无从谈起，公有云的地址规划在租户数量过千时就会撞墙；其二，SDN 厂商的接入需要修改 Nova 代码，生态合作退化为源码 fork；其三，网络的迭代（安全组增强、QoS、分布式路由）全部挤在 Nova 的发布节奏里，计算与网络互相拖累。这三条任何一条单独成立，都足以支撑拆分的决策。
-
-但拆分本身也不是免费的午餐——Neutron 付出的代价是**复杂性的全面上移**：原本"不会坏"的 nova-network 变成了一个由 server、agent、命名空间、网桥组成的分布式系统，故障模式从"通"与"不通"变成了"部分通、时通时不通、通但很慢"。这个代价换来了能力与生态，值不值，取决于你的规模——单机房的几十台节点、租户数量有限，nova-network 式的简单未必是坏选择；但只要上了多租户的规模，这笔账就只能这么算。复杂性不会消失，只会转移，Neutron 的历史就是这句话最好的注脚。
-
-### 1.5 标准与实现的分离——评价 Neutron 的正确姿势
-
-评价 Neutron 这类系统，笔者建议采用"标准与实现分离"的视角：先把"Neutron 想做什么"与"Neutron 做到了什么程度"分开谈。想做的部分，NaaS 的抽象是干净且超前的——四对象模型、可插拔后端、声明式 API，这套设计放到今天的 SDN 生态里依然不落伍，Kubernetes 的 CNI 生态走的几乎是同一条路（声明式网络意图 + 可插拔实现）。做到的部分则参差不齐：集中式路由的性能瓶颈、L2 agent 与流表同步的延迟、跨版本升级的兼容性坑，都是社区用了很多个版本周期才逐步补齐的短板。
-
-这个视角的实用价值在于排障时的心态管理：你遇到的问题，大概率不是"Neutron 的设计错了"，而是"某个具体实现环节的状态没有收敛"。把抱怨的精力换成对实现层次的理解，是运维与这套系统和解的唯一方式。
-
----
-
-## 第 2 章 Neutron 的架构——控制面与数据面的分工
-
-### 2.1 组件全景
-
-Neutron 的组件可以分成两类：跑在控制节点上的 neutron-server（含数据库与消息队列交互），以及跑在每台计算节点与网络节点上的若干 agent。先看全景图：
+下面这张全景图展示了经典 Neutron（ML2 + OVS 部署）的控制面中心与各类节点 Agent 的协作分工。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
-graph TB
-    subgraph "控制节点"
-        API["neutron-server<br/>（API + ML2 插件）"]
-        DB[("MariaDB")]
-        L3A["L3 agent"]
-        DHCPA["DHCP agent"]
-        META["metadata agent"]
-        BR_EX["br-ex"]
-        QROUTER["qrouter 命名空间<br/>（虚拟路由器）"]
+flowchart TB
+    CLIENT["用户 / Nova / 上游编排"] -->|"REST /v2.0 (含 extensions)"| APIW["neutron-server<br/>api_workers（无状态 REST）"]
+    APIW --> DB[("MariaDB<br/>networks / subnets / ports / segments")]
+    APIW --> ML2["ML2 核心插件<br/>TypeDriver + MechanismDriver"]
+    ML2 --> RPCW["neutron-server<br/>rpc_workers（Agent RPC 通信）"]
+    RPCW <-->|"AMQP 消息总线"| MQ["RabbitMQ"]
+
+    subgraph CMP["计算节点（每节点一份）"]
+        L2A["neutron-openvswitch-agent"]
+        OVS["br-int / br-tun / tap"]
+        L2A -->|"配置流表与本地 VLAN tag"| OVS
     end
 
-    subgraph "计算节点（每节点一个）"
-        L2A["L2 agent（OVS agent）"]
-        BR_INT1["br-int"]
-        TAP["tap 虚拟网卡 × N"]
+    subgraph NET["网络节点（集中式或 HA）"]
+        L3A["neutron-l3-agent"] --> QR["qrouter 命名空间"]
+        DHCPA["neutron-dhcp-agent"] --> QD["qdhcp 命名空间 (dnsmasq)"]
+        METAA["neutron-metadata-agent"] --> NOVA["nova-metadata-api"]
     end
 
-    MQ["RabbitMQ"]
-    NOVA["nova-api（元数据来源）"]
-
-    API --> DB
-    API <--> MQ
-    MQ --> L2A
-    MQ --> L3A
-    MQ --> DHCPA
-    L2A --> BR_INT1
-    BR_INT1 --> TAP
-    L3A --> QROUTER
-    QROUTER --> BR_EX
-    DHCPA --> DHCPNS["qdhcp 命名空间"]
-    META --> NOVA
+    MQ <--> L2A
+    MQ <--> L3A
+    MQ <--> DHCPA
+    MQ <--> METAA
 
     classDef api fill:#44475a,stroke:#8be9fd,color:#f8f8f2
-    classDef agent fill:#44475a,stroke:#ffb86c,color:#f8f8f2
-    classDef data fill:#44475a,stroke:#50fa7b,color:#f8f8f2
-    class API,DB,MQ,NOVA api
-    class L2A,L3A,DHCPA,META agent
-    class BR_INT1,TAP,BR_EX,QROUTER,DHCPNS data
+    classDef ctrl fill:#44475a,stroke:#ffb86c,color:#f8f8f2
+    classDef store fill:#44475a,stroke:#ff79c6,color:#f8f8f2
+    classDef node fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+
+    class CLIENT,APIW,ML2,NOVA api
+    class RPCW,MQ,L2A,L3A,DHCPA,METAA ctrl
+    class DB store
+    class OVS,QR,QD node
 ```
 
-这张图里有一个贯穿全文的关键区分：控制面与数据面的分界线在 agent。neutron-server 接收 API 请求、维护数据库里的"期望状态"，然后通过消息队列把配置意图下发给各个 agent；agent 则负责把期望状态落实为节点上的真实设备配置。server 从不直接碰网桥与流表，agent 从不直接对外提供 API——职责的边界画得非常清楚。
+图 1 Neutron（ML2 + OVS）控制面、RPC 工作进程与各节点 Agent 的协作全景
 
-### 2.2 neutron-server：唯一的入口与大脑
+如上图所示，控制面与数据面的物理分界线就画在各个 Agent 身上：`neutron-server` 只负责校验 API 请求、操作 MariaDB 期望状态并通过 RabbitMQ 派发配置意图，它自己从不直接碰任何宿主机网桥；而 L2、L3、DHCP 与 Metadata 四个 Agent 负责守在节点上把期望状态翻译成真实设备，同时周期性（`report_interval`）向 server 汇报心跳和当前能力快照。
 
-neutron-server 是一个无状态的 WSGI 服务，对外提供 REST API，对内承担三件事：请求校验与鉴权（对接 Keystone）、业务逻辑编排（把"创建网络"翻译成数据库记录与 agent 通知）、插件调度（决定由哪个后端实现这张网络）。
+在大规模集群里，图中 `neutron-server` 内部的进程池拆分非常关键。除了把用户的 REST 请求（`api_workers`）与节点 Agent 的业务 RPC（`rpc_workers`）隔离开之外，生产环境还会单独配置 `rpc_state_report_workers`，专门用来接住几百上千台计算节点高频上报的 `report_state` 心跳——否则一旦某个业务变更触发 `get_device_details` 的 RPC 风暴，心跳消息就会被堵在后面排长队，控制面瞬间误判整批健康节点 `ovs-agent` 掉线，进而引发全集群 `binding_failed` 雪崩。
 
-它内部还有一个容易被忽略的层次——**API 扩展机制**。Neutron 的核心 API 只覆盖 network/subnet/port/router 四对象，安全组、浮动 IP、QoS、路由器高可用等能力全部以扩展（extension）形式挂载进来。这个设计与 Nova 的微版本不同：Nova 用版本号管理能力差异，Neutron 用扩展资源管理能力差异，两种思路各有优劣，但运维要记住的结论是一致的——判断"我的版本能不能做某件事"，要看扩展是否加载，而不是只看版本号（`neutron-status` 与 API 的 `/extensions` 列表可以核对）。
+```ini
+# 控制节点 /etc/neutron/neutron.conf 进程池与心跳阈值关键片段
+[DEFAULT]
+api_workers = 8
+rpc_workers = 8
+rpc_state_report_workers = 4
+agent_down_time = 75
+```
 
-neutron-server 的进程内部还可以按职责再切一刀：核心 API 进程之外，WSGI 的部署形态允许把 API 服务与 RPC 服务（负责与 agent 通信的 server 侧端点）分开部署。小规模部署里两者合在一个进程毫无问题，但大规模部署（数百节点、高频端口变更）时，API 的突发流量与 agent 的配置下发会互相争抢进程资源——把两者拆开部署，等于给"用户请求"与"配置下发"各修一条车道。这个优化不必一开始就做，但容量规划时要知道它存在：当你发现"API 响应变慢"与"agent 同步延迟"总是同时出现，就该考虑拆了。
+留意上面 `agent_down_time = 75` 这个取值：它必须和节点 Agent 侧的 `report_interval`（默认 `30` 秒）保持至少 `2.5` 倍以上的安全比值，这样即便偶发一两次 RabbitMQ 抖动或 GC 停顿漏掉一个心跳包，控制面也不会立刻把正常节点误摘除。
 
-### 2.3 ML2：type driver 与 mechanism driver 的分层
+另外需要留意的是 Neutron 表达能力演进的方式：与 Nova 使用请求头微版本 `X-OpenStack-Nova-API-Version` 不同，Neutron 默认通过 `/v2.0/extensions` 扩展清单来声明当前集群开启了哪些能力。在编写自动化脚本或排查「为什么接口不识别某参数」之前，先跑一眼扩展列表比猜 OpenStack 大版本号靠谱得多：
 
-ML2（Modular Layer 2）是 Havana 版本（2013 年）引入的插件框架，也是今天所有生产部署的事实标准。要理解它的价值，先看它取代了什么：在 ML2 之前，每种网络技术是一个独立的单体插件——OVS 插件、Linux Bridge 插件、各家 SDN 插件，彼此代码重复、无法混用，你选了 OVS 插件就没法同时用 Linux Bridge。
+```bash
+$ openstack extension list --network -c Alias -c Name -f table | grep -E "binding|router|security-group|qos|dhcp_agent"
+| binding                 | Port Binding                                  |
+| port-bindings-extended  | Multiple Port Bindings                        |
+| dhcp_agent_scheduler    | DHCP Agent Scheduler                          |
+| l3_agent_scheduler      | L3 Agent Scheduler                            |
+| qos                     | Quality of Service                            |
+| router                  | Neutron L3 Router                             |
+| security-group          | security-group                                |
+```
 
-ML2 的解法是把"网络是什么类型"与"网络用什么设备实现"这两个正交的问题拆开，分别交给两类驱动：
+看到 `port-bindings-extended` 赫然在列，我们就能确定当前集群支持热迁移前的双端口预绑定；如果它缺席，任何依赖热迁移无缝网络切换的编排逻辑都必须退回老路径。
 
-| 驱动类型 | 回答的问题 | 典型实现 | 说明 |
+## 四大核心对象模型：Network、Subnet、Port 与 Router 的契约边界
+
+理清组件位置后，接下来我们来看 Neutron 控制面最核心的四张牌：`Network`、`Subnet`、`Port` 与 `Router`。
+
+如果打个通俗的比方：`Network` 对应一台相互隔离的二层交换机（广播域边界）；`Subnet` 对应挂在这台交换机上的三层 IP 地址规划（CIDR、网关、DHCP 池）；`Router` 对应跨子网转发与南北向 NAT 的虚拟三层路由器；而 `Port` 就是这整张模型里最关键的统一插口。
+
+不过这里要立刻把比方收回来，看清 Neutron 对象模型真正厉害的工程抽象：**在 Neutron 的世界里，几乎所有「接入网络的实体」全都被统一建模成了一个 `Port` 对象。** 不仅虚拟机的虚拟网卡是一个 `Port`，连虚拟路由器的内网子网网关接口、连接外网的外部网关接口、负责应答 DHCP 的 `dnsmasq` 进程身份，乃至每一枚浮动 IP 背后绑定的占位，全都是挂在某个 `Network` 和 `Subnet` 下的 `Port`。
+
+正是因为一切接入点都归口到 `Port`，Neutron 才得以用一个极其关键的字段 `device_owner` 把「这个端口归谁管、删掉它会断什么业务」写得明明白白。
+
+| `device_owner` 取值 | 代表的真实身份 | 与哪类组件关联 | 误删后的直接后果 |
 | :--- | :--- | :--- | :--- |
-| type driver | 这张网络是什么类型 | flat / VLAN / VXLAN / GRE / geneve | 管地址池的分配与回收，譬如 VLAN type driver 管理物理网络可用的 VLAN ID 段 |
-| mechanism driver | 这张网络用什么实现 | openvswitch / linuxbridge / L2 population / sriov / 厂商 SDN | 管设备上的落地配置，把网络状态写进具体的网桥与流表 |
+| `compute:nova` | Nova 虚拟机的虚拟网卡 | `nova-compute` / `os-vif` | 对应虚拟机断网或失去绑定 |
+| `network:router_interface` | 虚拟路由器的内网网关口 | `l3-agent`（`qrouter` 内网口） | 整个租户子网立刻失去跨网段路由与出网能力 |
+| `network:router_gateway` | 虚拟路由器的外网出口 | `l3-agent`（`qrouter` 外网口） | 该路由器下全部租户的 SNAT 与浮动 IP 中断 |
+| `network:dhcp` | DHCP 服务预留的身份端口 | `dhcp-agent`（`qdhcp` `dnsmasq`） | 子网内新创建或续租的实例拿不到 IP |
+| `network:floatingip` | 浮动 IP 的承载占位端口 | `l3-agent`（1:1 DNAT/SNAT） | 对应公网浮动 IP 映射失效 |
+| `network:distributed` | DVR 分布式路由计算节点本地接口 | 各计算节点 `l3-agent` | DVR 节点本地三层转发中断 |
+| `baremetal:none` | Ironic 裸机节点物理端口 | Ironic / 交换机驱动 | 裸机网络配置脱节 |
 
-这个分层的精妙之处在于**组合爆炸被压成了加法**：3 种类型 × 2 种机制 = 6 种组合，但代码里只需要维护 3 + 2 个驱动。租户可以同时拥有 VXLAN 网络与 VLAN 网络（不同 type），只要 OVS mechanism driver 两者都支持；反过来，厂商 SDN 只需实现 mechanism driver 就能接入所有网络类型。**正交分解**是软件设计里最老也最有效的武器，ML2 是它在 OpenStack 里最干净的示范。
+这张表简直是线上清理「僵尸端口」的保命符。很多人看到一个端口 `device_id` 长得陌生或者处于无人认领状态就想顺手 `openstack port delete`，却没想到它挂着 `network:router_interface`，一回车就把生产子网的默认网关拆掉了——因此任何清理脚本的第一行判断逻辑，都必须是按 `device_owner` 显式白名单过滤。
 
-type driver 还有一个运维必须理解的职责：**分配与回收网络标识**。譬如 VXLAN type driver 维护着 VNI（VXLAN Network Identifier）号段池，创建网络时从中取号、删除网络时归还；VLAN type driver 则管理每个物理网络（provider:physical_network）可用的 VLAN ID 范围。号段配置错误（譬如两套环境用了重叠的 VNI 段）不会在创建时报错，而会在数据面表现为"两个不相干的网络互相串台"——这类问题的根因排查方向非常隐蔽，先记住这里。
+为了看清 `Network`、`Subnet` 和 `Port` 之间的外键引用链，我们不妨在终端里依次拉出这三个对象的真实 YAML 快照：
 
-### 2.4 四个 agent：L2、L3、DHCP 与 metadata
+```yaml
+$ openstack network show f1e2d3c4-5555-6666-7777-888899990000 -f yaml
+id: f1e2d3c4-5555-6666-7777-888899990000
+mtu: 8950
+name: tenant-app-net
+port_security_enabled: true
+provider:network_type: vxlan
+provider:segmentation_id: 1000
+router:external: false
+shared: false
+status: ACTIVE
+subnets:
+- a2b3c4d5-1111-2222-3333-444455556666
+```
 
-agent 是 Neutron 的手脚，四个常驻 agent 各管一摊：
+上面这段 `Network` 对象最值得盯紧的是两行属性：一个是 `provider:network_type: vxlan` 与 `provider:segmentation_id: 1000`，这说明它是基于 VXLAN 号段池分配的叠加网络，物理交换机完全不感知 `1000` 这个号；另一个是 `mtu: 8950`，它正是由底层 `path_mtu = 9000` 自动扣掉 `50` 字节 VXLAN 封装头计算出来的。
 
-| Agent | 部署位置 | 职责 | 落地形态 |
-| :--- | :--- | :--- | :--- |
-| L2 agent（OVS agent） | 每台计算节点、网络节点 | 把端口配置落到 OVS 网桥，维护隧道 | ovs-vswitchd 流表 + br-int/br-tun |
-| L3 agent | 网络节点（或 DVR 下的计算节点） | 实现虚拟路由器：跨网段路由、浮动 IP 的 NAT | qrouter 网络命名空间 |
-| DHCP agent | 网络节点 | 为端口分配并应答 IP（DHCP） | qdhcp 命名空间里的 dnsmasq |
-| metadata agent | 网络节点 | 让实例能访问 169.254.169.254 获取元数据 | 命名空间里的 metadata proxy，回源 nova-api |
+接着往下看挂在这张网下的 `Subnet` 定义：
 
-L2 agent 的工作模式值得展开一句：它并不常驻监听 API，而是通过消息队列接收 neutron-server 的通知，再周期性（report interval）上报状态。你在 `openstack network agent list` 里看到的 agent 心跳，就是这条上报通路在工作的证据——agent 心跳停滞，意味着 server 认为这个节点上的所有端口都不可信，这是后面排障章节的重要伏笔。
+```yaml
+$ openstack subnet show a2b3c4d5-1111-2222-3333-444455556666 -f yaml
+allocation_pools:
+- end: 10.10.20.250
+  start: 10.10.20.10
+cidr: 10.10.20.0/24
+dns_nameservers:
+- 10.18.0.2
+enable_dhcp: true
+gateway_ip: 10.10.20.1
+host_routes: []
+id: a2b3c4d5-1111-2222-3333-444455556666
+network_id: f1e2d3c4-5555-6666-7777-888899990000
+```
 
-L3 agent 与 DHCP agent 有一个共同的设计选择：**每个对象一个命名空间**。每台虚拟路由器对应一个 qrouter-<router-id> 命名空间，每个网络对应一个 qdhcp-<network-id> 命名空间。为什么这么做？因为一台网络节点上要同时服务成百上千个租户，租户 A 的路由表绝不能与租户 B 的混在一起——Linux 网络命名空间（network namespace）提供了内核级的完全隔离：每个命名空间有独立的网卡、路由表、iptables 规则，彼此不可见。这是 Linux 内核能力与云网络需求的一次天作之合，第 4 章会回到这里。
+注意看 `allocation_pools` 刻意把 `.2`–`.9` 和 `.251`–`.254` 留了出来，这是线上为静态 VIP、物理网关预留地址的标准做法；如果你不需要三层路由器转发，还可以显式传入 `--no-gateway` 把 `gateway_ip` 置空，避免 DHCP 往客户机下发一条指错方向的默认路由。而在多租户需要统一分配不重叠地址段时，Neutron 还提供了 `SubnetPool` 与 `Address Scope` 两个控制面对象来防止人工划分 CIDR 撞车。
 
-metadata agent 解决的是另一个问题：cloud-init 启动时要访问 169.254.169.254 拿主机名、SSH 密钥与网络配置，但这个链路本地地址不属于任何子网，需要有人"半路截胡"——qrouter 命名空间里的 iptables 规则会把实例发往 169.254.169.254 的流量重定向到 metadata proxy，proxy 再带着实例的 IP 与 router-id 回源 nova-api 查询。实例拿不到 metadata 的故障，根因往往在 Neutron 的这条链路上，而不是 Nova 自己。
+最后来看挂在叶子节点上的 `Port` 快照，它是整张对象关系网里字段最密集、也是排查 Nova 与 Neutron 交互的核心证据：
 
-### 2.5 协作时序：创建一个端口发生了什么
+```yaml
+$ openstack port show 3c91a2e4-7b10-4f55-9d88-1234567890ab -f yaml
+admin_state_up: true
+allowed_address_pairs: []
+binding_host_id: compute-01
+binding_profile: {}
+binding_vif_details:
+  bridge_name: br-int
+  connectivity: l2
+  datapath_type: system
+  ovs_hybrid_plug: true
+  port_filter: true
+binding_vif_type: ovs
+binding_vnic_type: normal
+device_id: 8d1f4c09-6e2b-4d77-9a10-2b3c4d5e6f70
+device_owner: compute:nova
+fixed_ips:
+- ip_address: 10.10.20.15
+  subnet_id: a2b3c4d5-1111-2222-3333-444455556666
+id: 3c91a2e4-7b10-4f55-9d88-1234567890ab
+mac_address: fa:16:3e:8b:42:19
+network_id: f1e2d3c4-5555-6666-7777-888899990000
+port_security_enabled: true
+security_groups:
+- 778899aa-bbcc-ddee-ff00-112233445566
+status: ACTIVE
+```
 
-把组件串起来看一次协作。用户（或 Nova 代为）调用 API 创建端口时：
+把这段 YAML 分成三组来看，控制面的设计意图一目了然：中间的 `device_id`、`device_owner`、`fixed_ips` 和 `mac_address` 回答了「我是谁、连在哪个子网、属于哪台虚机」；`port_security_enabled`、`allowed_address_pairs` 与 `security_groups` 管的是安全与防欺骗边界（如果你要在两台虚拟机之间用 `keepalived` 漂移一个虚拟 VIP，默认防 IP 欺骗规则会直接把 VIP 发出的包扔掉，必须显式把这个 VIP 填进 `allowed_address_pairs`，而直接把 `port_security_enabled` 设成 `false` 虽然图省事，却等于同时拆掉了该端口的安全组与源 MAC/IP 校验）；至于顶部那五条以 `binding_` 开头的字段，正是我们稍后第四节要重点解剖的 Nova–Neutron 握手契约。
 
-1. neutron-server 校验请求，ML2 的 type driver 从号段池为网络分配标识，数据库写入 port 记录（状态 DOWN）
-2. server 通过消息队列通知目标网络相关的 L2 agent
-3. nova-compute 在启动实例时把端口绑定到具体的虚拟机（binding profile 更新，端口转为 ACTIVE）
-4. L2 agent 感知到端口绑定事件，在节点的 br-int 上创建对应的 tap 接口并下发流表
-5. DHCP agent 在 qdhcp 命名空间的 dnsmasq 里登记该端口的 IP/MAC 映射
+同样需要看清安全组（Security Group）在控制面模型里的两条反直觉语义：第一，它是白名单制、没有规则优先级数字，所有挂在端口上的规则取并集，默认拒绝全部入向流量、放行全部出向流量；第二，新建项目的 `default` 安全组里默认带有一条指向自身的 `remote_group_id` 规则，这意味着「挂在同一个 `default` 安全组里的两台虚拟机彼此能互通，但从外部或另一个安全组连进来会被全部拦截」——理解这条语义能省掉很多刚上手时的无效抓包。
 
-注意第 3 步的细节：端口从 DOWN 变 ACTIVE 的触发点是 Nova 的绑定动作，不是 Neutron 自己。排障时看到端口长期 DOWN，第一反应不该是"Neutron 坏了"，而是"实例还没起来，或者绑定没完成"——状态机的归属权搞清楚，能省掉大量无效排查。
+在创建 `Network` 时，还需要分清两条在生产规划中截然不同的网络路线：租户网络（Tenant Network）与外部/供应者网络（Provider Network）。租户网络由业务自助创建、靠 VXLAN 或 Geneve 隧道隔离，地址随便重叠，运维免改物理交换机；Provider 网络则由管理员显式声明 `--provider-network-type`（如 `vlan` 或 `flat`）、`--provider-physical-network` 与段号（如 VLAN ID），直接映射机房物理网络，适合对外暴露浮动 IP 池、裸机业务或对延迟极度敏感不想背负隧道开销的场景。
 
-### 2.6 server 与 agent 的可用性设计
+至于 `Router`（含 `external_gateway_info` 里的 `enable_snat` 开关、`distributed` 分布式路由标志与 `ha` VRRP 冗余标志），它在控制面里把租户的 `network:router_interface` 与外部网络的 `network:router_gateway` 绑在一起；固定 IP（Fixed IP）写死在虚拟机 `Port` 里用于东西向互访，而浮动 IP（Floating IP）则在控制面建立一条指向目标内部 `Port` 的 `1:1` 映射对象，实际 NAT 转译交由 `l3-agent` 落在 `qrouter` 里执行。至于 NAT 连接跟踪表溢出、规则错乱或抓包验证，记得移步 [[云原生/云网络数据面与故障定位/04 安全组、conntrack、NAT 与连接异常|04 安全组、conntrack、NAT 与连接异常]]。
 
-把可用性单独拎出来谈，是因为 Neutron 各组件的故障影响面差异极大，运维的优先级排序全靠这张账：
+## ML2 插件框架：TypeDriver 与 MechanismDriver 的正交分解
 
-| 组件 | 故障影响 | 可用性手段 | 恢复难度 |
-| :--- | :--- | :--- | :--- |
-| neutron-server | 新的 API 请求失败，存量流量不受影响 | 多实例 + 负载均衡（无状态，水平扩展） | 低，重启即恢复 |
-| L2 agent（单节点） | 该节点实例的网络配置无法变更，存量转发不受影响 | systemd 守护 + 心跳告警 | 低 |
-| L3 agent（集中式） | 该 agent 管辖的虚拟路由器全部失联，南北向中断 | 多 L3 agent 分摊 router（availability zone 级） | 中，涉及 router 重新调度 |
-| DHCP agent | 新实例拿不到 IP，存量实例不受影响（租约未过期） | 多 DHCP agent 副本 | 低 |
-| metadata agent | cloud-init 卡死，SSH 密钥不注入 | 多实例 | 低 |
+在 Neutron 发展的头一年（Folsom/Grizzly 时期），它的插件架构其实栽过一个很大的跟头。
 
-这张表里最有信息量的一行是 L2 agent：它挂掉后，该节点上已经在跑的流量完全不受影响——因为转发决策已经固化在内核的流表里，不需要 agent 在场。控制面与数据面的解耦在这里体现得最纯粹：agent 是"配置的搬运工"，不是"转发的守门人"。反过来，这也意味着 agent 挂掉的节点不会立刻暴露症状，症状要等到下一次配置变更（新实例启动、安全组修改）才爆发——监控 agent 心跳的价值，就是把发现时机从"下次变更"提前到"现在"。
+当时社区把每一种网络实现都做成了一套大而全的单体 Core Plugin：如果你选了 OVS 单体插件，你就只能跑 OVS；如果你想在同一个集群里同时让普通业务走 OVS、老旧物理机走 Linux Bridge、或者高性能网卡走厂商 SR-IOV 硬件交换，代码库根本容不下两个单体 Core Plugin 并存，而且每增加一种新隧道类型（比如 VXLAN 或 Geneve），所有插件都得把「段号分配、库表校验」的重复代码再抄一遍。
 
-集中式 L3 agent 则是另一番景象：它管辖的 router 命名空间是南北向流量的必经之路，agent 异常导致的 router 漂移（重新调度到别的网络节点）会带来几十秒的网关中断，外部监控会看到一波集中的 ping 丢包。生产环境给 L3 agent 做 router 分摊时，务必把"router 的分布均匀度"纳入巡检——所有 router 挤在一个 agent 上，等于把南北向的可用性押在单点上。
+换句话说，假设有 `M` 种网络类型（flat、VLAN、VXLAN、GRE、Geneve）和 `N` 种底层实现机制（OVS、Linux Bridge、SR-IOV、OVN、厂商 SDN），单体插件模型面对的是 `M × N` 的组合爆炸。
 
----
+到了 2013 年的 Havana 版本，Neutron 社区推出了彻底奠定现代格局的 ML2（Modular Layer 2，模块化二层）插件框架。ML2 做的核心动作极其干净——**正交分解：把「这张网络是什么类型」交给 `TypeDriver`，把「这张网络用什么设备和机制去落地」交给 `MechanismDriver`，从而把 `M × N` 的组合爆炸压成 `M + N`。**
 
-## 第 3 章 核心对象模型——network、subnet、port、router
+具体来说，`TypeDriver` 负责两件事：管理并校验网络类型属性（比如 `provider:network_type`、`provider:segmentation_id`），以及在 MariaDB 里维护专属号段资源池（如 `ml2_vlan_allocations` 表里的 VLAN ID 池、`ml2_vxlan_allocations` 表里的 VNI 号段池、`ml2_geneve_allocations` 与 `ml2_flat_allocations` 表）。创建网络时它取号占坑并写入 `networksegments` 表，删除网络时它收回号段；需要警惕的是，如果同一张物理二层网里的两套独立 OpenStack 集群错误配置了重叠的 `vni_ranges`，API 创建网络时并不会报错，结果会在数据面发生两个租户流量互相串台的灾难。
 
-### 3.1 四对象与它们的类比
+而 `MechanismDriver` 则负责承接网络、子网与端口的生命周期回调，把控制面对象同步给具体的节点 Agent、硬件交换机控制器或 OVN 数据库——不仅如此，多个 `MechanismDriver` 还可以同时启用、按配置顺序链式协同，比如 `openvswitch` 负责下发普通端口、`sriovnicswitch` 负责直通 VF、`l2population` 则负责提前把远端节点 ARP/MAC 信息推给各节点避免广播泛洪。更进一步，在大型叶脊（Leaf-Spine）数据中心里，ML2 还支持分层端口绑定（HPB，Hierarchical Port Binding），让两个驱动按层级先后接力记录进 `ml2_port_binding_levels` 表：上层驱动先绑定全局 VXLAN 段，再动态派生一个局部 VLAN 段交给下层物理交换机驱动去配 ToR 端口。
 
-Neutron 的 API 模型围绕四个对象展开，用一张家庭网络来类比会非常直观：
-
-| 对象 | 类比 | 关键属性 | 说明 |
-| :--- | :--- | :--- | :--- |
-| network | 一台交换机 | provider 网络属性、VNI/VLAN ID | 二层广播域，租户隔离的边界 |
-| subnet | 一段地址规划 | CIDR、网关、DHCP 池 | 挂在 network 下的三层地址段 |
-| port | 一个网口 | MAC、固定 IP、device_owner | 网络的接入点，实例/路由器/DHCP 都通过 port 接入 |
-| router | 一台家用路由器 | 外网网关、内网接口 | 跨 subnet 路由与南北向 NAT 的载体 |
-
-四个对象的关系是单向嵌套的：router 通过接口（router interface）连接 subnet，subnet 必须属于某个 network，port 则是挂在 network/subnet 上的叶子节点。port 是整个模型里最值得细看的对象，因为它是所有"东西接入网络"的统一抽象——虚拟机的网卡是一个 port，路由器的内网接口是一个 port，DHCP 服务自己也是一个 port。
-
-### 3.2 device_owner：port 的设备归属
-
-每个 port 都有一个 device_owner 字段，标明这个端口被谁占用。这个字段是运维排障的钥匙，值得把常见的取值记熟：
-
-| device_owner | 含义 | 排障意义 |
-| :--- | :--- | :--- |
-| compute:nova | Nova 虚拟机的网卡 | 实例的接入点，DOWN 状态先查实例 |
-| network:router_interface | 虚拟路由器的内网接口 | 路由器接入了这个子网 |
-| network:router_gateway | 虚拟路由器的外网网关 | 南北向流量的出口，绑定外部网络 IP |
-| network:dhcp | DHCP 服务的端口 | dnsmasq 在这个子网里的身份 |
-| network:floatingip | 浮动 IP 的载体端口 | 浮动 IP 本质上也是一个 port |
-| baremetal / 其他 | Ironic 等其他服务 | 判断端口归属，避免误删 |
-
-为什么要把归属权设计得这么显式？因为网络资源的删除是危险操作，而删除者往往不知道资源的真实用途。你删掉一个看似无主的 port，可能顺手拆掉了某个路由器的接口，整个子网瞬间失联——device_owner 就是系统留给运维的"此物有主"标签。清理"僵尸端口"之前，先按 device_owner 过滤一遍，是笔者建议的固定动作。
-
-### 3.3 固定 IP 与浮动 IP 的区别
-
-固定 IP（fixed IP）与浮动 IP（floating IP）的区别，本质上是**私有地址与公网地址的区别**，但 Neutron 的实现细节值得说透。
-
-固定 IP 由 subnet 的地址池分配，写在 port 上，伴随实例的整个生命周期，用于租户网络内部的东西向通信。它可以是重叠的——两个租户的实例都拿 192.168.1.10，互不妨碍，因为底层的隧道隔离让两个网段根本碰不到一起。
-
-浮动 IP 则是从外部网络（provider network）的地址池里取出的公网地址，通过 1:1 NAT 映射到某个固定 IP 上。实现层面，浮动 IP 落在 qrouter 命名空间的外部接口上，路由器用 iptables 的 DNAT 规则把入向流量改写目的地址转给实例，SNAT 规则把出向流量的源地址改写回来。理解了这个机制，两个经典故障就有了排查方向：浮动 IP ping 不通，先查 qrouter 里的 NAT 规则是否存在（`ip netns exec qrouter-xxx iptables -t nat -L`），再查外部网络的网关与安全组；而"实例主动访问外网"走的则是另一条路——没有浮动 IP 的实例出网靠路由器的 SNAT（默认经网络节点集中式转发，DVR 场景下在计算节点本地完成，这是下一篇的主题）。
-
-> [!info] 一句话记住两者的分工
-> 固定 IP 管"东西向"——租户网络内部谁找谁；浮动 IP 管"南北向"——外面的世界怎么进来。前者是身份，后者是门牌。排障时先分清流量方向，再决定查哪一侧的配置。
-
-### 3.4 安全组与 port 的关系
-
-安全组（security group）在 API 层面挂在 port 上——一个 port 可以挂多个安全组，规则（允许某源地址段的某协议某端口）最终翻译成实例所在计算节点上的 iptables 规则。这里有一个新手最容易困惑的实现细节：安全组规则不落在 OVS 网桥上，而是落在 Linux bridge（qbr）与 tap 设备这一层。原因是历史性的：OVS 的流表处理绕过了内核 netfilter 的桥接钩子，iptables 规则在 OVS 网桥上不生效，所以 Neutron 在 tap 与 br-int 之间插入了一台 Linux bridge 专门挂 iptables——这台桥的存在理由，就是给安全组一个落脚点。第 4 章拆数据面链路时，你会看到它的位置。
-
-另外要记住安全组的语义边界：它是**白名单式的有状态防火墙**，默认拒绝所有入向、放行所有出向，规则只增删不排序（没有优先级概念，这与传统防火墙的规则序完全不同）。从"全拒绝"起步加白名单，是排查安全组问题时最不容易绕进死胡同的方法。
-
-### 3.5 租户网络与 provider 网络的两条路线
-
-创建 network 时有一组关键抉择：这是租户自己的网络，还是映射到既有物理网络的 provider 网络？两条路线的取舍贯穿了所有部署方案的设计：
-
-| 维度 | 租户网络（tenant network） | provider 网络 |
-| :--- | :--- | :--- |
-| 谁来定义 | 租户通过 API 自助创建 | 运维预先规划，租户只能选用 |
-| 隔离方式 | 隧道封装（VXLAN/GRE），租户间完全隔离 | 物理 VLAN 或 flat，依赖物理网络规划 |
-| 地址规划 | 租户任意重叠，随缘分配 | 全局唯一，运维统一分配 |
-| 典型用途 | 租户内部的东西向组网 | 实例直接接入外网、裸机场景、外部服务访问 |
-
-生产环境的常见组合是"**两条腿走路**"：默认给租户一张自服务的 VXLAN 租户网络（隔离彻底、地址随便用），另备一条共享的 provider 网络供需要直连物理网络的特殊负载使用。只提供 provider 网络的部署（早期公有云的常见形态）省去了隧道的复杂度，但地址规划的压力全部落在运维头上——租户一多，VLAN 与 IP 的分配就变成手工考古。反过来，全租户网络的部署则要求计算网络的 MTU、离线部署的隧道可达性全部到位，第 6 章会看到 MTU 埋下的经典坑。
-
-还有一个容易被忽视的细节：provider 网络的创建需要管理员权限（`--provider-network-type` 等参数），但创建出来后可以标记为共享（shared）供所有租户使用。排障时区分"这张网络是谁的"是第一步——租户网络的故障查隧道与 agent，provider 网络的故障查物理交换机与 VLAN 放行，两条完全不同的路。
-
-### 3.6 port 的绑定：vnic_type 与性能路线
-
-port 上还有一个对性能敏感的字段：vnic_type，它决定了实例网卡以什么形态接入，也是 Neutron 里"普通网络"与"高性能网络"的分水岭：
-
-| vnic_type | 接入形态 | 性能特征 | 适用场景 |
-| :--- | :--- | :--- | :--- |
-| normal | 走本章的 tap → qbr → br-int 全链路 | 经过安全组与 OVS，有封装开销 | 绝大多数业务 |
-| direct（SR-IOV） | VF 直通给实例，绕过 OVS 与安全组 | 接近物理网卡，延迟最低 | NFV、DPDK、低延迟交易 |
-| macvtap | 直通但保留 MAC 管理 | 介于两者之间 | 过渡方案 |
-
-SR-IOV 直通的代价必须说清楚：绕过 OVS 的同时绕过了安全组与浮动 IP 的 NAT 路径——直通网卡的流量不经过 qbr，iptables 安全组失效，浮动 IP 也不可用（需要配合硬件防火墙或 OpenStack 的 SR-IOV 安全组方案补位）。这与第 5 章超分比率的权衡是同一种思维：性能不是白来的，每一次绕过抽象层，都要放弃抽象层提供的保护。运维在审批 SR-IOV 需求时，把"你愿意放弃安全组吗"作为标准反问，能过滤掉大部分跟风型需求。
-
----
-
-## 第 4 章 数据面拆解——从 tap 设备到物理网络
-
-### 4.1 一条流量的完整旅程
-
-本章是全文的重头。我们把镜头对准一台计算节点，追踪一块虚拟网卡发出的一个数据包，如何一步步走到物理网络。先上图（以 VLAN 类型网络、集中式路由为例，VXLAN 场景在 br-tun 一段补述）：
+为了把 ML2 这套正交架构与它背后最关键的两阶段事务钩子讲透，我把 `TypeDriver`、`MechanismDriver` 和 `precommit` / `postcommit` 的边界画成了下面这张图。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
-graph LR
-    VM["虚拟机"] -->|"eth0"| TAP["tap 接口"]
-    TAP --> QBR["qbr<br/>（Linux bridge，挂安全组 iptables）"]
-    QBR -->|"qvb / qvo patch 线"| BRINT["br-int<br/>（集成网桥，VLAN 转换）"]
-    BRINT -->|"patch 线"| BRTUN["br-tun<br/>（隧道网桥，VXLAN 封装）"]
-    BRTUN -->|"VXLAN/物理网络"| BRTUN2["对端 br-tun<br/>（网络节点）"]
-    BRTUN2 --> BRINT2["br-int"]
-    BRINT2 --> QR["qrouter 命名空间<br/>（路由 + NAT）"]
-    QR --> BRINT2
-    BRINT2 --> BREX["br-ex<br/>（外部网桥）"]
-    BREX --> PHY["物理交换机"]
+flowchart LR
+    API["neutron-server<br/>ML2 Plugin 收到请求"] --> TX{"1. 开启 MariaDB 事务"}
+    TX --> TD["TypeDriver<br/>allocate_tenant_segment<br/>(分配 VLAN ID / VNI)"]
+    TD --> PRE["MechanismDriver.<br/>*_precommit()<br/>(事务内校验/写扩展表<br/>严禁做 RPC/HTTP I/O)"]
+    PRE -->|"抛异常则原子回滚"| RB["DB 事务回滚<br/>释放号段"]
+    PRE -->|"成功"| COMMIT["2. COMMIT 提交数据库"]
+    COMMIT --> POST["MechanismDriver.<br/>*_postcommit()<br/>(安全调用 MQ RPC / SDN API)"]
+    POST -.->|"调用失败需靠幂等/重试<br/>DB 记录已落库"| AGENT["ovs-agent / sriov-agent<br/>/ 外部 SDN 控制器"]
 
-    classDef vm fill:#44475a,stroke:#50fa7b,color:#f8f8f2
-    classDef bridge fill:#44475a,stroke:#8be9fd,color:#f8f8f2
-    classDef ns fill:#44475a,stroke:#ffb86c,color:#f8f8f2
-    class VM,TAP vm
-    class QBR,BRINT,BRTUN,BRTUN2,BRINT2,BREX bridge
-    class QR,PHY ns
+    classDef api fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef gate fill:#44475a,stroke:#ffb86c,color:#f8f8f2
+    classDef tx fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+    classDef risk fill:#44475a,stroke:#ff79c6,color:#f8f8f2
+
+    class API,TD,AGENT api
+    class TX,COMMIT gate
+    class PRE,POST tx
+    class RB risk
 ```
 
-这条链路初看令人眼花，但拆成逐段来看，每一环的存在都有明确的理由。我们一段段走。
+图 2 ML2 插件中 `TypeDriver`、`MechanismDriver` 与 `precommit`/`postcommit` 事务边界
 
-### 4.2 逐段解读：tap → qbr → br-int
+如上图所示，写过 Neutron 驱动源码（接口定义在 `neutron_lib/plugins/ml2/api.py`，调度逻辑位于 `neutron/plugins/ml2/plugin.py` 与 `managers.py`）的工程师都深知 `precommit` 和 `postcommit` 之间那道铁律。
 
-第一段：tap 设备。 libvirt 为虚拟机创建的每块网卡，在宿主机上都对应一个 tap 设备（TUN/TAP 设备，名字形如 tap<前几个字符的实例 UUID>）——虚拟机往 eth0 写入的每一个字节，都会从宿主机上对应的 tap 设备冒出来，反之亦然。这是虚拟化网络的第一级"翻译"：把 QEMU 进程里的虚拟硬件，翻译成内核里真实存在的网络接口。排障时 `ip link` 里看到的 tap 设备，就是实例网卡在宿主机上的投影。
+在 `create_port_precommit`、`update_port_precommit` 这类 `precommit` 钩子里，代码正处于 MariaDB 事务锁里面，你只允许做极快的参数校验或同库扩展表写入，一旦某一个驱动抛异常，整个端口创建与号段分配就会原子回滚；**绝对禁止在 `precommit` 里发起 RabbitMQ RPC 或外部 SDN HTTP 调用，因为慢网络会把数据库行锁死死拖住，直接引发全集群 Galera 事务等待与连接池雪崩。**
 
-第二段：qbr（Linux bridge）。 tap 设备并不直连 OVS，而是先接进一台名为 qbr 的 Linux bridge，再通过一对 veth/patch 线缆（qvb 与 qvo）接入 br-int。为什么要多这一跳？答案在 3.4 节已经埋下：安全组的 iptables 规则只能挂在 Linux bridge 上，挂不上 OVS 网桥。qbr 就是安全组的"执法岗亭"——每个进出实例的数据包都要在这里过一遍 iptables 检查，不合格的直接丢弃。理解了这一点，你就明白为什么"清空 iptables 后安全组失效"、"OVS 流表里看不到安全组规则"都是正常现象，而不是配置错误。
+相反，`postcommit` 发生在数据库已经 `COMMIT` 之后，此时可以放心发异步通知或调外部 REST，但代价是 DB 行已经存在——假如 `postcommit` 发通知时碰上 RabbitMQ 瞬断或 SDN 控制器重启，数据库里明明已经躺着这条 `Port` 记录，节点 Agent 却压根没收到消息，这就是为什么所有成熟的 `MechanismDriver` 与 `ovs-agent` 都必须配备周期性全量同步或后台对账补偿机制，而不是指望回滚事务。
 
-不过要指出，这条 tap → qbr → br-int 的混合路径（社区称之为 hybrid route）是有性能代价的：包要经过 Linux bridge 与 OVS 两套转发逻辑，多两次进出内核协议栈，高 PPS 场景下延迟与 CPU 开销都不可忽视。社区后来的解法是 OVS 防火墙驱动（firewall driver 换成 openvswitch 后，安全组规则直接翻译成 OVS 流表，qbr 整个消失，链路缩短为 tap → br-int）——但流表化的安全组规则可读性远不如 iptables，排障习惯要整个换掉。两种方案至今并存，选型的天平取决于你更在乎性能还是更在乎排障的直观性，这与本系列一贯的结论一致：没有更好的方案，只有更合适的取舍。
+此外，ML2 还提供了一类 `ExtensionDriver`（如 `port_security`、`qos`、`dns_domain_ports`），负责往核心对象上挂载额外校验与扩展属性。下面是一份典型生产环境里的 `ml2_conf.ini` 配置片段：
 
-第三段：br-int（integration bridge，集成网桥）。 这是每台节点上 OVS 布局的核心枢纽，所有本地流量——实例的、路由器的、DHCP 的——都在这里汇聚。br-int 上最重要的机制是 VLAN ID 的本地转换：每个租户网络在 br-int 上被分配一个**本地 VLAN ID**，这个 ID 只在本节点内部有意义。br-int 像一个机场的中转大厅——旅客（数据包）从不同航班（租户网络）下来，换上本地的登机牌（本地 VLAN tag），在大厅里转机，再飞往下一个目的地时换回航班的真实编号。本地 VLAN ID 与租户网络标识（VNI 或物理 VLAN ID）之间的换算，由 br-int 与 br-tun 之间的流表完成。
+```ini
+[ml2]
+type_drivers = flat,vlan,vxlan
+tenant_network_types = vxlan
+mechanism_drivers = openvswitch,l2population,sriovnicswitch
+extension_drivers = port_security,qos
+path_mtu = 9000
 
-### 4.3 VLAN tag 的转换过程与 br-tun/br-ex
+[ml2_type_vlan]
+network_vlan_ranges = physnet1:100:200,physnet-ext
 
-br-tun（tunnel bridge，隧道网桥） 只在隧道类网络（VXLAN/GRE）中出现，专职处理跨节点流量。它把 br-int 送来的、打着本地 VLAN tag 的包，根据流表改写为 VXLAN 封装（外层是本机与对端节点的物理 IP，内层 VNI 是租户网络的全局标识），从隧道端口发往对端节点；反向的解封装同理。本地 VLAN ID 与 VNI 的换算发生在 br-tun 的流表里——这就是为什么两台节点上同一租户网络的本地 VLAN ID 可以完全不同，而隧道对端的 VNI 必须一致。排查"跨节点不通、单节点正常"的问题时，br-tun 的流表是第一嫌疑。
+[ml2_type_vxlan]
+vni_ranges = 1001:5000
 
-br-ex（external bridge，外部网桥） 部署在网络节点（DVR 下也在计算节点），是数据包离开虚拟世界、进入物理网络的最后一站。qrouter 命名空间通过一个挂在 br-ex 上的接口与外部网络相连，完成路由与 NAT 后，包从 br-ex 直接送往物理交换机。br-ex 上通常挂着一个 internal type 的端口（见第 5 章）作为命名空间与网桥之间的连接件。顺带一提，br-ex 的物理侧网卡配置是部署阶段的高频翻车点：网卡必须以无地址的 promiscuous 模式挂进 br-ex（地址由 qrouter 持有），部署工具配错一步，外部网关的 ARP 就会石沉大海——这类问题的症状是"虚拟网络内部一切正常，唯独出不了外网"，与 MTU 问题的区分方法是看 ARP 表里有没有外部网关的应答。
+[securitygroup]
+firewall_driver = openvswitch
+```
 
-把 VLAN tag 的完整旅程串起来（以 VXLAN 网络为例）：实例发出的包没有 tag → qbr 原样转发 → br-int 打上**本地 VLAN tag**（譬如 42）→ br-tun 查流表，剥掉本地 tag、封装 VXLAN（VNI 1000）→ 物理网络传输 → 对端 br-tun 解封装、打上对端节点的本地 VLAN tag（可能是 51，不必与 42 相同）→ 对端 br-int 送到目标 tap → 实例收到无 tag 的包。同一个租户网络，在不同节点上有不同的本地 VLAN ID，但共享同一个 VNI——理解了这句话，OVS 布局里最烧脑的部分就通了。
+读懂这段配置时请重点留意四处细节：第一，`tenant_network_types = vxlan` 是个有序列表，普通租户不指定参数直接新建网络时，ML2 会从左往右挑第一个尚有空余号段的类型；第二，`vlan` 和 `flat` 留给管理员建 Provider 网络或外部网络（如 `physnet-ext`）；第三，`path_mtu = 9000` 声明底层物理承载网的巨型帧能力，Neutron 会据此自动替 VXLAN 网络减掉 `50` 字节封装头后把 `mtu = 8950` 写进端口与 DHCP 下发给实例；第四，`firewall_driver = openvswitch` 代表现代部署里直接由 OVS 原生流表实现有状态安全组，传统为了挂载 `iptables` 而在 `tap` 与 `br-int` 之间多插一座 Linux 网桥 `qbr` 的混合模式正逐步退出历史舞台。
 
-### 4.4 网络命名空间：DHCP 与 L3 agent 的舞台
+为了让你直观感受一个 `MechanismDriver` 在代码里到底干什么，我摘取并简化了一段接近 `neutron_lib` 规范的 Python 接口骨架：
 
-现在把镜头转向网络节点，看命名空间如何工作。`ip netns list` 会列出形如 qrouter-<uuid> 与 qdhcp-<uuid> 的命名空间，每个里面都是一套独立的网络栈：
+```python
+class ExampleMechanismDriver(api.MechanismDriver):
+    def create_port_precommit(self, context):
+        # 位于 DB 事务内：只做轻量校验与同事务记录，严禁网络 I/O
+        port = context.current
+        if port.get("binding:vnic_type") not in self.supported_vnic_types:
+            return
 
-- qdhcp-<network-id>：里面有一块接在 br-int 上的接口，持有该子网里的一个固定 IP（就是 3.2 节里 device_owner=network:dhcp 的那个 port），以及一个 dnsmasq 进程。实例开机广播 DHCP 请求，广播在二层网络里到达 dnsmasq，IP 分配完成。DHCP 服务与租户网络同处一个广播域，但与宿主机网络完全隔离——命名空间保证了这两件事同时成立。
-- qrouter-<router-id>：里面有两块（或更多）接口，一块接外部网络（br-ex 侧，持有外部网关），一块或多块接内部子网（br-int 侧，持有各子网的网关 IP）。路由表负责跨子网转发，iptables 的 nat 表负责浮动 IP 的 DNAT 与出网的 SNAT。
+    def create_port_postcommit(self, context):
+        # 位于 DB 提交后：可安全通知节点 Agent 或外部控制器，需保证幂等
+        self.notifier.port_update(context._plugin_context, context.current)
 
-为什么每个路由器要独占一个命名空间，而不是共用网络节点的根命名空间？不妨设想共用会发生什么：成百上千个租户的网关 IP、路由表、NAT 规则全部堆在同一个栈里，地址重叠时（租户都用 192.168.1.1 当网关）直接冲突，路由表膨胀到不可维护，一条 iptables 规则的误删波及所有租户。命名空间把"每个租户一台独立路由器"的幻觉变成了内核里的现实，这是 Linux 网络虚拟化给云时代的最大馈赠之一。
+    def bind_port(self, context):
+        # 协商 Port Binding：匹配目标主机 agent 配置并写入 vif_type/vif_details
+        for segment in context.segments_to_bind:
+            if segment["network_type"] in ("vxlan", "vlan"):
+                context.set_binding(
+                    segment["id"],
+                    portbindings.VIF_TYPE_OVS,
+                    {"port_filter": True, "ovs_hybrid_plug": False},
+                    status=const.PORT_STATUS_DOWN,
+                )
+                return
+```
 
-> [!warning] 命名空间是排障的主战场，也是误操作的高发区
-> 在 qrouter 命名空间里执行 `iptables -F` 清空规则，会瞬间切断该路由器上所有租户实例的南北向通信；在根命名空间里 `ip link` 看不到任何 qrouter/qdhcp 的接口，容易误判"设备不存在"。进命名空间排查一律用 `ip netns exec <ns> <命令>`，退出即回到根命名空间——把这条纪律刻进肌肉记忆，能避免大量"手滑级"事故。
+这段不到二十行的伪代码骨架，其实就是 ML2 扩展机制的全部核心：上层 API 不关心 OVS、SR-IOV 还是商业 SDN 控制器，它只管在事务前后按序回调 `precommit` 和 `postcommit`，并在主机确定时轮询每个注册好的 `MechanismDriver` 的 `bind_port()`——谁能接得住这个 `host` 和这个 `segment`，谁就调用 `context.set_binding()` 签字画押完成绑定。
 
-### 4.5 三类流量的路径对比
+为了让你在排查「端口创建慢、数据库锁等待、或者 API 返回了 201 节点却没反应」时能一眼定位到卡在哪个环节，我们顺着真实 `neutron-server` 的调用栈，把 `POST /v2.0/ports` 从 HTTP 入口一直跟到 RabbitMQ 异步通知的完整解耦链拆解一遍。
 
-把第 4 章的内容收拢成一张对照表，三类流量的路径差异一目了然——这张表是网络排障的"地图"，建议对照着背下来：
+第一步发生在 `neutron-server` 的 `api_workers` 进程里：WSGI 服务经 Keystone `auth_token` 中间件验票、RBAC `policy` 鉴权和参数规范化校验后，把请求交给 `Ml2Plugin.create_port()`（位于 `neutron/plugins/ml2/plugin.py`）。
 
-| 流量类型 | 路径 | 关键节点 | 典型故障点 |
-| :--- | :--- | :--- | :--- |
-| 同子网东西向（实例↔实例，同节点） | tap → qbr → br-int → 对端 tap | br-int 的本地 VLAN 转发 | 安全组、tap 状态 |
-| 跨节点东西向（实例↔实例，跨节点） | br-int → br-tun → VXLAN 隧道 → 对端 br-tun → br-int | br-tun 流表的 VNI 换算 | 隧道不通、MTU、VNI 冲突 |
-| 南北向入向（外网→实例） | br-ex → qrouter（DNAT）→ br-int → tap | qrouter 的 NAT 规则 | 浮动 IP 未关联、NAT 规则缺失 |
-| 南北向出向（实例→外网） | tap → br-int → qrouter（SNAT）→ br-ex → 物理网络 | qrouter 的路由表与 SNAT | 无浮动 IP 且 SNAT 未配、外部网关失联 |
+第二步立刻进入数据库临界区，代码通过 `with db_api.CONTEXT_WRITER.using(context):` 开启一条 SQLAlchemy / MariaDB 事务。在事务内部，`Ml2Plugin` 会按严格顺序干完四件事：先调用父类 `create_port_db()` 写入 `ports` 核心表并通过 IPAM 插件从子网地址池分配固定 IP 写入 `ipallocations`；若请求带了 `binding:host_id`，则尝试解析 `ml2_port_bindings` 并通过 `TypeDriver` 校验 `ml2_network_segments` 与号段归属；接着调用 `ExtensionManager.process_create_port()` 写入 `portsecuritybindings`、`qos_port_policy_bindings` 等扩展子表；最后把创建前后的完整对象快照打包成 `PortContext`，交给 `MechanismManager.create_port_precommit(mech_context)` 按 `mechanism_drivers` 列表顺序逐个执行。
 
-对照这张表，很多"玄学症状"可以立刻缩小范围：同节点实例互通但跨节点不通，问题几乎必然在隧道层（br-tun 流表、物理网络对 UDP 端口的放行、MTU）；固定 IP 互通但浮动 IP 不通，问题必然在 qrouter 的 NAT 层；全部不通，则先查 L2 agent 心跳与物理链路——先分类流量，再选观测点，比从第一条命令开始盲试快得多。
+这里藏着一条在多主 MariaDB Galera 集群里极容易把人看懵的反直觉陷阱：`create_port()` 外层通常套着 `@db_api.retry_if_session_inactive()` 重试装饰器。当并发创建上百台虚拟机同时抢占同一张子网的 IP 或同一张网络的 `ml2_vxlan_allocations` 段号时，Galera 写集认证冲突很容易抛出 `DBDeadlock` 或 `RetryRequest`；此时 SQLAlchemy 会回滚当前事务并从头重放整段创建逻辑——也就是说，**你在 `precommit` 里写过的任何代码都有可能在一次请求里被执行两次甚至三次**。如果某个定制驱动不小心在 `precommit` 里往外部系统发了非幂等请求（比如扣减外部配额或写远端交换机配置），一次并发重试就能制造出幽灵资源泄漏。
 
-### 4.6 一次 DHCP 交互的完整时序
+第三步是 `COMMIT` 与事务解耦点：只有当所有 `ExtensionDriver` 与 `MechanismDriver` 的 `precommit` 钩子全部正常返回后，`CONTEXT_WRITER` 退出上下文管理器并真正向 MariaDB 发出 `COMMIT`（在 Galera 集群中还会等待集群多数节点完成 wsrep 同步复制验证）。一旦 `COMMIT` 成功，数据库行锁立刻释放，后续慢操作再也不会拖住数据库事务槽位。
 
-实例开机拿 IP 的过程，把 L2 agent、DHCP agent、命名空间全部串了起来，值得单独走一遍：
+第四步才轮到 `MechanismManager.create_port_postcommit(mech_context)` 登场。由于此刻事务已经落盘，如果某个 `MechanismDriver` 在 `postcommit` 里调用 RabbitMQ RPC 或外部 SDN HTTP 接口失败并抛出异常，`Ml2Plugin` 无法靠「回滚事务」来撤销，它只能在异常处理分支里主动补发一次补偿删除（例如对新建端口调用 `delete_port()`，或者在 `update_port` 场景里把异常抛给上游并依赖状态对账）。
+
+以我们最熟悉的 `openvswitch` 驱动（继承自 `SimpleAgentMechanismDriverBase`）为例，它的 `postcommit` 动作轻快得出奇：根本不会阻塞等待远端计算节点把 OpenFlow 流表真正装进内核，而是通过 `AgentNotifierApi` 向 RabbitMQ 的 `q-agent-notifier-port-update_fanout` 或对应主机的定向队列投递一条异步 `port_update` 消息（里面只携带极简的 `port_id`、`network_id` 等摘要，而非全量规则），只要 AMQP Broker 确认收下这条通知，`neutron-server` 就立刻向客户端返回 HTTP `201 Created`。
+
+看到这里，整个控制面的异步解耦哲学就已经完全透明了：`neutron-server` 用 `COMMIT + MQ 投递` 换取了极高的 API 并发吞吐和数据库低锁时长，代价是「HTTP 201 返回」只代表期望状态已经落库并已发出通知，绝对不代表节点上的 `ovs-agent` 已经配好网卡和流表。
+
+那么问题紧接着就来了：假如在 `postcommit` 发出通知那一秒，RabbitMQ 恰好发生瞬时网络抖动丢了一条消息，或者某台计算节点上的 `ovs-agent` 当时正在重启漏掉了通知，数据库里 `ports` 表明明已经更新了，数据面岂不是永远滞后了？
+
+Neutron 对付「异步解耦必然伴随偶发丢失」的兜底手段是三层对账机制。第一层是对象级 `revision_number`（单调递增修订号）：每次 `port` 或安全组发生变化，`neutron-server` 都会在事务里把对应行的 `revision_number` 加一，`ovs-agent` 在处理通知和定期上报时都携带版本号，避免旧消息覆盖新状态；第二层是 `ovs-agent` 内部的 `rpc_loop` 增量重拉，Agent 只要感知到 `br-int` 上出现了新 `tap` 接口（哪怕根本没收到 `port_update` 通知），都会主动经 `rpc_workers` 发起 `get_devices_details_list_and_failed_devices` 把最新端口契约拉回来；第三层则是出错后的 `fullsync` 全量对账——当 Agent 与 RabbitMQ 断连重连或者某批设备处理异常时，它会把 `self.fullsync = True` 置位，下一轮循环一口气把本节点全部端口和流表重新校对刷齐。
+
+我们在日常排查「ML2 驱动报 500、并发建端口卡顿、或者更新了端口属性却迟迟没生效」时，可以直接用几条只读 SQL 对照日志一眼分清问题出在事务内还是异步通知外：
+
+```sql
+-- 对照核验端口主表修订号、当前绑定状态与分段归属（仅只读排查）
+mysql> SELECT left(p.id, 8) AS port_id, p.status, p.revision_number,
+    ->        pb.host, pb.vif_type, pb.vnic_type, ns.network_type, ns.segmentation_id
+    -> FROM neutron.ports p
+    -> JOIN neutron.ml2_port_bindings pb ON p.id = pb.port_id
+    -> LEFT JOIN neutron.ml2_network_segments ns ON p.network_id = ns.network_id
+    -> WHERE p.device_owner = 'compute:nova' LIMIT 5;
++----------+--------+-----------------+------------+----------+-----------+--------------+-----------------+
+| port_id  | status | revision_number | host       | vif_type | vnic_type | network_type | segmentation_id |
++----------+--------+-----------------+------------+----------+-----------+--------------+-----------------+
+| 3c91a2e4 | ACTIVE |               6 | compute-01 | ovs      | normal    | vxlan        |            1000 |
+| 9a10b2c3 | DOWN   |               3 | compute-02 | ovs      | normal    | vxlan        |            1000 |
++----------+--------+-----------------+------------+----------+-----------+--------------+-----------------+
+```
+
+对照上面的输出，如果端口根本没出现在 `neutron.ports` 里，同时 `neutron-server.log` 里满屏 `precommit` 报错或 `DBDeadlock` 重试耗尽，那问题百分百锁死在数据库事务内（常见于并发抢号段冲突或 `ExtensionDriver` 校验失败）；反过来，如果 `ports` 行已经存在且 `revision_number` 已经跳到了 `6`，节点上的流量却还是旧行为，那故障一定落在 `postcommit` 之后的 RabbitMQ 投递、`rpc_workers` 排队或者 `ovs-agent` 的 `rpc_loop` 消化慢上。
+
+在大规模 VXLAN 集群里，刚才提到的异步解耦链还多出一位非常关键的协作角色——`l2population`（`mech_l2pop`）驱动。假如没有它，一台虚拟机想跨宿主机给未知目标 IP 发 ARP 请求时，源节点的 `br-tun` 只能把广播包复制并泛洪给集群里每一台跑着相同 VNI 网络的计算节点；上千台节点时，这种泛洪流量会迅速吃光管理网和隧道网。启用 `l2population` 之后，每当某个端口绑定完成并转为 `ACTIVE`，`l2population` 会在 `update_port_postcommit` 里收集该端口的 MAC、IP 与所属计算节点的隧道端 IP（VTEP），整理成 `fdb_entries` 字典经 RabbitMQ 定向推送到其他相关节点的 `ovs-agent`，由各节点预先把远端转发表项和可选的本地 ARP Responder 流表写进 `br-tun`。
+
+不过 `l2population` 也放大了对异步通知可靠性的敏感度：如果某条 `remove_fdb_entries` 消息在热迁移收尾或批量删机时丢失，部分远端计算节点的 `br-tun` 上就会留下一条指向旧宿主 VTEP 的陈旧转发表项，现象正是「其他节点访问这台虚机都正常，偏偏某一台老宿主机上的邻居访问它一直丢包」。理解了这条 `postcommit` 异步推送链，下次遇到这种局部单向不通，你一眼就能想到去对比该节点 `ovs-ofctl dump-flows br-tun` 里的 VTEP 出口是否已经落后于 MariaDB 的 `ml2_port_bindings.host`。
+
+## Port Binding 契约：Nova 与 Neutron 究竟靠哪些字段握手
+
+理解了 ML2 的 `bind_port()` 接口，我们终于触及了本篇最硬核、也是排障时最值钱的核心机制：Port Binding（端口绑定）契约。
+
+试想一个非常实际的问题：`nova-compute` 进程只懂怎么调用 libvirt 生成 XML 启动虚拟机，它压根不想在自己代码里写满 `if ovs ... elif linuxbridge ... elif sriov ... elif ovn ...`；反过来，Neutron 根本不懂也不该管 libvirt XML 长什么样。那么，当一台虚拟机准备落地到 `compute-01` 时，Nova 和 Neutron 究竟靠什么协议把这张虚拟网卡的接入方式谈拢呢？
+
+答案就是我们在第二节 `openstack port show` YAML 里已经见过的那五个 `binding:` 字段：
+
+- `binding:host_id`：由 Nova 写入，告诉 Neutron「这台虚拟机被调度到了哪台计算节点（例如 `compute-01`）」。
+- `binding:vnic_type`：代表请求方的接入形态偏好，常见取值包括 `normal`（常规软交换虚拟网卡）、`direct`（SR-IOV VF 硬件直通）、`macvtap` 或 `baremetal`。
+- `binding:vif_type`：由被选中的 Neutron `MechanismDriver` 在 `bind_port()` 时回写，明确告诉 Nova 的 `os-vif` 库到底该用哪一种本地插线方式（如 `ovs`、`bridge`、`hw_veb`、`vhostuser`；如果所有驱动都接不住，这里会变成刺眼的 `binding_failed`）。
+- `binding:vif_details`：一组 JSON 握手参数（如 `bridge_name: br-int`、`port_filter: true`、`ovs_hybrid_plug: false`），直接决定了 `os-vif` 是直接把 `tap` 插进 `br-int`，还是中间多垫一座 `qbr` 网桥。
+- `binding:profile`：额外的底层提示字典，典型用法是 SR-IOV 直通时 Nova 把分配到的物理 PCI 地址（如 `pci_slot: "0000:3b:02.1"`、`pci_vendor_info: "8086:154c"` 与 `physical_network: "physnet1"`）填在这里交给 `sriov-agent` 去配置硬件 VF 的 VLAN 和 MAC。
+
+不过，`neutron-server` 怎么知道 `compute-01` 这台宿主机到底能不能接住这个端口呢？
+
+它靠的是检查目标节点 `ovs-agent` 周期上报并存进数据库的 `configurations` 字典。你可以用下面一条命令直接把某个节点上 Agent 报上来的能力清单扒出来看：
+
+```yaml
+$ openstack network agent show <ovs-agent-uuid> -c alive -c admin_state_up -c configurations -f yaml
+admin_state_up: true
+alive: true
+configurations:
+  bridge_mappings:
+    physnet1: br-provider
+  datapath_type: system
+  enable_distributed_routing: false
+  extensions:
+  - qos
+  l2_population: true
+  tunnel_types:
+  - vxlan
+```
+
+而在 `neutron/plugins/ml2/drivers/mech_agent.py` 里的 `SimpleAgentMechanismDriverBase` 中，绑定逻辑其实就是一次再朴素不过的条件比对：`agent['alive']` 必须为真、`admin_state_up` 必须为真、`vnic_type` 必须在驱动支持列表内，且如果网络类型是 `vxlan`，`tunnel_types` 必须含 `vxlan`；如果网络类型是 `vlan` 或 `flat`，`bridge_mappings` 里必须能查到 `segment['physical_network']` 对应的网桥名（比如 `physnet1 -> br-provider`）。只要任何一条没对上，这一轮绑定就返回失败，轮完所有驱动都没人认领，数据库就会写下 `binding_failed`。
+
+**把这张 `configurations` 清单印在脑海里，下次遇上 `binding_failed` 你就再也不用盲目重启 `nova-compute` 了，直接比对 `network.provider:physical_network` 和目标节点 `bridge_mappings` 就能秒破案。**
+
+下面这张时序图完整还原了一台虚拟机创建时，Nova、`os-vif`、Neutron ML2 以及 `ovs-agent` 之间如何靠这五个字段完成接力握手——请特别盯紧最后两步的 `network-vif-plugged` 异步回调机制。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
 sequenceDiagram
-    participant VM as 实例（cloud-init）
-    participant TAP as tap/qbr/br-int
-    participant NS as qdhcp 命名空间
-    participant DNS as dnsmasq
+    participant CMP as nova-compute / os-vif
+    participant NAPI as neutron-server (ML2)
+    participant DB as Neutron DB
+    participant L2A as ovs-agent (compute-01)
+    participant Q as libvirt / QEMU
 
-    VM->>TAP: 广播 DHCPDISCOVER
-    TAP->>NS: 二层广播到达 qdhcp 接口
-    NS->>DNS: dnsmasq 收到发现请求
-    DNS->>NS: 按预登记的 port 映射提供 OFFER
-    NS->>VM: DHCPOFFER（IP/网关/DNS）
-    VM->>DNS: DHCPREQUEST 确认
-    DNS-->>VM: DHCPACK，租约生效
+    CMP->>NAPI: "1. POST /v2.0/ports (若未预建端口)"
+    CMP->>NAPI: "2. PUT /v2.0/ports/{id} 写入 binding:host_id=compute-01"
+    NAPI->>DB: "查询 compute-01 上活跃的 agent configurations"
+    NAPI->>NAPI: "3. 依次调用 MechanismDriver.bind_port()"
+    NAPI-->>CMP: "4. 返回 vif_type=ovs 与 vif_details JSON"
+    CMP->>CMP: "5. os-vif 按 vif_details 创建 tap (及可选 qbr) 挂入 br-int"
+    L2A->>L2A: "6. 感知新增 tap，配置本地 VLAN tag 与 OpenFlow 流表"
+    L2A->>NAPI: "7. RPC update_device_up (端口转为 ACTIVE)"
+    NAPI->>CMP: "8. 回调 Nova server-external-events: network-vif-plugged"
+    CMP->>Q: "9. 解除等待，正式拉起/恢复虚拟机 CPU"
 ```
 
-这条时序里有两个运维要点。其一，dnsmasq 的地址映射来自 DHCP agent 预先登记的 port 记录，**不是动态学习的**——所以"实例换了 IP 但没重启"这类场景下，dnsmasq 的租约与 Neutron 数据库的 port 记录可能短暂不一致，表现为偶发的地址冲突，重建 port 即愈。其二，DHCP 广播依赖二层广播域的完整可达，跨节点的 DHCP 请求走的是隧道——隧道层有问题的环境里，新实例会卡在"等待 IP"而存量实例毫无感知，这与 2.6 节"agent 挂掉的症状延迟爆发"是同一种模式：新配置动作才是故障的显影剂。
+图 3 Nova、`os-vif`、Neutron ML2 与 `ovs-agent` 的 `Port Binding` 完整握手与异步回调时序
 
----
+上面第 8 步的 `network-vif-plugged` 回调，是解决一个经典竞态故障的关键设计。
 
-## 第 5 章 OVS 内部结构——br-int、br-ex 与流表
+在早年的 OpenStack 里，`nova-compute` 刚让 `os-vif` 创建完 `tap` 设备就立刻启动虚拟机，结果客户机内核刚开机 1 秒钟发出的 `DHCPDISCOVER` 广播撞上了还没来得及给这个 `tap` 打完本地 VLAN tag 和流表的 `ovs-agent`，广播包当场被丢掉，导致大量虚拟机开机拿不到 IP。于是 Nova 引入了 `vif_plugging_is_fatal = True` 与 `vif_plugging_timeout = 300`（默认 `300` 秒）：`nova-compute` 先暂停在启动门禁前，等 `ovs-agent` 确认流表与端口完全落位并通知 `neutron-server` 把端口改为 `ACTIVE` 后，由 `neutron-server` 主动调用 Nova 的 `/v2.1/os-server-external-events` 接口发出 `network-vif-plugged` 事件，Nova 这才放行启动虚拟机。
 
-### 5.1 两座桥的分工与 internal port
+线上排查 `Timeout waiting for vif plugging callback` 时，还有一处极其隐蔽的配置盲区：**哪怕 `openstack port show` 已经显示 `status: ACTIVE`、`ovs-agent` 也完全 `Alive`，回调依然可能失败**——原因往往藏在控制节点 `/etc/neutron/neutron.conf` 的 `[nova]` 认证段里（如 `auth_url` 写错、服务账号密码过期或 `region_name` 不匹配），导致 `neutron-server` 根本没法把那条 `network-vif-plugged` 通知成功送达 `nova-api`，此时去 `neutron-server.log` 里搜 `server-external-events` 或 `401` 一眼就能抓到现场。
 
-把第 4 章的链路压缩一下，OVS 布局的骨架就是两座（或三座）网桥：**br-int 管"内"**——所有虚拟端口（实例、路由器接口、DHCP 接口）的汇聚点，本地 VLAN 转换的中枢；**br-ex 管"外"**——与物理网络的边界，南北向流量的出口。br-tun 则是隧道场景下的"国际航线柜台"。三座桥各司其职，桥与桥之间用 patch 线缆（一对互为对端的 internal type 端口，譬如 int-br-ex 与 phy-br-ex）连接——patch 线缆在逻辑上等价于一根网线，包从一端进、另一端出，中间不经过内核协议栈。
+不过在真实集群里，导致 `vif_plugging_timeout`（默认 `300` 秒）超时报错的根因远不止认证错配这一条。要想把这场看似「同步死锁」的故障在五分钟内拆干净，我们得先看清 `nova-compute` 在这一刻究竟是怎么「把自己卡住」的。
 
-internal type 端口值得单独一提：它是 OVS 网桥在内核里的"替身"——每座 OVS 网桥都可以有一个同名 internal 端口，内核协议栈通过它与网桥通信。qrouter 与 qdhcp 命名空间里的接口、br-ex 与根命名空间之间的连接，用的都是这个机制。排障时在 `ip link` 里看到与网桥同名的接口，那就是 internal port，它是命名空间与 OVS 世界之间的门。
+在 Nova 源码（`nova/virt/libvirt/driver.py` 与 `nova/compute/manager.py`）里，`nova-compute` 依赖 `eventlet` 协程库以及 `InstanceEvents` 等待表来接住外部回调：在真正调用 `os-vif` 创建并挂载 `tap` 设备之前，`nova-compute` 会先在内存字典里注册一张等待票据 `('network-vif-plugged', port_id)`（对应 `prepare_for_instance_event`），随后执行插线动作，并立即进入 `wait_for_instance_events(timeout=vif_plugging_timeout)` 挂起等待。
 
-### 5.2 flow table 的概念
+为什么运维同学常常把它体感成「死锁」呢？因为此时这台实例往往正被 `@utils.synchronized(instance.uuid)` 实例级同步锁罩着，在 `nova-compute` 死等那 `300` 秒期间，无论是用户着急点删除、管理员尝试硬重启，还是重复触发的迁移任务，全都会卡在锁队列外面动弹不得；直到 `300` 秒走完抛出 `VirtualInterfaceCreateException`——如果配置了 `vif_plugging_is_fatal = True`（生产推荐默认），整台虚拟机直接回滚进 `ERROR`；如果设为 `False`，Nova 会硬着头皮记一条 warning 强行拉起虚拟机，结果往往就是「状态变成 `ACTIVE` 了，但客户机早期发出的 DHCP 请求因为流表还没落位被无声丢掉，业务开机没网」。
 
-OVS 的转发决策由流表（flow table）驱动，这与 Linux bridge 的"学习式转发"是两种世界观：网桥像老门卫，看谁来得多了就记住 MAC 位置；流表则像一本写死的值班手册，每个包进来，按优先级从高到低匹配规则，规则说转发到哪就转发到哪，规则没覆盖就上报 ovs-vswitchd（用户态进程）补一条。
+下面我把从 `tap` 上线到 `nova-compute` 解除等待之间的六跳接力链全部摆出来，排障时只要按顺序逐跳核对，没有哪一次超时能藏得住：
 
-一条流表的规则大致长这样：匹配条件（入端口、VLAN tag、目的 MAC 等）+ 动作（转发、改写 tag、封装、丢弃）。Neutron 的 OVS agent 下发的规则里，最核心的就是第 4 章讲的本地 VLAN 与 VNI 的双向换算表。本篇不深入 OpenFlow 语法，运维需要建立的只是三个心智模型：
-
-1. **流表是"期望状态"的产物**——它由 agent 根据 Neutron 数据库的配置生成，你手工改流表，agent 的下一次全量同步会把它改回去（这也是"手工修流表治标不治本"的原因）
-2. **流表匹配失败不等于丢包**——未匹配的包会上报用户态处理，短时间的"slow path"是正常的，持续的大量上报才是问题
-3. **流表有优先级**——排障时看流表要按优先级从上往下读，第一条命中的规则生效，后面的规则再合理也轮不到
-
-### 5.3 排查命令的"够用集"
-
-OVS 的命令行工具分两族，管的对象不同：
-
-| 命令 | 管什么 | 典型用法 | 回答的问题 |
+| 接力跳数 | 负责交接的两端 | 正常完成的观测证据 | 断裂后的常见真实根因 |
 | :--- | :--- | :--- | :--- |
-| ovs-vsctl | OVS 数据库（桥、端口、接口的拓扑） | ovs-vsctl show | 网桥与端口的连接关系对不对 |
-| ovs-ofctl | 流表（转发规则） | ovs-ofctl dump-flows br-int | 转发决策是否正确 |
-| ovs-appctl | 运行时控制 | ovs-appctl fdb/show br-int | MAC 学习表内容 |
+| 第 1 跳 | `os-vif` → 本机 OVSDB | `ovs-vsctl list Interface <tap>` 存在且 `external_ids` 含准确 `iface-id` | `ovsdb-server` 拥塞、`qbr`/`tap` 创建报错、SELinux/AppArmor 或权限异常 |
+| 第 2 跳 | OVSDB → `ovs-agent` | `ovs-agent` 日志出现 `Added port` 并分配有效 `ofport` 与本地 VLAN tag | `ovs-agent` 的 `rpc_loop` 被上千条安全组/大量端口变化拖慢、`ofport=-1` 报错、陷入连续 `fullsync` |
+| 第 3 跳 | `ovs-agent` → MQ → `rpc_workers` | `update_device_up` RPC 成功返回无超时 | RabbitMQ 队列堆积、`rpc_response_timeout` 超时、`rpc_workers` 不足或消息节点失联 |
+| 第 4 跳 | `neutron-server` → MariaDB | `openstack port show` 状态翻转为 `ACTIVE` 且 `binding:host_id` 吻合 | 数据库写锁等待、`binding:host_id` 已被并发迁移改写到别的宿主 |
+| 第 5 跳 | `neutron-server` → `nova-api` | `neutron-server.log` 记录调用 `/os-server-external-events` 返回 `200` 或 `207` | `[nova]` 段配置错配（`401/403/404`）、`endpoint_type` 误指不可达地址、VIP 防火墙阻断 |
+| 第 6 跳 | `nova-api` → MQ → `nova-compute` | 计算节点日志命中 `Received event network-vif-plugged` 并解锁继续启动 | 回调早到/晚到竞态，或实例刚迁移切走导致事件投递到了错误的宿主机 |
 
-`ovs-vsctl show` 是 OVS 排障的第一条命令，输出里要核对三件事：桥是否齐全（br-int/br-tun/br-ex）、patch 线缆两端是否成对出现（缺一端就是断链）、tap 端口是否挂在 br-int 的正确 VLAN tag 上。拓扑对了再查流表，顺序不能反——拓扑缺失时看流表只会看到一堆"正确但无用"的规则。
+这张六跳清单里最反直觉、也最容易让人白查两小时的，是第 5 跳的 `207 Multi-Status` 与第 6 跳的「事件早到/错投」竞态。
 
-### 5.4 OVS 的进程模型
+首先看第 5 跳：OpenStack Nova 接收 `POST /v2.1/os-server-external-events` 批量事件时，哪怕其中某个事件的实例找不到或当前没在等它，HTTP 状态码返回的往往还是 `207 Multi-Status`，你必须点开响应 JSON 体里单个事件的 `code` 字段（`200` 代表已投递、`404` 代表实例不在或事件无人认领、`422` 代表无法投递）才能知道到底成没成。
 
-排查 OVS 自身的故障前，先认识它的两个用户态进程，它们与内核模块的分工决定了"OVS 挂了"到底意味着什么：
+再看第 6 跳的竞态现场：在 `nova-compute` 日志里，如果你搜到 `Event arrived for instance ... no longer waiting` 或者 `External instance event ... arrived before prepare`，就说明通知其实早就走完了前五跳，只不过因为它抵达 `nova-compute` 时等待窗口还没建好或者已经超时关闭，或者在冷/热迁移切换 `instance.host` 的那一瞬被错误投递给了旧节点，结果活生生在最后一厘米蒸发掉了。
 
-| 组件 | 形态 | 职责 | 挂掉的影响 |
-| :--- | :--- | :--- | :--- |
-| ovs-vswitchd | 用户态守护进程 | 流表的计算与下发、监听 ovsdb 变更 | 存量流表仍生效，新流无法建立 |
-| ovsdb-server | 用户态守护进程 | 持有 OVS 配置数据库（桥/端口拓扑） | 拓扑无法变更，ovs-vsctl 无响应 |
-| openvswitch 内核模块 | 内核态 | 按已下发的流表做快速转发 | 模块异常才影响存量转发 |
-
-这张表的结论与 2.6 节的 L2 agent 一脉相承：OVS 的转发面在内核，控制面在用户态，用户态进程挂掉不等于断网。ovs-vswitchd 重启期间，已建立的流继续按内核缓存的规则转发，只有"需要新建流"的流量会短暂受影响。反过来，`ovs-vsctl show` 无响应时先查 ovsdb-server，流表行为异常时先查 ovs-vswitchd 的日志（`/var/log/openvswitch/ovs-vswitchd.log`）——两个进程的故障症状不同，别混为一谈。
-
-### 5.5 流表阅读的入门姿势
-
-不深入 OpenFlow 语法，但运维至少要能"读懂大意"。一条典型的 br-tun 流表规则拆开看：
+下面这组定位命令可以直接帮你按「计算节点 → 控制节点 → API 响应」顺序在两分钟内锁定断点：
 
 ```bash
-# 查看隧道网桥的流表，按优先级排序
-ovs-ofctl dump-flows br-tun --sort
-# 输出示例（意译）：
-# priority=1,dl_vlan=42 actions=strip_vlan,set_tunnel:0x3e8,output:2
-# 含义：来自本地 VLAN 42 的包，剥掉 tag，封装 VNI 1000（0x3e8），从 2 号端口（隧道）发出
+# 1. 计算节点：核验 tap 是否写入正确 iface-id 且 OVS 成功分配了正整数 ofport（-1 表示异常）
+$ ovs-vsctl --columns=name,ofport,external_ids,error list Interface tap3c91a2e4-7b
+name                : "tap3c91a2e4-7b"
+ofport              : 14
+external_ids        : {attached-mac="fa:16:3e:8b:42:19", iface-id="3c91a2e4-7b10-4f55-9d88-1234567890ab", iface-status=active}
+error               : []
+
+# 2. 计算节点：同时查 nova-compute 的事件接收/超时与 ovs-agent 的轮询耗时
+$ grep -E "network-vif-plugged|Timeout waiting|Event arrived|VirtualInterfaceCreateException" /var/log/nova/nova-compute.log | tail -n 10
+$ grep -E "rpc_loop|Loop iteration exceeded|update_device_up|Failed reporting state" /var/log/neutron/openvswitch-agent.log | tail -n 10
+
+# 3. 控制节点：查 neutron-server 向 nova-api 发外部事件的真实响应状态
+$ grep -E "os-server-external-events|Failed to notify nova|nova_notifier" /var/log/neutron/neutron-server.log | tail -n 10
 ```
 
-读流表的诀窍是抓三个字段：**匹配条件**（dl_vlan 是本地 VLAN tag）、**动作**（set_tunnel 是 VNI，output 是出端口）、**优先级**（数字越大越先匹配）。把 4.3 节的换算逻辑对照着看，你会发现 br-tun 的流表就是一张"本地 VLAN ↔ VNI"的双向翻译表——看懂一条，整张表就通了。反过来，如果 dump-flows 的输出里找不到你那个本地 VLAN 的翻译规则，那就是 6.1 节分层排查法第三层的实锤断点。
+上面第一条命令里的 `ofport: 14` 与 `error: []` 一旦通过，就瞬间排除了第 1 跳故障；接着如果 `ovs-agent` 日志里反复出现 `Loop iteration exceeded interval`，说明并不是死锁，而是单机并发启动虚拟机太多、OVS Agent 每轮流表下发耗时已经飙到几十秒甚至几分钟，正在队列里挨个消化。
 
----
+到了这一步，正确的治理动作绝对不是盲目把 `vif_plugging_timeout` 从 `300` 秒改大到 `1200` 秒掩盖症状（那样只会让故障实例把同步锁占得更久），而是把根因按跳拆解：单机下发慢就排查安全组规则爆炸与 `firewall_driver = openvswitch` 切换；RPC 排队就扩容 `rpc_workers` 并拆分 `rpc_state_report_workers`；批量扩容并发启动时则通过编排器控制单节点并发度。
 
-## 第 6 章 运维视角——网络不通的分层排查法
+再把视线切到热迁移场景：上一篇讲热迁移停机窗口时我们提到过，如果等虚拟机在目标机恢复运行后才慢吞吞地去解绑源机端口、重新触发目标机 `bind_port()` 和流表下发，网络中断时间动辄会拉长到几秒甚至十几秒。
 
-### 6.1 分层排查法：沿着包的旅程找断点
+为了压低这几秒钟的网络抖动，Neutron 从 Rocky 版本起推出了 `port-bindings-extended` 扩展（多端口绑定，Multiple Port Bindings），整个预绑定过程严格分成四次轻量 API 调用：第一，在热迁移开始前的 `pre_live_migration` 阶段，Nova 调 `POST /v2.0/ports/{id}/bindings` 为目标主机 `compute-02` 创建一条状态为 `INACTIVE` 的第二绑定记录；第二，目标节点的 `ovs-agent` 提前把桥接端口、本地 VLAN tag 和流表全铺好；第三，等到 QEMU 真正切过去那一瞬间，Nova 调 `PUT /v2.0/ports/{id}/bindings/compute-02/activate` 把新主机瞬间翻为 `ACTIVE`；第四，迁移彻底落定后，Nova 调 `DELETE /v2.0/ports/{id}/bindings/compute-01` 回收源节点旧绑定，几乎零感知完成网络交接。
 
-网络不通的排查，最忌讳的是"到处乱试"。Neutron 的链路虽长，但每一层都有独立的观测点，沿着包的旅程逐层验证，断点必然现形：
+为了让你在选型和排障时快速对照不同接入形态的握手结果，我把常见的 `vnic_type` 与 `vif_type` 组合整理成了下面这张对照表。
 
-| 层 | 观测点 | 验证什么 | 常见根因 |
-| :--- | :--- | :--- | :--- |
-| 1. API 与数据库层 | openstack port show | 端口状态、IP 分配、安全组 | 端口 DOWN、IP 冲突、安全组全拒绝 |
-| 2. L2 层 | ovs-vsctl show + tap 设备 | tap 是否挂上 br-int、tag 是否正确 | agent 挂了、绑定失败、VLAN 配置错 |
-| 3. 流表层 | ovs-ofctl dump-flows | VLAN/VNI 换算规则是否存在 | agent 下发失败、号段冲突 |
-| 4. 命名空间层 | ip netns exec ... route/iptables | 路由表、NAT 规则、网关连通性 | 路由缺失、NAT 规则被清、网关 IP 错 |
-| 5. 物理层 | 节点物理网卡、交换机端口 | 物理链路、MTU、外部网关 | 网线/光模块、MTU 不匹配（VXLAN 场景高发）、上游网关失联 |
+| `binding:vnic_type` | `binding:vif_type` | `vif_details` 关键特征 | `os-vif` 本地插线形态 | 代价与排障要点 |
+| :--- | :--- | :--- | :--- | :--- |
+| `normal` | `ovs` | `ovs_hybrid_plug: true`、`port_filter: true` | `tap → qbr (Linux Bridge) → qvb/qvo → br-int` | 兼容性稳、方便用 `iptables` 看安全组，但多一次网桥协议栈开销 |
+| `normal` | `ovs` | `ovs_hybrid_plug: false`、`port_filter: true` | `tap → br-int`（原生 OVS 流表安全组） | 路径短、性能好，排障需适应看 `ovs-ofctl` 与 `conntrack` 而非 `iptables` |
+| `normal` | `vhostuser` | `vhostuser_socket`、`datapath_type: netdev` | 用户态 OVS-DPDK 直接挂接大页共享内存 Socket | 极低转发延迟，但强依赖大页内存池、专属 CPU 绑定且迁移约束严 |
+| `direct` | `hw_veb` | `vlan` + `binding:profile` 传入 `pci_slot` | 绕过 OVS，SR-IOV 网卡 VF 直通进客户机 | 接近物理线速，但默认放弃软交换安全组与标准热迁移能力 |
+| 任意 | `binding_failed` | 为空或缺失 | 绑定失败，创建直接回滚进 `ERROR` | 查 `neutron-server` 日志：目标机 Agent `down`、`bridge_mappings` 缺失或不支持该 `vnic_type` |
 
-每一层验证"通过"才往下一层走，任何一层"失败"就停下深挖——这个纪律的价值在于把不可知的"网络不通"分解成一串可判定的是非题。
+这张表也顺手点破了为什么很多团队审批 SR-IOV 需求时会先问一句「你愿意放弃软交换安全组和常规热迁移吗」：每绕过一层控制面抽象，都要拿掉那一层顺带替你兜底的隔离和灵活能力，不存在白捡的性能。
 
-### 6.2 一次完整的排障推演
+## 控制面如何落地为节点隔离与网桥拓扑：Agent、命名空间与专栏边界
 
-假设值班时收到反馈：某实例的浮动 IP ping 不通。按分层法走一遍：
+讲完 `Port Binding` 握手，我们最后往下探半层，看一看 Neutron 控制面的抽象对象究竟是怎样以「网桥骨架 + 网络命名空间」的物理形态停靠在节点上的——同时严守本篇边界，点到结构拓扑与控制面核验为止，不抢相邻数据面专栏的活。
 
-**第一层**：`openstack port show <port-id>`，端口 ACTIVE、固定 IP 正常、安全组放行了 ICMP——API 层无恙。顺带 `openstack floating ip show` 确认浮动 IP 与端口的关联还在。
+在每台运行着 OVS 的计算节点上，`neutron-openvswitch-agent` 在主循环（`rpc_loop`）里持续监听 `br-int` 上的端口增删，通过批量 RPC（`get_devices_details_list` 与 `update_device_list`）从 `neutron-server` 拉取权威契约，并维护着最多三座分工明确的网桥：`br-int`（集成网桥，汇聚所有本地 `tap`、DHCP 接口与路由器内网口，给每张逻辑网络分配一个仅在本节点有效的本地 VLAN tag）、`br-tun`（隧道网桥，仅在 VXLAN/GRE 叠加网络模式下存在，负责把节点本地 VLAN tag 与全局统一的 `24` 位 VNI 做双向映射），以及 `br-ex` / `br-provider`（外部或物理网桥，通过成对的 `patch` 端口把特定 VLAN/Flat 流量送入物理交换机）。
 
-**第二层**：登上实例所在的计算节点，`ip link` 找到 tap 设备（存在且 UP），`ovs-vsctl show` 确认 tap 挂在 br-int 上、tag 与同网络其他实例一致——L2 拓扑无恙。
+正因为 `br-int` 的 VLAN tag 是纯本地的，同一张租户网络（譬如 `VNI = 1000`）在 `compute-01` 上被分到的本地 tag 可能是 `42`，到了 `compute-02` 上却可能是 `51`——这完全正常，两节点各自在自己的 `br-tun` 上做 `42 ↔ 1000` 与 `51 ↔ 1000` 的翻译即可。
 
-**第三层**：`ovs-ofctl dump-flows br-tun | grep <本地 tag>`，发现该 VLAN 的 VNI 换算规则缺失——嫌疑出现。对照网络节点上同一网络的流表，对端 VNI 一致，但本节点的下发规则确实少了。
+而在网络节点上，`l3-agent`、`dhcp-agent` 和 `metadata-agent` 面临的是另一个棘手问题：同一台物理网络节点可能同时承载着五百个租户的虚拟路由器和子网 DHCP，而且这五百个租户完全可能都在用 `192.168.1.1` 作为自己的默认网关。
 
-**第四层**：`openstack network agent list` 查看该计算节点的 OVS agent，发现心跳停滞、状态 down——根因浮出水面：agent 进程异常退出后未恢复，流表处于陈旧状态。
+Neutron 给出的解答与我们在 [[云原生/Kubernetes核心原理与架构/03 为什么我们需要 Pod——从进程组、Infra 容器到原生 Sidecar 设计模式|Pod 共享网络命名空间]] 里看到的底层原语如出一辙：Linux Network Namespace。每一张启用了 DHCP 的网络都在网络节点上独享一个 `qdhcp-<network-id>` 命名空间，里面跑着只服务该子网的 `dnsmasq` 进程并持有一个 `device_owner=network:dhcp` 的接口（生产里通常设 `dhcp_agents_per_network = 2` 让两个网络节点各起一份实现高可用）；每一台虚拟路由器都独享一个 `qrouter-<router-id>` 命名空间，里面装着独立隔离的路由表、`iptables` NAT 规则以及指向 `nova-metadata-api` 的 `metadata-proxy` 代理。
 
-**处置**：恢复 agent 服务，观察流表被重新全量下发，连通性恢复。**复盘**：给 agent 配置进程守护（systemd Restart=always），并在监控里给 agent 心跳加告警——这次故障从"ping 不通"到定位根因不到二十分钟，靠的不是运气，而是分层法把"玄学"变成了"流程"。
+既然日常排障一半以上的时间都在跟这两类命名空间打交道，我们不妨把 `qdhcp-<uuid>` 与 `qrouter-<uuid>` 的创建时机、内部接口构成和安全的运维清理边界一次彻底讲透。
 
-### 6.3 tcpdump 抓包位置的选择
+先看 `qdhcp-<network-uuid>` 命名空间。它并不会在只创建了空 `Network` 时立刻冒出来，而是当管理员或租户在该网络下创建了至少一个 `enable_dhcp = true` 的 `Subnet`、且 `dhcp_agent_scheduler`（按默认权重或随机策略）把这张网络调度绑定给指定数量的活跃 `dhcp-agent` 之后，由被选中的 `dhcp-agent` 收到 `subnet_create_end` / `network_create_end` RPC 时在本节点拉起创建（如果后续发生 `dhcp-agent` 宕机或人工迁网，新的 Agent 也会在接管时创建同名命名空间）。
 
-抓包是网络排障的终极手段，但在 Neutron 的链路里，抓在哪一层，决定了你能看到什么：
+走进 `qdhcp-<network-uuid>` 内部，核心构件其实非常克制：一块名叫 `tap<11位port_id>` 的 OVS `internal` 类型接口（直接挂在 `br-int` 上，拥有对应租户子网的 `device_owner=network:dhcp` 保留 IP 和本地 VLAN tag），以及一个专门绑在这个命名空间里的 `dnsmasq` 进程（监听 `67/udp` 负责应答 `DHCPDISCOVER` 和维护租约，配置文件集中在宿主机的 `/var/lib/neutron/dhcp/<network-id>/` 目录下，包括 `host`、`addn_hosts`、`opts` 和 `leases`）。此外，当网络没有连接任何三层路由器且开启了 `enable_isolated_metadata = true`（或显式启用 `force_metadata = true`）时，`qdhcp` 的接口上还会额外多出一个 `169.254.169.254/32` 别名地址，并伴随拉起一个 `neutron-ns-metadata-proxy` 进程兜底元数据访问。
 
-| 抓包位置 | 能看到 | 注意事项 |
-| :--- | :--- | :--- |
-| tap 设备 | 实例的原始包，无 tag | 最接近实例视角，第一落点 |
-| qbr / qvb | 过了安全组检查的包 | 抓不到被安全组丢弃的包（丢弃发生在 iptables 内部） |
-| br-int 的 internal 端口 | 带本地 VLAN tag 的包 | tag 是本地的，与别处对不上是正常现象 |
-| 隧道物理网卡 | VXLAN 封装后的包 | 外层是节点 IP，内层才是租户流量，MTU 问题在这里现形 |
-| qrouter 命名空间接口 | NAT 前后的包 | `ip netns exec qrouter-xxx tcpdump -i <接口>`，验证 DNAT/SNAT 是否生效 |
+再看 `qrouter-<router-uuid>` 命名空间。它的创建时机取决于 `l3_agent_scheduler` 的调度绑定：只要你在控制面创建了一个 `Router` 并把它调度落到某台网络节点的 `l3-agent` 上（或在 DVR 模式下，当某台计算节点上落了绑定该路由器的浮动 IP 或活跃实例时，该计算节点也会按需派生路由器命名空间；而在 L3 HA VRRP 模式下，备节点也会同步建出同名 `qrouter-<router-uuid>`，只是处于 `BACKUP` 态不对外挂出活跃主 VIP），`l3-agent` 就会创建该命名空间并按路由器当前挂载关系动态装入最多三类接口（全部取自对应 Neutron 端口 UUID 的前 `11` 位字符）：
 
-两条经验法则：其一，**抓包要成对抓**——源端与目的端各抓一个点，对比两边的包是否存在（丢了 tag、被 NAT 改写、被封装），单点抓包只能看到"有没有包"，看不到"包变成了什么"；其二，怀疑安全组丢包时，用计数器而非抓包验证——`iptables -L -v` 的 pkts 计数与 OVS 的 drop 统计，比在 qbr 上"抓不到包"更能说明问题。
+- `qr-<11位port_id>`：租户内网网关接口（`device_owner=network:router_interface`），挂在 `br-int` 上并打上对应子网的本地 VLAN tag，配置子网 `gateway_ip`（如 `10.10.20.1/24`）；一个路由器连着几个子网，里面就会有几块 `qr-` 接口。
+- `qg-<11位port_id>`：外部网络出口（`device_owner=network:router_gateway`），挂在 `br-ex`（或经 `patch` 口转出）上，承载路由器默认的 SNAT 外部 IP 以及全部关联进来的浮动 IP `/32` 地址，同时命名空间默认路由指向物理外部网关。
+- `ha-<11位port_id>`（仅开启 L3 HA 时出现）：挂在隐藏的 HA 内部网络里，通常使用 `169.254.192.0/18` 链路地址供多台网络节点上的 `keepalived` 进程互发 VRRP 心跳并选举主备。
 
-两条经验法则：其一，抓包要成对抓——源端与目的端各抓一个点，对比两边的包是否存在（丢了 tag、被 NAT 改写、被封装），单点抓包只能看到"有没有包"，看不到"包变成了什么"；其二，怀疑安全组丢包时，用计数器而非抓包验证——`iptables -L -v` 的 pkts 计数与 OVS 的 drop 统计，比在 qbr 上"抓不到包"更能说明问题。
+伴随这些接口运行在 `qrouter-<router-uuid>` 里的核心进程通常有三类：由 `l3-agent` 托管的 `neutron-ns-metadata-proxy`（通过 `iptables` 将 `169.254.169.254:80` 重定向到本地代理，再走 UNIX Socket 转给宿主机 `metadata-agent`）、HA 路由器里的 `keepalived`（以及它的状态变化钩子脚本），以及启用 IPv6 SLAAC 时的 `radvd`。你可以直接在网络节点用下面这组只读命令，一次性把两个命名空间的真实构成看个通透：
 
-### 6.4 日常巡检的命令清单
+```bash
+# 查看 qdhcp 命名空间内的接口与绑定的 dnsmasq 进程
+$ ip netns exec qdhcp-f1e2d3c4-5555-6666-7777-888899990000 ip -br addr
+lo               UNKNOWN        127.0.0.1/8 ::1/128
+tap7b8c9d0e-1f@if12 UP          10.10.20.2/24 169.254.169.254/32
 
-与第 6.1 节的故障排查相辅相成的是日常巡检——故障排查靠分层法，巡检则靠固定清单把问题消灭在爆发之前：
+$ ls -l /var/lib/neutron/dhcp/f1e2d3c4-5555-6666-7777-888899990000/
+host  addn_hosts  opts  leases  pid  interface
 
-| 命令 | 看什么 | 异常信号 |
-| :--- | :--- | :--- |
-| openstack network agent list | 各 agent 状态与心跳 | down 状态、心跳停滞 |
-| openstack port list --status DOWN | 未绑定端口 | 在跑实例的端口长期 DOWN |
-| openstack router list --long | router 分布 | router 集中在单个 L3 agent |
-| ovs-vsctl show（抽查计算节点） | 网桥拓扑完整性 | patch 线缆缺端、桥缺失 |
-| ip netns list（网络节点） | 命名空间数量 | qrouter 数量与 router 数量不符 |
-| ovs-vsctl list interface（错误计数） | 端口收发错误 | rx_dropped/crc_error 持续增长 |
+# 查看 qrouter 命名空间内的三类接口与默认路由（含 L3 HA 场景示例）
+$ ip netns exec qrouter-b9e8d7c6-1234-5678-90ab-cdef11223344 ip -br addr
+lo               UNKNOWN        127.0.0.1/8 ::1/128
+ha-2f3e4d5c-6a@if18 UP          169.254.192.15/18
+qr-8a9b0c1d-2e@if21 UP          10.10.20.1/24
+qg-4c5d6e7f-8a@if24 UP          172.16.100.12/24 172.16.100.88/32
 
-巡检的价值同样在趋势而非快照：错误计数每周的增量、agent 心跳的超时频率、router 分布的偏移速度，这些趋势线才是容量规划（DHCP agent 扩容、L3 agent 分摊调整）的依据。单次巡检只能证明"此刻没事"，连续的巡检数据才能回答"还能撑多久"。
+$ ip netns exec qrouter-b9e8d7c6-1234-5678-90ab-cdef11223344 ip route show default
+default via 172.16.100.1 dev qg-4c5d6e7f-8a
+```
 
-### 6.5 MTU：隧道网络的第一坑
+看懂上面输出里的几个锚点非常省心：`qdhcp` 里的 `10.10.20.2/24` 就是子网预留给 DHCP 服务的端口 IP，旁边并排的 `169.254.169.254/32` 表明该网络开启了孤立元数据代理；而 `qrouter` 里的 `172.16.100.12/24` 是 SNAT 默认出口 IP，紧挨着它挂在同一个 `qg-` 口上的 `172.16.100.88/32` 就是某台虚拟机绑定的浮动 IP。
 
-MTU 值得单独成节，因为它是隧道网络里最经典、最隐蔽、也最容易根治的故障源。VXLAN 封装会在每个包外层增加约 50 字节（外层 IP/UDP 头 + VXLAN 头），如果物理网络的 MTU 仍是默认的 1500，封装后的包就会超标——超标包的处理方式取决于路径上的设备：丢弃（静默失败）或分片（性能劣化）。
+在开启了 L3 HA（VRRP）的生产环境里，你排查某个路由器为什么「控制面显示 `ACTIVE`、但业务南北向断网」时，必须学会多看一层 `keepalived` 的主备真相。两台网络节点上会同时存在完全同名的 `qrouter-<router-uuid>` 命名空间，配置与监控脚本保存在宿主机的 `/var/lib/neutron/ha_confs/<router-id>/` 目录中；但同一时刻只有选举成为 `MASTER` 的那一台节点才会把 `qr-` 网关 IP、`qg-` 出口 IP 与浮动 IP `/32` 真正挂到内核接口上，`BACKUP` 节点的 `qr-` 与 `qg-` 上则空空如也。
 
-症状极具迷惑性：小包（ping、SSH 交互）一切正常，大包（文件传输、镜像拉取、TLS 握手的大证书）卡死。ping 得通让排障者坚信"网络没问题"，于是问题被错误地归咎于应用层。根治方案是全链路统一规划：物理网络 MTU 调到 9000（巨型帧），隧道接口继承，实例侧由 Neutron 下发适配后的 MTU——任何一环漏配，症状就会在那一环重现。验证手段也简单：从实例内 `ping -M do -s 1472 <对端>`（禁止分片、顶格包长），通则 MTU 无恙，不通则沿路径逐跳排查。笔者建议把这条带 `-M do` 的 ping 写进新环境交付的标准验收清单——MTU 问题在业务低峰期毫无症状，等大流量上来再暴露，代价就大了。
+当网络节点的 `keepalived` 发生主备切换时，内置的状态变更监控进程 `neutron-keepalived-state-change` 会立刻捕获状态跃迁，通过 RPC 把本节点的 `ha_state`（`active` 或 `standby`）汇报给 `neutron-server`。需要注意的是，如果两台网络节点之间的隐藏 HA 网络（`ha-` 接口所在的 `169.254.192.0/18` 段）因为物理交换机丢包或安全策略误拦了 VRRP 协议号 `112` 报文，两端都会以为对方宕机而同时升为 `MASTER`，从而引发极难排查的双主争抢 ARP 震荡。因此核验 L3 HA 路由器归属时，永远不要只看控制面列表里的 `ha_state`，务必同时登录主备节点在 `qrouter` 里跑 `ip -br addr` 看 `qg-` 外部口到底在谁身上挂着真实地址。
 
-### 6.6 常见误区与小结
+讲到运维清理边界时，你必须守住一条铁律：正常删除子网、解绑路由或迁走 Agent 时，命名空间应该由 Neutron Agent 自动回收（生产 `dhcp_agent.ini` 与 `l3_agent.ini` 通常需要确认已配置 `dhcp_delete_namespaces = True` 与 `router_delete_namespaces = True`；早期部分版本默认是 `False`，会日积月累留下成百上千个无人认领的空壳命名空间）。
 
-误区一：把 OVS 流表当配置文件手工改。 流表是 agent 下发的产物，手工修改会被下一次同步覆盖；正确做法是修 Neutron 的配置或数据库状态，让 agent 重新生成。
+一旦怀疑网络节点上积压了「孤儿命名空间」，绝对不能看见某个 `qrouter` 或 `qdhcp` 暂时没流量就顺手敲 `ip netns delete`，更严禁执行 `rm -rf /var/run/netns/*`——如果在活跃路由器上硬删命名空间，`l3-agent` 进程内存里的路由状态立刻会与内核脱节，甚至让正在跑着 `keepalived` 的 HA 节点瞬间丢掉主身份造成双主或断网。正确的核验与清理顺序必须走完三道门禁：第一，回到控制面核对 `openstack router show <uuid>` / `openstack network show <uuid>` 确实已不存在，或通过 `openstack network agent list --router <uuid>` 确认该对象已经不再调度到本节点；第二，优先采用控制面安全手段（对存活对象执行 `remove/add router` 触发迁移重建，或温和重启 `neutron-l3-agent` 触发全量对账）；第三，确认确实是控制面已删除的历史孤儿残骸后，先查 `ps -ef | grep <uuid>` 确认内部残留的 `dnsmasq`、`keepalived` 或 `neutron-ns-metadata-proxy` 已经退出（防止孤儿进程死握旧 netns inode 造成内存和挂载泄漏），再通过 `ovs-vsctl del-port` 清理对应废弃 `internal` 接口，最后才执行 `ip netns delete <ns>` 并顺手清理 `/var/lib/neutron/dhcp/<uuid>` 或 `/var/lib/neutron/ha_confs/<uuid>` 残留目录。
 
-误区二：在根命名空间里找 qrouter 的接口。 命名空间隔离的正是可见性，根命名空间里看不到是设计使然；先 `ip netns list` 再 `ip netns exec`，别在错误的栈里排查。
+特别值得留意的是 `metadata` 这条控制面鉴权接力链：虚拟机开机时向链路本地地址 `169.254.169.254` 发起请求后，命名空间里的 `neutron-ns-metadata-proxy` 会通过 UNIX Socket 转发给宿主机上的 `neutron-metadata-agent`，由 Agent 查明源端口对应的实例 UUID 与租户 ID，并用双方提前约定好的 `metadata_proxy_shared_secret` 计算 HMAC 签名请求头（`X-Instance-ID-Signature`）再回源给 `nova-metadata-api`。因此，线上如果出现「网络全通、ping 外网也正常，唯独 `cloud-init` 一直拿不到主机名和 SSH 密钥返回 `403`」，第一嫌疑往往不是路由，而是 `neutron/metadata_agent.ini` 和 `nova.conf` 里的 `metadata_proxy_shared_secret` 没配成一模一样。
 
-误区三：把 MTU 问题当成性能问题。 VXLAN 封装多出 50 字节的开销，物理网络 MTU 若未相应调大（或实例 MTU 未调低），大包被丢弃而小包正常——表现为"ping 得通但传文件极慢"，这是隧道网络最经典的假性故障。
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart LR
+    subgraph CN["计算节点：compute-01"]
+        TAP["tap 虚拟网卡<br/>(vm-a)"] --> BRINT["br-int<br/>(本地 VLAN tag=42)"]
+        BRINT -->|"patch-tun"| BRTUN["br-tun<br/>(tag=42 ↔ VNI=1000)"]
+    end
 
-误区四：把端口 DOWN 当作故障。 端口 DOWN 的默认含义是"尚未绑定到设备"，实例关机、端口未使用都是正常 DOWN；只有"实例在跑而端口 DOWN"才是异常，且根因多半在 Nova 的绑定环节而非 Neutron。
+    subgraph NN["网络节点：network-01"]
+        BRTUN2["br-tun<br/>(VNI=1000 ↔ tag=51)"] --> BRINT2["br-int<br/>(本地 VLAN tag=51)"]
+        BRINT2 --> QD["qdhcp-net-uuid<br/>(dnsmasq + dhcp port)"]
+        BRINT2 --> QR["qrouter-rtr-uuid<br/>(独立路由表 / NAT / metadata-proxy)"]
+        QR --> BREX["br-ex<br/>(外部网桥)"]
+        QR -.->|"UNIX Socket + HMAC 签名"| META["metadata-agent → nova-metadata-api"]
+    end
 
-误区五：把所有问题都归咎于 Neutron。 网络是全平台依赖的公共路径，DNS 解析失败、镜像仓库限速、应用自身的连接池耗尽，症状都长得像"网络不通"。分层排查法的第一层（API 与数据库层）之前，其实还有第零层——**先确认症状的边界**：是所有实例不通还是单个实例？是所有协议不通还是只有特定端口？是持续不通还是间歇性？花两分钟收窄症状范围，往往比两小时的链路排查更省时间。
+    BRTUN <-->|"物理网络 Overlay 隧道"| BRTUN2
+    BREX <--> PHY["物理交换机 / 外部网络"]
 
-行文至此，可以收束了。Neutron 的架构没有一处是凭空而来的：ML2 的分层是为了让技术选型可组合，命名空间是为了让多租户隔离有内核级的支撑，qbr 的存在是为了给安全组一个落脚点，br-int 与 br-tun 的分工是为了让本地 VLAN 与全局 VNI 各得其所。它把 nova-network 的简单换成了能力，又用分层的结构把新增的复杂性约束在各自的格子里——这套"分层 + 可插拔"的思路，与你在任何网络虚拟化系统（包括 Kubernetes 的 CNI 生态）里看到的，都是同一条曲线的重放。下一篇我们沿着本章埋下的伏笔继续深入：VXLAN 的封装细节、DVR 如何把路由从网络节点搬到计算节点、以及安全组在分布式场景下的演进。
+    classDef node fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+    classDef br fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef ns fill:#44475a,stroke:#ffb86c,color:#f8f8f2
+    classDef ext fill:#44475a,stroke:#ff79c6,color:#f8f8f2
 
----
+    class TAP,PHY ext
+    class BRINT,BRTUN,BRTUN2,BRINT2,BREX br
+    class QD,QR ns
+    class META node
+```
+
+图 4 Neutron 控制面对象在计算节点与网络节点上的网桥骨架及命名空间隔离布局
+
+从上面这张布局图里，你还可以顺手看清 Neutron 各组件发生故障时截然不同的控制面与数据面爆炸半径。
+
+**对于 `neutron-server` 与单节点 `ovs-agent` 而言，由于实际转发流表已经由 `ovs-vswitchd` 编译固化进了 Linux 内核 datapath（或 DPDK 用户态），这两个进程短暂重启或宕机时存量运行中虚拟机的既有流量通常不受影响。** 真正受损的只是新端口创建、安全组变更以及迁移绑定。
+
+不过，集中式 `l3-agent` 却截然不同：它所在的网络节点一旦宕机触发 `qrouter` 命名空间向备用网络节点重新调度漂移，所有挂在该路由器上的租户南北向流量都会出现数十秒的网关中断——也正因如此，生产巡检里除了盯死 Agent 心跳外，还得长期监控 `router` 在多个 `l3-agent` 之间的分布是否均衡（`openstack router list --long` 配合 `openstack network agent list --router <rtr-id>` 核对），防止所有租户的南北向命脉都挤在单台网络节点上。
+
+日常确认「控制面契约是否真的落地到了节点上」，其实只需要下面三条极轻量级的只读核验命令：
+
+```bash
+# 1. 核验所有 Agent 心跳与状态（重点确认 ovs/l3/dhcp/metadata 全部 Alive :-)）
+$ openstack network agent list -c "Agent Type" -c Host -c Alive -c State
+
+# 2. 在网络节点核对命名空间数量与活跃路由器/DHCP 分布是否一致
+$ ip netns list | sort | head -n 6
+qdhcp-f1e2d3c4-5555-6666-7777-888899990000 (id: 3)
+qrouter-b9e8d7c6-1234-5678-90ab-cdef11223344 (id: 1)
+
+# 3. 在计算节点抽查 OVS 拓扑与端口本地 tag 是否对齐（不含流表逐跳 trace）
+$ ovs-vsctl show | grep -A 4 -E "Bridge br-int|tap3c91a2e4"
+    Bridge br-int
+        Port tap3c91a2e4-7b
+            tag: 42
+            Interface tap3c91a2e4-7b
+```
+
+看懂上面第三段输出里关键的那一行 `tag: 42` 非常实用：控制面核验做到这一步，已经能确认 `Port` 不仅在数据库里存在，而且 `os-vif` 成功建出了 `tap`、`ovs-agent` 也成功打上了本地 VLAN 标签。同时还要提醒一句肌肉记忆级别的纪律——在排障查看 `qrouter` 或 `qdhcp` 里的接口时，千万别在根命名空间执行 `ip link` 或 `ip route`，更严禁在 `qrouter` 里随手敲 `iptables -F` 清空规则；所有命名空间操作都应当先确认只读命令并包裹在 `ip netns exec <ns> ...` 里面。
+
+至于「`ovs-vsctl show` 看着一切正常、`status` 也是 `ACTIVE`，但两个虚机就是单向不通、小包通大包不通，或者 `dhcp`/`cloud-init` 莫名卡死」这类真正的数据面疑难杂症，该去哪里找答案呢？下面这张控制面与数据面分界分诊图，可以帮你在排障的第 1 分钟就把案件准确派给正确的工具链与专栏篇目。
+
+```mermaid
+%%{init: {'theme': 'dracula'}}%%
+flowchart TD
+    ERR["网络异常工单"] --> PCHK{"openstack port show<br/>查看 status 与 vif_type"}
+    PCHK -->|"vif_type = binding_failed"| B1["控制面绑定失败<br/>查 neutron-server 日志、Agent 心跳<br/>及 bridge_mappings / vnic_type 配置"]
+    PCHK -->|"status = DOWN"| D1{"所属实例是否在运行？"}
+    D1 -->|"关机/未绑定"| DOK["正常状态，非 Neutron 故障"]
+    D1 -->|"正在启动或运行"| D2["查 ovs-agent 心跳与 MQ<br/>确认 network-vif-plugged 回调是否超时"]
+    PCHK -->|"status = ACTIVE 且 tap/tag 正常"| DP["控制面契约已落地<br/>正式进入数据面排查"]
+    DP --> DP1["跨节点隧道 / MTU 大包丢弃 →<br/>云网络数据面 03 篇 + Neutron 07 篇"]
+    DP --> DP2["OVS 流表 / datapath 缓存异常 →<br/>云网络数据面 02 篇"]
+    DP --> DP3["安全组 / conntrack / NAT 异常 →<br/>云网络数据面 04 篇"]
+    DP --> DP4["DHCP 拿不到 IP / metadata 超时 →<br/>云网络数据面 05 篇"]
+
+    classDef entry fill:#44475a,stroke:#ff79c6,color:#f8f8f2
+    classDef gate fill:#44475a,stroke:#ffb86c,color:#f8f8f2
+    classDef ctrl fill:#44475a,stroke:#8be9fd,color:#f8f8f2
+    classDef ok fill:#44475a,stroke:#50fa7b,color:#f8f8f2
+    classDef dp fill:#44475a,stroke:#f1fa8c,color:#f8f8f2
+
+    class ERR entry
+    class PCHK,D1 gate
+    class B1,D2 ctrl
+    class DOK ok
+    class DP,DP1,DP2,DP3,DP4 dp
+```
+
+图 5 Neutron 控制面状态核验与相邻数据面故障定位专栏的分诊边界
+
+从上图中不难看出，只要 `port` 停在 `binding_failed` 或「实例已开但 `status = DOWN`」，主战场就留在 Neutron 控制面（`neutron-server`、`ml2_conf.ini`、RabbitMQ 和 `ovs-agent`）；一旦 `status = ACTIVE`、`tap` 已挂上 `br-int` 且本地 `tag` 准确，继续盯着控制面 API 看就再也查不出花儿来了，此时你应当果断切换至 [[云原生/云网络数据面与故障定位/01 从虚机网卡到物理交换机——完整报文路径|01 从虚机网卡到物理交换机]]、[[云原生/云网络数据面与故障定位/02 OVS 的接口、端口、流表与 datapath|02 OVS 的接口、端口、流表与 datapath]]、[[云原生/云网络数据面与故障定位/03 Overlay 网络——VXLAN-Geneve、MTU 与分片|03 Overlay 网络]] 与 [[云原生/云网络数据面与故障定位/05 DHCP、Metadata 与 cloud-init|05 DHCP、Metadata 与 cloud-init]] 顺着真实报文逐跳取证。
+
+需要交代的最后一条演进边界是：本文讲透的经典 ML2 + OVS + 集中式或 DVR Agent 架构，目前正逐渐在新建大型集群中向声明式南向架构 OVN（Open Virtual Network）迁移——在 OVN 下，`ovs-agent`、`dhcp-agent`、`l3-agent` 和 `metadata-agent` 大量被 OVN Northbound/Southbound 数据库与 `ovn-controller` 替代，不过最核心的四大对象模型、ML2 `precommit`/`postcommit` 事务框架以及 `Port Binding` 五字段握手契约依然几乎原封不动地延续了下来。你可以先在下一篇 [[云原生/OpenStack/07 Neutron 进阶——VXLAN、DVR 与安全组|07 Neutron 进阶——VXLAN、DVR 与安全组]] 里补齐传统数据面的核心特性，再对照 [[云原生/云网络数据面与故障定位/07 OVN——NB-SB 数据库、逻辑流到实际转发|07 OVN]] 俯瞰整个控制面到数据面的代际演进。
+
+## 总结
+
+在今天这篇文章中，我为你详细讲解了 OpenStack Neutron 的控制面架构设计，并刻意与数据面逐跳排查专栏划清了职责边界。
+
+回顾整条主线，我们从 `nova-network` 无法支撑多租户重叠地址和 SDN 可插拔扩展的局限讲起，拆解了 `neutron-server` 的 `api_workers`、`rpc_workers` 与 `rpc_state_report_workers` 进程隔离，以及 `Network`、`Subnet`、`Port`、`Router` 四大核心对象模型——特别是为什么 `Port` 是所有网络接入的统一抽象、为什么 `device_owner` 是防误删的生命线；随后深入 ML2 插件的 `TypeDriver` 与 `MechanismDriver` 正交分解，点明了 `precommit` 与 `postcommit` 之间绝不能混淆的数据库事务边界；最后逐字段还原了 Nova 与 Neutron 握手的 `Port Binding` 五字段契约、Agent `configurations` 比对、`network-vif-plugged` 异步回调、`metadata_proxy_shared_secret` 签名与热迁移多端口绑定，并借助网桥骨架和 Linux Network Namespace 布局，帮你建立起了「`ACTIVE` 之前查控制面契约、`ACTIVE` 之后转数据面逐跳取证」的清晰心智。
+
+带着这套控制面契约回到日常架构演进中，你会发现它和 Kubernetes 里的 CNI 插件接口如出一辙：稳定克制的抽象层把多变的底层实现关在插件后面，从而换取整个云平台的长期生命力。而在下一篇文章 [[云原生/OpenStack/07 Neutron 进阶——VXLAN、DVR 与安全组|07 Neutron 进阶——VXLAN、DVR 与安全组]] 中，我们将继续往下深挖一层，一起拆解多租户 Overlay 隧道、DVR 分布式路由与安全组/QoS 的架构权衡。
 
 ## 参考资料
 
-1. OpenStack 官方文档——Neutron 架构与 ML2 配置：https://docs.openstack.org/neutron/
-2. OpenStack 官方文档——Networking Guide（数据面与 OVS 布局）：https://docs.openstack.org/neutron/latest/admin/
-3. OpenVSwitch 官方文档——ovs-vsctl / ovs-ofctl 手册：https://docs.openvswitch.org/
-4. ML2 插件框架设计规范（Havana，2013）：https://specs.openstack.org/openstack/neutron-specs/
-5. Quantum 更名 Neutron 的社区决议（Havana 版本，2013）：OpenStack 基金会商标公告
-6. 相关篇章：[[云原生/OpenStack/04 Nova 架构与调度——API、Scheduler 与资源模型|04 Nova 架构与调度]] · [[云原生/OpenStack/05 实例生命周期与迁移实战|05 实例生命周期与迁移实战]] · [[云原生/OpenStack/02 控制面三件套——MariaDB、RabbitMQ 与 Keystone|02 控制面三件套]] · [[云原生/OpenStack/03 虚拟化地基——KVM、QEMU 与 libvirt|03 虚拟化地基]]
-
----
-
-> [!note] 思考题
-> 1. 同一个租户网络（VNI 1000）在计算节点 A 上的本地 VLAN ID 是 42，在计算节点 B 上是 51。一个从 A 发往 B 的数据包，在 A 的 br-int 上、A 的隧道物理网卡上、B 的 br-int 上分别带什么标识？如果两台节点的 VXLAN type driver 配置了重叠但不同的 VNI 号段，会出现什么现象，为什么创建网络时不报错？
-> 2. 实例 A（无浮动 IP）能 ping 通同子网的实例 B，但 ping 不通外网 8.8.8.8；同子网的实例 C（有浮动 IP）一切正常。请按本章的分层排查法列出你要依次验证的观测点，并指出最可能的三个根因（提示：qrouter 的 SNAT 规则、外部网关、MTU 各对应什么症状）。
-> 3. 运维同事为了"清理规则"在 qrouter 命名空间里执行了 iptables -F，随后该路由器下所有实例的浮动 IP 全部失联，但固定 IP 互 ping 正常。解释这个现象与第 3 章浮动 IP 的 NAT 机制有何关联；再设计一个巡检方案，能在 NAT 规则被误清后的 5 分钟内发现（对比哪些数据源、以谁为准）。
+1. OpenStack Official Documentation, *Neutron Architecture & ML2 Plugin*: https://docs.openstack.org/neutron/latest/admin/intro-os-networking.html
+2. OpenStack Official Documentation, *ML2 Configuration Options & Type/Mechanism Drivers*: https://docs.openstack.org/neutron/latest/configuration/ml2-conf.html
+3. OpenStack Official Documentation, *Multiple Port Bindings for Live Migration*: https://docs.openstack.org/neutron/latest/contributor/internals/live_migration.html
+4. OpenStack Official Documentation, *`os-vif` Library & VIF Types*: https://docs.openstack.org/os-vif/latest/
+5. OpenStack `neutron-lib` Source Code, `neutron_lib/plugins/ml2/api.py` (`MechanismDriver` Interface): https://opendev.org/openstack/neutron-lib
+6. OpenStack Neutron Source Code, `neutron/plugins/ml2/plugin.py`, `neutron/plugins/ml2/managers.py` & `neutron/plugins/ml2/drivers/mech_agent.py`: https://opendev.org/openstack/neutron
+7. Open vSwitch Official Documentation, `ovs-vsctl` & Bridge Architecture: https://docs.openvswitch.org/en/latest/

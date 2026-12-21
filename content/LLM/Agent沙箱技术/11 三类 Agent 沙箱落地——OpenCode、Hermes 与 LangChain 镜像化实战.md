@@ -1,8 +1,8 @@
 ---
 title: "三类 Agent 沙箱落地——OpenCode、Hermes 与 LangChain 镜像化实战"
 date: 2026-08-15
-tags: [Agent Sandbox, Docker, MCP, OpenSandbox]
-keywords: [Agent镜像化, Hermes, LangChain, MCP子沙箱, OpenCode, PTY, execd, 服务化]
+tags: [Agent Sandbox, MCP, OpenSandbox]
+keywords: [Agent镜像化, Hermes, LangChain, MCP子沙箱, OpenCode, PTY, execd, 服务化, Docker]
 aliases: [Agent镜像化实战, 三类Agent沙箱, OpenCode沙箱化, MCP子沙箱链路]
 ---
 

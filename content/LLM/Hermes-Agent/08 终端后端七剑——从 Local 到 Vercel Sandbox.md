@@ -1,8 +1,8 @@
 ---
 title: "08 终端后端七剑——从 Local 到 Vercel Sandbox"
 date: 2026-11-19
-tags: [Hermes Agent, Agent, Docker, Agent Sandbox]
-keywords: [BaseEnvironment, 终端后端, execute, cleanup, cleanup_stops_processes, uses_host_filesystem, container_persistent, docker_forward_env, env_passthrough, docker_extra_args]
+tags: [Hermes Agent, Agent, Agent Sandbox]
+keywords: [BaseEnvironment, 终端后端, execute, cleanup, cleanup_stops_processes, uses_host_filesystem, container_persistent, docker_forward_env, env_passthrough, docker_extra_args, Docker]
 aliases: [Hermes 终端后端, Local Docker SSH Modal Daytona Singularity Vercel, 执行环境插件, 沙箱隔离与持久化]
 ---
 

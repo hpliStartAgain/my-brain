@@ -575,7 +575,7 @@ Jetty 的做法是对每个 `Connector` 调用 `shutdown()`，拿到 `Future` �
 
 ### 6.5 与 Kubernetes 的配合
 
-kubelet 发送 `SIGTERM` 与 Endpoints 摘除是并行的，因此存在"进程已开始停机、流量还在进来"的窗口，`preStop` 的 `sleep` 与就绪探针的配合是解决这个窗口的手段，这部分属于 Kubernetes 的领域，机制细节见 [[04 优雅停机与滚动更新的零停机]]。对本文的边界而言，只需记住两个接口：容器侧提供"先切 REFUSING_TRAFFIC、再等在途、最后销毁 Bean"的顺序，编排侧负责"先摘流量、再发信号、给出足够的宽限期"。
+kubelet 发送 `SIGTERM` 与 Endpoints 摘除是并行的，因此存在"进程已开始停机、流量还在进来"的窗口，`preStop` 的 `sleep` 与就绪探针的配合是解决这个窗口的手段，这部分属于 Kubernetes 的领域，机制细节见 [[云原生/Kubernetes核心原理与架构/09 编排其实很简单——控制器模型、PodTemplate 与 Deployment 滚动更新机制|04 优雅停机与滚动更新的零停机]]。对本文的边界而言，只需记住两个接口：容器侧提供"先切 REFUSING_TRAFFIC、再等在途、最后销毁 Bean"的顺序，编排侧负责"先摘流量、再发信号、给出足够的宽限期"。
 
 | 停机阶段 | 谁在等 | 超时来自哪里 | 超时的后果 |
 | --- | --- | --- | --- |

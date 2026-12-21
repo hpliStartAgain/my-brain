@@ -1,8 +1,8 @@
 ---
 title: "02 镜像构建与依赖管理：如何打包一个可复用的 Spark 镜像"
 date: 2026-11-19
-tags: [Spark, Kubernetes, Docker, 大数据]
-keywords: [镜像分层, 依赖管理, JAR, Python, conda-pack, imagePullSecrets, spark.jars.packages, imagePullPolicy]
+tags: [Spark, Kubernetes, 大数据]
+keywords: [镜像分层, 依赖管理, JAR, Python, conda-pack, imagePullSecrets, spark.jars.packages, imagePullPolicy, Docker]
 aliases: []
 ---
 

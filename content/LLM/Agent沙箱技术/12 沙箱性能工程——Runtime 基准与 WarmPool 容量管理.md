@@ -1,8 +1,8 @@
 ---
 title: "沙箱性能工程——Runtime 基准与 WarmPool 容量管理"
 date: 2026-08-15
-tags: [Agent Sandbox, gVisor]
-keywords: [Pod Overhead, PSS, RuntimeClass, WarmPool, 冷启动, 容量规划, 性能基准, 调度记账, Benchmark, Capacity Planning, Kata Containers]
+tags: [Agent Sandbox]
+keywords: [Pod Overhead, PSS, RuntimeClass, WarmPool, 冷启动, 容量规划, 性能基准, 调度记账, Benchmark, Capacity Planning, Kata Containers, gVisor]
 aliases: [沙箱性能工程, 运行时基准测试, WarmPool性能模型, 调度记账治理]
 ---
 
