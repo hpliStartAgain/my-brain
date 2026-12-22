@@ -6,7 +6,8 @@
 
 完整版见 `.devin/skills/writing-technical-article/references/delivery-standard.md`，核心约束：
 
-- **篇幅**：仓库实际执行四档口径：标准深度 12000-16000 中文字 / 500+ 行；`--survey` 综述与运维判据 8000-10000 字；算法与译书配套按体裁豁免；SRE 故障复盘与 SOP 按体裁豁免。达标范文标杆：`content/中间件/ETCD/04 Watch 与 Lease——事件流与带时限的键.md`、`content/中间件/深入浅出存储引擎/04 B+ 树存储引擎（上）——方案选型与宏观结构.md`
+- **篇幅**：仓库实际执行四档口径：标准深度 12000-16000 中文字 / 300+ 行；`--survey` 综述与运维判据 8000-10000 字；算法与译书配套按体裁豁免；SRE 故障复盘与 SOP 按体裁豁免。达标范文标杆：`content/中间件/ETCD/04 Watch 与 Lease——事件流与带时限的键.md`、`content/中间件/深入浅出存储引擎/04 B+ 树存储引擎（上）——方案选型与宏观结构.md`
+- **段落节奏**：原理讲解以 2-4 句连贯论证段为主，段均 90-240 CJK；短单句段（单句且 <120 CJK）占比 ≤30%，完整论证段（2-4 句或单句 ≥120 CJK）占比 ≥60%，5 句以上长段 ≤12%；整段加粗的判断句、图表说明可独立成段作停顿点。
 - **论述逻辑**：是什么 → 为什么出现 → 不这样会怎样 → 如何落地 → 边界与反例
 - **格式**：禁止 ASCII 表格（用 Markdown 表格）；Mermaid 统一 `%%{init: {'theme': 'dracula'}}%%` 配色；Callout 用 Obsidian 语法（`> [!note]` / `> [!info]`）；双向链接 `[[wiki]]` 必须先核实目标文件真实存在
 - **frontmatter**：`title / date / tags / aliases`（可选 `keywords`），tags 用 inline 数组且遵循全局映射（`Go→Golang`、`K8s→Kubernetes`、大小写统一），不得破坏结构

@@ -14,13 +14,7 @@ aliases: [OVN原理与排障, OVN逻辑流到实际转发, OVN排障指南]
 
 ## 为什么 OVS 流表突然看不懂了：从逐台下发到声明式编译
 
-今天我和你分享的主题是：OVN 的核心架构与编译管线，以及在这种声明式虚拟网络后端里，我们该如何穿透 `OVN_Northbound`、`OVN_Southbound`、逻辑流与 OpenFlow 物理流，精准定位每一次转发断点。
-
-在前面六篇文章中，我们始终站在一套经典模型上建立认知：不管是 OpenStack 的 ML2/OVS 还是早期容器网桥方案，网络控制面通常都是「逐台下发」——中心服务算出每台宿主机大概要什么规则，再经由消息队列或本地 agent 转成相对直观的 `br-int` 与 `br-tun` 流表。
-
-所以你在第 06 篇里还能顺手对着 `br-tun table=20` 一眼读出哪台虚机 MAC 映射到了哪条 VXLAN 隧道 `tun_id`。
-
-可是，当集群规模膨胀到数千台宿主机、上万条安全组规则以及高频弹性扩缩容时，这套「逐台 agent + 消息队列广播」的老架构就开始处处吃紧：一次安全组批量变更就能借着 `O(N)` 扇出掀翻 RabbitMQ，分布式路由、东西向 NAT 与跨节点 DHCP 往往还要仰仗集中式 Network 节点充当带宽和故障单点，而不同节点上异步到达的 RPC 消息更会撕出陈旧的幽灵流表。
+今天我和你分享的主题是：OVN 的核心架构与编译管线，以及在这种声明式虚拟网络后端里，我们该如何穿透 `OVN_Northbound`、`OVN_Southbound`、逻辑流与 OpenFlow 物理流，精准定位每一次转发断点。在前面六篇文章中，我们始终站在一套经典模型上建立认知：不管是 OpenStack 的 ML2/OVS 还是早期容器网桥方案，网络控制面通常都是「逐台下发」——中心服务算出每台宿主机大概要什么规则，再经由消息队列或本地 agent 转成相对直观的 `br-int` 与 `br-tun` 流表。所以你在第 06 篇里还能顺手对着 `br-tun table=20` 一眼读出哪台虚机 MAC 映射到了哪条 VXLAN 隧道 `tun_id`。可是，当集群规模膨胀到数千台宿主机、上万条安全组规则以及高频弹性扩缩容时，这套「逐台 agent + 消息队列广播」的老架构就开始处处吃紧：一次安全组批量变更就能借着 `O(N)` 扇出掀翻 RabbitMQ，分布式路由、东西向 NAT 与跨节点 DHCP 往往还要仰仗集中式 Network 节点充当带宽和故障单点，而不同节点上异步到达的 RPC 消息更会撕出陈旧的幽灵流表。
 
 OVN 正是为了根治这些痛点而被 Open vSwitch 社区孵化出来的原生控制面——它干脆抛弃了消息队列逐台通知的做法，转而用事务型数据库 OVSDB 承载全集群声明状态，由服务端按表变化精准推送增量通知。同时，它在宿主机数据面也做了一次大刀阔斧的瘦身：虚机的 `tap` 网卡直接插进唯一的核心集成桥 `br-int`，不再需要为了挂安全组而额外桥接一层 `qbr` 和一对 `qvb`/`qvo` 虚拟网卡，也不再需要单独的 `br-tun` 桥做 VLAN 到隧道键的二次跳转。少了这两层多余跳转后，不仅内核态转发路径变短、也彻底避开了 `bridge-nf-call-iptables` 开关被误关导致的规则失效风险，安全组全部由 `br-int` 里基于 OVS 原生 `ct()` 动作的有状态流表承担。不过，当你第一次在一台 OVN 宿主机上敲下 `ovs-ofctl dump-flows br-int`，迎面看到的画风往往会让人倒吸一口凉气。
 
@@ -38,19 +32,9 @@ OVN 正是为了根治这些痛点而被 Open vSwitch 社区孵化出来的原�
 
 **OVN 不是 OVS 的升级版，它用「声明式逻辑网络 + 集中式编译 + 分布式落地」重写了整个网络控制面，因此排障入口也必须从「直读交换机流表」升级为「逻辑层 → 编译层 → 物理层」三层贯通。**
 
-为了让你在脑子里瞬间立住这套分工，我们可以借用「建筑设计与施工」打个比方。
+为了让你在脑子里瞬间立住这套分工，我们可以借用「建筑设计与施工」打个比方。你在云平台里建了一张子网、配了一条安全组，写入 `OVN_Northbound` 数据库的其实就是「设计图纸」——它只描述『我要两台逻辑机器在逻辑上互通、允许 443 端口』，压根不提哪台物理机。接着 `ovn-northd` 把这份图纸编译成与物理机解耦的 `Logical_Flow`（施工标准详图）并落进 `OVN_Southbound` 数据库。
 
-你在云平台里建了一张子网、配了一条安全组，写入 `OVN_Northbound` 数据库的其实就是「设计图纸」——它只描述『我要两台逻辑机器在逻辑上互通、允许 443 端口』，压根不提哪台物理机。
-
-接着 `ovn-northd` 把这份图纸编译成与物理机解耦的 `Logical_Flow`（施工标准详图）并落进 `OVN_Southbound` 数据库。
-
-最后驻扎在每台宿主机上的 `ovn-controller` 像本地施工队一样，结合自己手里真正挂着的虚机端口，把施工标准详图翻译成本地 `ovs-vswitchd` 能跑的 OpenFlow 物理流并写入 `br-int`。
-
-这个比喻最值钱的地方在于解释了为什么「图纸画对了」不等于「房子盖好了」；但它的边界同样不能搞混——现实里的施工队盖完墙就撤场了，而 OVN 里的 `ovn-northd` 与 `ovn-controller` 是永不停歇的持续协调循环（Reconciliation Loop）。
-
-这就意味着，如果你像过去习惯的那样偷偷在宿主机上手动改了一堵墙（敲 `ovs-ofctl add-flow` 或 `del-flows`），用不了多久，施工队就会对照着南向施工图把它强行抹平重砌。
-
-下面这张全景架构图把 OVN 的两座数据库、两级守护进程以及每台宿主机的数据面清晰串成了一条端到端链路，也一并标出了共享故障域与局部故障域的物理边界。
+最后驻扎在每台宿主机上的 `ovn-controller` 像本地施工队一样，结合自己手里真正挂着的虚机端口，把施工标准详图翻译成本地 `ovs-vswitchd` 能跑的 OpenFlow 物理流并写入 `br-int`。这个比喻最值钱的地方在于解释了为什么「图纸画对了」不等于「房子盖好了」；但它的边界同样不能搞混——现实里的施工队盖完墙就撤场了，而 OVN 里的 `ovn-northd` 与 `ovn-controller` 是永不停歇的持续协调循环（Reconciliation Loop）。这就意味着，如果你像过去习惯的那样偷偷在宿主机上手动改了一堵墙（敲 `ovs-ofctl add-flow` 或 `del-flows`），用不了多久，施工队就会对照着南向施工图把它强行抹平重砌。下面这张全景架构图把 OVN 的两座数据库、两级守护进程以及每台宿主机的数据面清晰串成了一条端到端链路，也一并标出了共享故障域与局部故障域的物理边界。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -83,29 +67,17 @@ flowchart TD
     class OVS1,OVS2,DP1,DP2 dp
 ```
 
-图 1 OVN 两座 OVSDB 数据库、两级控制器与共享/局部故障域全景架构
-
-如上图所示，整条控制链路里只有「逻辑层意图 → 编译层逻辑流 → 物理层 OpenFlow」都严丝合缝地对齐时，跨机流量才会真正通畅。
-
-还需要明确一个在宿主机进程视角里极容易被混淆的边界：每台计算节点上其实同时跑着两套各司其职的组件——一套是负责本地数据库配置与高速转发的 `ovsdb-server`（本地 `conf.db`）加 `ovs-vswitchd` 加内核 `datapath`，另一套则是远程连向中心 SB DB、经由本地 Unix Socket 以 OpenFlow 协议向 `br-int` 下发流表的 `ovn-controller`。平时正常转发的数据包根本不经过 `ovn-controller` 进程；只有少数诸如本地代答 DHCP、动态 ARP 学习或控制器日志采样这类慢路径动作，才会触发 OpenFlow `packet-in` 上送到 `ovn-controller` 处理。
+图 1 OVN 两座 OVSDB 数据库、两级控制器与共享/局部故障域全景架构如上图所示，整条控制链路里只有「逻辑层意图 → 编译层逻辑流 → 物理层 OpenFlow」都严丝合缝地对齐时，跨机流量才会真正通畅。还需要明确一个在宿主机进程视角里极容易被混淆的边界：每台计算节点上其实同时跑着两套各司其职的组件——一套是负责本地数据库配置与高速转发的 `ovsdb-server`（本地 `conf.db`）加 `ovs-vswitchd` 加内核 `datapath`，另一套则是远程连向中心 SB DB、经由本地 Unix Socket 以 OpenFlow 协议向 `br-int` 下发流表的 `ovn-controller`。平时正常转发的数据包根本不经过 `ovn-controller` 进程；只有少数诸如本地代答 DHCP、动态 ARP 学习或控制器日志采样这类慢路径动作，才会触发 OpenFlow `packet-in` 上送到 `ovn-controller` 处理。
 
 同时你还能一眼看出一条无比省力的影响面判据：一旦某次变更之后多台宿主机同时不生效，火力应该直扑顶层的 `OVN_Northbound`、`ovn-northd` 与 `OVN_Southbound` 共享控制面；而如果只有某一台宿主机上的虚机异常，那问题多半就藏在这台机器自己的 `ovn-controller`、`ovs-vswitchd` 或本地内核数据面里。此外还要记住一条根本事实：**两座数据库里存的永远只是「期望状态（Desired State）」，而不是数据面此刻的「实际状态（Actual State）」。** 数据库自己只负责存表和分发事件，不会替你校验一条 ACL 规则是否合理，也不会主动发现某个物理端口的网卡掉电了；所以当你在排查时说出「数据库里明明都写对了」，这句话只排除了上层 CMS 漏下发意图这一种可能，绝不能当作网络已经恢复的证据。
 
 ## 两座数据库与两级守护进程：OVN_Northbound、OVN_Southbound 与 ovn-northd 的协作机制
 
-顺着刚才的全景图往下剥，想要在 OVN 世界里不迷路，你必须先认清 `OVN_Northbound`（以下简称 NB DB）和 `OVN_Southbound`（以下简称 SB DB）里最重要的几张核心表，以及它们之间靠什么主键勾连在一起。
+顺着刚才的全景图往下剥，想要在 OVN 世界里不迷路，你必须先认清 `OVN_Northbound`（以下简称 NB DB）和 `OVN_Southbound`（以下简称 SB DB）里最重要的几张核心表，以及它们之间靠什么主键勾连在一起。NB DB 是直接面对 OpenStack Neutron 或 OVN-Kubernetes 这类云管平台（CMS，Cloud Management System）的唯一入口，它使用的全是与物理位置无关的纯逻辑概念：`Logical_Switch`（逻辑二层交换机，常对应一张子网）、`Logical_Switch_Port`（虚机或 Pod 对应的逻辑口）、`Logical_Router` 与 `Logical_Router_Port`（逻辑三层路由器及其端口）、`ACL`（访问控制规则）、`NAT`、`Load_Balancer`、`DHCP_Options`，以及用来给规则批量分组的 `Address_Set` 与 `Port_Group`。你会发现，遍翻整座 NB DB，根本找不到任何物理宿主机名、宿主 IP 或隧道口名称。
 
-NB DB 是直接面对 OpenStack Neutron 或 OVN-Kubernetes 这类云管平台（CMS，Cloud Management System）的唯一入口，它使用的全是与物理位置无关的纯逻辑概念：`Logical_Switch`（逻辑二层交换机，常对应一张子网）、`Logical_Switch_Port`（虚机或 Pod 对应的逻辑口）、`Logical_Router` 与 `Logical_Router_Port`（逻辑三层路由器及其端口）、`ACL`（访问控制规则）、`NAT`、`Load_Balancer`、`DHCP_Options`，以及用来给规则批量分组的 `Address_Set` 与 `Port_Group`。
+而 `ovn-northd` 读到这些表之后，就会把它们编译并灌进承上启下的 SB DB。SB DB 里最核心的表可以按职责分为两组：第一组是描述逻辑网络编译结果的 `Datapath_Binding`（每个逻辑交换机或逻辑路由器在这里拿到一个全局唯一的整数 `tunnel_key`）和 `Logical_Flow`（与物理位置无关的抽象匹配动作流水线）；第二组则是物理世界主动「上报注册」的 `Chassis`（每台接入网络的宿主机节点）、`Encap`（该节点对外暴露的 Geneve/VXLAN 隧道 IP 与封装类型），以及整套体系里最关键的桥梁表 `Port_Binding`——正是 `Port_Binding` 把一个逻辑端口（`logical_port`）、它所属的逻辑网段（`datapath`）、它独有的 `tunnel_key`，以及它当下真正落户的物理宿主机（`chassis`）缝合在了一起。
 
-你会发现，遍翻整座 NB DB，根本找不到任何物理宿主机名、宿主 IP 或隧道口名称。
-
-而 `ovn-northd` 读到这些表之后，就会把它们编译并灌进承上启下的 SB DB。
-
-SB DB 里最核心的表可以按职责分为两组：第一组是描述逻辑网络编译结果的 `Datapath_Binding`（每个逻辑交换机或逻辑路由器在这里拿到一个全局唯一的整数 `tunnel_key`）和 `Logical_Flow`（与物理位置无关的抽象匹配动作流水线）；第二组则是物理世界主动「上报注册」的 `Chassis`（每台接入网络的宿主机节点）、`Encap`（该节点对外暴露的 Geneve/VXLAN 隧道 IP 与封装类型），以及整套体系里最关键的桥梁表 `Port_Binding`——正是 `Port_Binding` 把一个逻辑端口（`logical_port`）、它所属的逻辑网段（`datapath`）、它独有的 `tunnel_key`，以及它当下真正落户的物理宿主机（`chassis`）缝合在了一起。
-
-顺带掌握 `Port_Binding.type` 字段的几种常见取值，你在查南北向和跨网段路由时会省掉一半弯路：普通虚机或 Pod 端口的 `type` 为空字符串 `""`；连接逻辑交换机和逻辑路由器的内部虚拟口是 `patch`；负责连接物理外部网络（对应宿主上的 `br-ex` 与 `ovn-bridge-mappings`）的是 `localnet`；专为本地 `ovn-metadata-agent` 这类每机常驻代理准备、不随虚机迁移且不跨隧道传播的是 `localport`；而承担集群南北向集中 SNAT 与浮IP 出口的分布式路由器网关口，则是 `chassisredirect`（它绑定在优先级最高的那台网关 Chassis 上，并通常靠 BFD 探测在网关宕机时实现亚秒级自动切换）。另外在 OVSDB 模型里还存在「根表」与「非根表自动回收」之分：像 `ACL` 属于被 `Logical_Switch` 或 `Port_Group` 引用的非根表，一旦从上层解除引用就会被数据库垃圾回收机制自动清除，写排障脚本时切忌把 `ACL` UUID 当作永久静态主键缓存。
-
-理论讲到这里，我们直接敲两条最常用的只读查询命令，看看一座真实运行的 OVN 集群在 NB 和 SB 里到底长什么样（以下输出为隔离实验环境的精简样本）。
+顺带掌握 `Port_Binding.type` 字段的几种常见取值，你在查南北向和跨网段路由时会省掉一半弯路：普通虚机或 Pod 端口的 `type` 为空字符串 `""`；连接逻辑交换机和逻辑路由器的内部虚拟口是 `patch`；负责连接物理外部网络（对应宿主上的 `br-ex` 与 `ovn-bridge-mappings`）的是 `localnet`；专为本地 `ovn-metadata-agent` 这类每机常驻代理准备、不随虚机迁移且不跨隧道传播的是 `localport`；而承担集群南北向集中 SNAT 与浮IP 出口的分布式路由器网关口，则是 `chassisredirect`（它绑定在优先级最高的那台网关 Chassis 上，并通常靠 BFD 探测在网关宕机时实现亚秒级自动切换）。另外在 OVSDB 模型里还存在「根表」与「非根表自动回收」之分：像 `ACL` 属于被 `Logical_Switch` 或 `Port_Group` 引用的非根表，一旦从上层解除引用就会被数据库垃圾回收机制自动清除，写排障脚本时切忌把 `ACL` UUID 当作永久静态主键缓存。理论讲到这里，我们直接敲两条最常用的只读查询命令，看看一座真实运行的 OVN 集群在 NB 和 SB 里到底长什么样（以下输出为隔离实验环境的精简样本）。
 
 ```bash
 # 1. 在 NB DB 查看纯逻辑拓扑（不含任何宿主机信息）
@@ -139,9 +111,7 @@ Chassis compute-02
     Port_Binding vm-c-port
 ```
 
-把上下两段输出放在一起对照，整个 OVN 的逻辑-物理映射瞬间就透明了：在 `ovn-nbctl show` 里，`vm-a-port` 和 `vm-c-port` 只是挂在逻辑交换机 `ls-app` 下的两条记录，你根本不知道它们在哪台机器上；而一转头看 `ovn-sbctl show`，就能立刻确认 `vm-a-port` 被绑定到了隧道 IP 为 `192.168.100.11` 的 `compute-01`，`vm-c-port` 被绑定到了 `192.168.100.12` 的 `compute-02`，两者使用的封装协议是开启了外层校验和的 `geneve`。
-
-如果哪天你在 NB 里明明创建了端口，可 `ovn-sbctl show` 的任何一台 `Chassis` 下面都找不到这条 `Port_Binding`，那问题九成出在宿主机侧 `ovs-vsctl` 没写好 `external_ids:iface-id`（导致本地 `ovn-controller` 不认领这个网卡）。此外，你还可以用 `ovn-sbctl find Port_Binding up=false` 一把捞出集群里「已经认领却还没就绪」的异常端口，快速定位刚拉起但流表未装完或网卡未上报状态的实例。更进一步，现代 OVN 还在宿主机本地 `Interface` 表里写入了一个极实用的回执字段 `external_ids:ovn-installed`：你可以直接运行下面两条命令确认这个虚机网卡不仅已经认领，而且对应的 OpenFlow 规则也确实落进了本地 `br-int`。
+把上下两段输出放在一起对照，整个 OVN 的逻辑-物理映射瞬间就透明了：在 `ovn-nbctl show` 里，`vm-a-port` 和 `vm-c-port` 只是挂在逻辑交换机 `ls-app` 下的两条记录，你根本不知道它们在哪台机器上；而一转头看 `ovn-sbctl show`，就能立刻确认 `vm-a-port` 被绑定到了隧道 IP 为 `192.168.100.11` 的 `compute-01`，`vm-c-port` 被绑定到了 `192.168.100.12` 的 `compute-02`，两者使用的封装协议是开启了外层校验和的 `geneve`。如果哪天你在 NB 里明明创建了端口，可 `ovn-sbctl show` 的任何一台 `Chassis` 下面都找不到这条 `Port_Binding`，那问题九成出在宿主机侧 `ovs-vsctl` 没写好 `external_ids:iface-id`（导致本地 `ovn-controller` 不认领这个网卡）。此外，你还可以用 `ovn-sbctl find Port_Binding up=false` 一把捞出集群里「已经认领却还没就绪」的异常端口，快速定位刚拉起但流表未装完或网卡未上报状态的实例。更进一步，现代 OVN 还在宿主机本地 `Interface` 表里写入了一个极实用的回执字段 `external_ids:ovn-installed`：你可以直接运行下面两条命令确认这个虚机网卡不仅已经认领，而且对应的 OpenFlow 规则也确实落进了本地 `br-int`。
 
 ```bash
 $ ovs-vsctl get Interface tap-a external_ids:iface-id
@@ -150,13 +120,9 @@ $ ovs-vsctl get Interface tap-a external_ids:ovn-installed
 "true"
 ```
 
-在容器网络（比如 OVN-Kubernetes）或虚拟机热启动场景里，CNI 插件和 Nova 正是靠盯着 `ovn-installed="true"` 这颗绿灯，才放心通知业务进程「网络已经就绪，可以开始发包了」。这里顺便提一句 `ovn-nbctl` 与 `ovn-sbctl` 的事务特性和版本纪律：在单条 `ovn-nbctl` 命令里用 `--` 串联多条变更（例如建端口并同时绑到端口组），整组动作会被封装进同一笔 OVSDB JSON-RPC 事务里原子提交，彻底杜绝「端口建了一半、安全组没挂上」的半成品窗口；同时在滚动升级集群时，务必留意 `external_ids:ovn-match-northd-version` 参数——当 `ovn-controller` 与中心 `ovn-northd` 的内部版本号不一致且开启了该校验时，`ovn-controller` 会主动拒绝编译未知的新版本逻辑流动作并暂停更新本地流表，直到升级对齐为止，这虽然保护了数据面不被误编译搞崩，但如果你升级顺序颠倒（先升了中心 `ovn-northd` 忘了升计算节点），就会让整批节点卡在旧 `hv_cfg` 上动弹不得。
+在容器网络（比如 OVN-Kubernetes）或虚拟机热启动场景里，CNI 插件和 Nova 正是靠盯着 `ovn-installed="true"` 这颗绿灯，才放心通知业务进程「网络已经就绪，可以开始发包了」。这里顺便提一句 `ovn-nbctl` 与 `ovn-sbctl` 的事务特性和版本纪律：在单条 `ovn-nbctl` 命令里用 `--` 串联多条变更（例如建端口并同时绑到端口组），整组动作会被封装进同一笔 OVSDB JSON-RPC 事务里原子提交，彻底杜绝「端口建了一半、安全组没挂上」的半成品窗口；同时在滚动升级集群时，务必留意 `external_ids:ovn-match-northd-version` 参数——当 `ovn-controller` 与中心 `ovn-northd` 的内部版本号不一致且开启了该校验时，`ovn-controller` 会主动拒绝编译未知的新版本逻辑流动作并暂停更新本地流表，直到升级对齐为止，这虽然保护了数据面不被误编译搞崩，但如果你升级顺序颠倒（先升了中心 `ovn-northd` 忘了升计算节点），就会让整批节点卡在旧 `hv_cfg` 上动弹不得。接下来看两座数据库的高可用底层：`OVSDB` 集群模式（Raft）。
 
-接下来看两座数据库的高可用底层：`OVSDB` 集群模式（Raft）。
-
-在生产集群里，NB DB 和 SB DB 通常各自运行为一个 3 节点 Raft 集群，而 `ovn-northd` 以多副本抢占 OVSDB 锁（active-standby）的方式运行。
-
-当你怀疑整个集群控制面变慢或出现选主抖动时，可以直接查询 Raft 状态，并在必要时对只读查询加上 `--no-leader-only` 以免压垮 Leader。
+在生产集群里，NB DB 和 SB DB 通常各自运行为一个 3 节点 Raft 集群，而 `ovn-northd` 以多副本抢占 OVSDB 锁（active-standby）的方式运行。当你怀疑整个集群控制面变慢或出现选主抖动时，可以直接查询 Raft 状态，并在必要时对只读查询加上 `--no-leader-only` 以免压垮 Leader。
 
 ```bash
 $ ovs-appctl -t /var/run/ovn/ovnsb_db.ctl cluster/status OVN_Southbound
@@ -181,17 +147,11 @@ Servers:
     7f81 (7f81 at ssl:192.168.100.53:6642)
 ```
 
-上面输出里最值得盯紧的三项是 `Role`、`Term` 和 `Entries not yet applied`：如果 `Term` 在几分钟内疯狂往上跳，说明节点间网络延迟或磁盘 fsync 抖动正在引发频繁选举，往往会导致整个集群的 `ovn-northd` 与 `ovn-controller` 跟着集体断连重同步。在繁忙的生产集群里，默认 `1000 ms` 的 Raft `Election timer` 很容易被一次数据库日志压缩（compaction）或大事务写盘卡顿误触发，因此很多线上部署会将其稳妥调高到 `10000 ms`，并周期关注 Raft 文件体积与快照间隔（异常膨胀时可核查 `ovs-appctl -t /var/run/ovn/ovnsb_db.ctl ovsdb-server/compact` 触发时机与是否存在客户端频繁重写大字段）。
-
-顺带提一句规模边界：当集群超过一千台宿主机时，所有 `ovn-controller` 同时直连 3 节点 SB Raft 集群会带来沉重的 JSON-RPC 扇出与全量重连风暴。因此超大规模部署通常会在 `ovn-controller` 和 SB Raft 之间架设一层无状态的 OVSDB Relay（中继节点），把读连接扇出压力卸载到 Relay 池上，同时让真正的 Raft 成员安心处理 `ovn-northd` 写入与选主——不过多了一层 Relay，排障时也要多核对一步 Relay 自身的连接与滞后状态，避免误以为 SB Leader 卡住了。
+上面输出里最值得盯紧的三项是 `Role`、`Term` 和 `Entries not yet applied`：如果 `Term` 在几分钟内疯狂往上跳，说明节点间网络延迟或磁盘 fsync 抖动正在引发频繁选举，往往会导致整个集群的 `ovn-northd` 与 `ovn-controller` 跟着集体断连重同步。在繁忙的生产集群里，默认 `1000 ms` 的 Raft `Election timer` 很容易被一次数据库日志压缩（compaction）或大事务写盘卡顿误触发，因此很多线上部署会将其稳妥调高到 `10000 ms`，并周期关注 Raft 文件体积与快照间隔（异常膨胀时可核查 `ovs-appctl -t /var/run/ovn/ovnsb_db.ctl ovsdb-server/compact` 触发时机与是否存在客户端频繁重写大字段）。顺带提一句规模边界：当集群超过一千台宿主机时，所有 `ovn-controller` 同时直连 3 节点 SB Raft 集群会带来沉重的 JSON-RPC 扇出与全量重连风暴。因此超大规模部署通常会在 `ovn-controller` 和 SB Raft 之间架设一层无状态的 OVSDB Relay（中继节点），把读连接扇出压力卸载到 Relay 池上，同时让真正的 Raft 成员安心处理 `ovn-northd` 写入与选主——不过多了一层 Relay，排障时也要多核对一步 Relay 自身的连接与滞后状态，避免误以为 SB Leader 卡住了。
 
 与此同时，在生产环境里还有一组极容易引发「连环断连雪崩」的心跳定时器值得核查：`external_ids:ovn-remote-probe-interval`（默认仅 `5000 ms`，即 5 秒）和 `NB_Global` 上的 `northd_probe_interval`。当某台宿主机或中心 `ovn-northd` 因为一次全量重算或 Raft 快照把 CPU 短暂打满 `6` 秒时，如果探测间隔还留在默认的 `5` 秒，对端 `ovsdb-server` 就会立刻认定这个连接已经死掉并主动踢断重连；而重连又会触发一次全量快照同步，反而把原本快算完的节点重新打回雪崩循环。正因如此，千节点级云平台普遍会把 `ovn-remote-probe-interval` 稳妥放宽到 `60000`–`180000 ms`（1–3 分钟），并把 `Load_Balancer`、`ACL` 等高变更表的更新节奏控制在批量事务内。
 
-说到 `Load_Balancer` 表，它也是 OVN 能够在大规模 Kubernetes 集群（OVN-Kubernetes）里替代传统 `iptables` 模式 `kube-proxy` 的杀手锏：在 OVN 里，成千上万条 Service VIP 不会再拼成漫长线性扫描的 `iptables` 链，而是被编译进逻辑交换机与路由器的 `ct_lb_mark`（或早期 `ct_lb`）哈希流表里，直接在 `br-int` 与内核 `conntrack` 中完成 DNAT、会话保持与健康后端选路，彻底摆脱了「Service 数量翻倍、首包延迟线性暴涨」的老毛病。
-
-接下来，我还要介绍一个在 OVN 排障里堪称神器的底层机制——**全局单调收敛序号 `nb_cfg` / `sb_cfg` / `hv_cfg`**。
-
-因为从「CMS 写入 NB」到「最后一台宿主机 `ovs-vswitchd` 把 OpenFlow 下发完毕」完全是异步的，线上工程师最常问的一个问题就是：刚才那条 ACL 变更到底是在集群里卡死了，还是仅仅正在排队收敛？
+说到 `Load_Balancer` 表，它也是 OVN 能够在大规模 Kubernetes 集群（OVN-Kubernetes）里替代传统 `iptables` 模式 `kube-proxy` 的杀手锏：在 OVN 里，成千上万条 Service VIP 不会再拼成漫长线性扫描的 `iptables` 链，而是被编译进逻辑交换机与路由器的 `ct_lb_mark`（或早期 `ct_lb`）哈希流表里，直接在 `br-int` 与内核 `conntrack` 中完成 DNAT、会话保持与健康后端选路，彻底摆脱了「Service 数量翻倍、首包延迟线性暴涨」的老毛病。接下来，我还要介绍一个在 OVN 排障里堪称神器的底层机制——**全局单调收敛序号 `nb_cfg` / `sb_cfg` / `hv_cfg`**。因为从「CMS 写入 NB」到「最后一台宿主机 `ovs-vswitchd` 把 OpenFlow 下发完毕」完全是异步的，线上工程师最常问的一个问题就是：刚才那条 ACL 变更到底是在集群里卡死了，还是仅仅正在排队收敛？
 
 OVN 的设计师没有让用户去猜超时时间，而是直接在 `NB_Global`、`SB_Global` 和 `Chassis_Private` 表里埋了一组单调递增计数器：
 
@@ -221,9 +181,7 @@ nb_cfg_timestamp    : 1734331148302
 
 盯紧上面输出的三个数字：`nb_cfg=1043`、`sb_cfg=1043`、`hv_cfg=1041`。
 
-只用一秒钟，你就能给出极其精准的裁决——`ovn-northd` 早就编译完写入 SB DB 了（`sb_cfg` 已经追平 `nb_cfg`），真正卡住没完成落地的，是底下那台还停在 `1041` 的 `compute-02`（时间戳也比 `compute-01` 落后了近一分钟）。
-
-为了方便你记住这条收敛时间线是如何被精准拆成「编译 / 下发 / 落地」三段的，我把它画成了下面这张时序图。
+只用一秒钟，你就能给出极其精准的裁决——`ovn-northd` 早就编译完写入 SB DB 了（`sb_cfg` 已经追平 `nb_cfg`），真正卡住没完成落地的，是底下那台还停在 `1041` 的 `compute-02`（时间戳也比 `compute-01` 落后了近一分钟）。为了方便你记住这条收敛时间线是如何被精准拆成「编译 / 下发 / 落地」三段的，我把它画成了下面这张时序图。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -252,11 +210,7 @@ sequenceDiagram
     ND->>NB: "仅当全员追平后更新 hv_cfg=1043"
 ```
 
-图 2 基于 nb_cfg / sb_cfg / hv_cfg 单调序号的 OVN 异步收敛时间线与瓶颈拆解
-
-从上图中不难看出，如果 `sb_cfg` 迟迟追不上 `nb_cfg`，排查重点就在 `ovn-northd` 进程或 SB Raft Leader；如果 `sb_cfg` 秒追平而 `hv_cfg` 长期落后，查 `Chassis_Private` 一眼就能抓出掉队的局部宿主机。
-
-我把这四层核心组件、表结构与故障域归属浓缩成了下面这张表，方便你日常排障快速检索。
+图 2 基于 nb_cfg / sb_cfg / hv_cfg 单调序号的 OVN 异步收敛时间线与瓶颈拆解从上图中不难看出，如果 `sb_cfg` 迟迟追不上 `nb_cfg`，排查重点就在 `ovn-northd` 进程或 SB Raft Leader；如果 `sb_cfg` 秒追平而 `hv_cfg` 长期落后，查 `Chassis_Private` 一眼就能抓出掉队的局部宿主机。我把这四层核心组件、表结构与故障域归属浓缩成了下面这张表，方便你日常排障快速检索。
 
 | 层次/组件 | 核心表或守护进程 | 是否含物理位置信息 | 故障影响域 | 核心只读观测命令 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -284,23 +238,13 @@ $ ovn-sbctl lflow-list ls-app | grep -E "ls_in_acl_eval|ls_in_l2_lkup" | head -n
   table=27(ls_in_l2_lkup      ), priority=50   , match=(eth.dst == fa:16:3e:00:00:0a), action=(outport = "vm-a-port"; output;)
 ```
 
-你可以看到，哪怕没有背过 OVN 的全部阶段表，只扫一眼上面的 `table=27 (ls_in_l2_lkup)` 和 `table=8 (ls_in_acl_eval)`，你立刻就能读懂它的语义：目的 MAC 为 `fa:16:3e:00:00:0c` 时把逻辑出口设为 `"vm-c-port"`；匹配到发往 `@pg_app` 端口组 `TCP 443` 端口的报文时置位放行标志 `reg8[16] = 1` 并推进到下一阶段。
+你可以看到，哪怕没有背过 OVN 的全部阶段表，只扫一眼上面的 `table=27 (ls_in_l2_lkup)` 和 `table=8 (ls_in_acl_eval)`，你立刻就能读懂它的语义：目的 MAC 为 `fa:16:3e:00:00:0c` 时把逻辑出口设为 `"vm-c-port"`；匹配到发往 `@pg_app` 端口组 `TCP 443` 端口的报文时置位放行标志 `reg8[16] = 1` 并推进到下一阶段。整条逻辑交换机流水线大体遵循清晰的功能推进顺序：入向依次经过端口安全检查（`ls_in_check_port_sec`，防止租户虚机伪造别人的 MAC 或 IP 发包）、ACL 与负载均衡预处理（`ls_in_pre_acl`、`ls_in_pre_lb`）、状态标志提示（`ls_in_acl_hint`，把 `ct.new`、`ct.est`、`ct.rpl`、`ct.inv` 压缩成 `reg0[7..10]` 位标志方便后续统一匹配）、ACL 评估与执行（`ls_in_acl_eval`、`ls_in_acl_action`）、ARP/ND 与 DHCP 本地代答（`ls_in_arp_rsp` 直接抑制掉大量跨机 ARP 广播），最后抵达二层查表（`ls_in_l2_lkup`）。而如果目的 MAC 指向的是逻辑路由器端口（比如 `lr-to-ls-app`），数据包甚至不会离开 `br-int`，而是经由逻辑 `patch` 口原地切换进 `lr_in_*` 三层路由流水线，依次完成 TTL 减一、L3 查表、NAT 与下一跳 MAC 改写后再吐回目标逻辑交换机的 `egress` 流水线。
 
-整条逻辑交换机流水线大体遵循清晰的功能推进顺序：入向依次经过端口安全检查（`ls_in_check_port_sec`，防止租户虚机伪造别人的 MAC 或 IP 发包）、ACL 与负载均衡预处理（`ls_in_pre_acl`、`ls_in_pre_lb`）、状态标志提示（`ls_in_acl_hint`，把 `ct.new`、`ct.est`、`ct.rpl`、`ct.inv` 压缩成 `reg0[7..10]` 位标志方便后续统一匹配）、ACL 评估与执行（`ls_in_acl_eval`、`ls_in_acl_action`）、ARP/ND 与 DHCP 本地代答（`ls_in_arp_rsp` 直接抑制掉大量跨机 ARP 广播），最后抵达二层查表（`ls_in_l2_lkup`）。而如果目的 MAC 指向的是逻辑路由器端口（比如 `lr-to-ls-app`），数据包甚至不会离开 `br-int`，而是经由逻辑 `patch` 口原地切换进 `lr_in_*` 三层路由流水线，依次完成 TTL 减一、L3 查表、NAT 与下一跳 MAC 改写后再吐回目标逻辑交换机的 `egress` 流水线。
-
-这里还要特别提醒一类在高并发业务下能救命的策略区分：OVN 的 `ACL` 动作分为 `allow`、`allow-related`、`allow-stateless`、`drop` 与 `reject`。`allow-related` 会把连接送进内核 `conntrack` 跟踪回程（安全组默认语义），而对于明确允许双向通行、每秒几十万包的网关或存储流量，使用 `allow-stateless` 可以完全绕开 `conntrack` 状态表查询与锁竞争，避免把宿主机的 `nf_conntrack_max` 打穿；另外，当你碰到同一张网卡既有 `allow-related` 又有 `allow-stateless` 时，记得核查优先级顺序，因为两类动作在流水线里的交互容易引发回包误丢。
-
-至于南北向流量如何真正走出虚拟世界，机制同样简洁：每个宿主机上如果挂载了外部物理网桥（如 `br-ex`），只需通过 `external_ids:ovn-bridge-mappings=physnet1:br-ex` 声明映射关系，`ovn-controller` 就会自动在 `br-int` 和 `br-ex` 之间拉出 patch 口对接 `localnet` 逻辑口；再配合 `chassisredirect` 网关口和节点间开启的 BFD（Bidirectional Forwarding Detection）隧道保活探测，一旦当前承接 SNAT/Floating IP 出口的网关节点失联，备用网关节点可以在亚秒级接管出口转发。
+这里还要特别提醒一类在高并发业务下能救命的策略区分：OVN 的 `ACL` 动作分为 `allow`、`allow-related`、`allow-stateless`、`drop` 与 `reject`。`allow-related` 会把连接送进内核 `conntrack` 跟踪回程（安全组默认语义），而对于明确允许双向通行、每秒几十万包的网关或存储流量，使用 `allow-stateless` 可以完全绕开 `conntrack` 状态表查询与锁竞争，避免把宿主机的 `nf_conntrack_max` 打穿；另外，当你碰到同一张网卡既有 `allow-related` 又有 `allow-stateless` 时，记得核查优先级顺序，因为两类动作在流水线里的交互容易引发回包误丢。至于南北向流量如何真正走出虚拟世界，机制同样简洁：每个宿主机上如果挂载了外部物理网桥（如 `br-ex`），只需通过 `external_ids:ovn-bridge-mappings=physnet1:br-ex` 声明映射关系，`ovn-controller` 就会自动在 `br-int` 和 `br-ex` 之间拉出 patch 口对接 `localnet` 逻辑口；再配合 `chassisredirect` 网关口和节点间开启的 BFD（Bidirectional Forwarding Detection）隧道保活探测，一旦当前承接 SNAT/Floating IP 出口的网关节点失联，备用网关节点可以在亚秒级接管出口转发。
 
 把东西向和南北向两股流量放在一起看，你就能彻底明白 OVN 分布式路由的高明之处：当 `compute-01` 上的 `vm-a`（`10.10.0.11`）跨子网访问 `compute-02` 上的 `vm-d`（`10.20.0.11`）时，因为 `lr-core` 的路由逻辑流已经提前编译进每一台计算节点的 `br-int` 里，三层 TTL 减一和 MAC 改写在源宿主机 `compute-01` 本地就已经一次性完成，报文紧接着就直接走 Geneve 隧道飞向 `compute-02`，完全不需要先绕道某台集中式网络节点走一圈发卡弯（Hairpin）；只有当流量要访问外部公网触发有状态 SNAT 时，因为回程公网包必须回到同一处持有映射状态的节点解 NAT，OVN 才会把这股南北向流量精准引向当前被选为主节点的 `chassisredirect` 网关。
 
-同一套区分也贯穿在 OVN 的 `NAT` 表设计里：`dnat_and_snat`（常对应弹性公网 Floating IP）如果绑定了 `external_mac` 与 `logical_port`，甚至可以完全下沉到虚机所在计算节点原地分布式完成，绕开集中网关瓶颈；而纯 `snat`（多台私网虚机共享一个公网出口 IP）则默认收敛在 `chassisredirect` 网关节点上统一维护 `conntrack` 端口映射表。另外在关闭了端口安全校验或需要容忍自定义 MAC 透传的场景下，OVN 还会动用 SB DB 里的 `FDB` 表记录动态学到的未知 MAC 归属，并在静态多路由拓扑里提供 `Static_MAC_Binding` 避免反复发 ARP 查询。
-
-需要特别交代一处版本边界：不同 OVN 主版本（如 22.x、23.x、24.x）在引入新特性后，内部逻辑表 `table_id` 和 OpenFlow 物理表偏移（比如 `ingress` 从 `table=8` 开始、`egress` 从 `table=40` 上下开始）会轻微平移，因此日常排障和写脚本时始终要盯紧括号里的阶段名称，切忌死背数字编号。
-
-接下来，`ovn-controller` 在每台宿主机上干的核心重活，就是把这些「与物理机无关的抽象字符」翻译成 `ovs-vswitchd` 内核数据面真正认得的整数和位掩码。
-
-在这个翻译过程里，有五套最关键的底层机制必须摸透：
+同一套区分也贯穿在 OVN 的 `NAT` 表设计里：`dnat_and_snat`（常对应弹性公网 Floating IP）如果绑定了 `external_mac` 与 `logical_port`，甚至可以完全下沉到虚机所在计算节点原地分布式完成，绕开集中网关瓶颈；而纯 `snat`（多台私网虚机共享一个公网出口 IP）则默认收敛在 `chassisredirect` 网关节点上统一维护 `conntrack` 端口映射表。另外在关闭了端口安全校验或需要容忍自定义 MAC 透传的场景下，OVN 还会动用 SB DB 里的 `FDB` 表记录动态学到的未知 MAC 归属，并在静态多路由拓扑里提供 `Static_MAC_Binding` 避免反复发 ARP 查询。需要特别交代一处版本边界：不同 OVN 主版本（如 22.x、23.x、24.x）在引入新特性后，内部逻辑表 `table_id` 和 OpenFlow 物理表偏移（比如 `ingress` 从 `table=8` 开始、`egress` 从 `table=40` 上下开始）会轻微平移，因此日常排障和写脚本时始终要盯紧括号里的阶段名称，切忌死背数字编号。接下来，`ovn-controller` 在每台宿主机上干的核心重活，就是把这些「与物理机无关的抽象字符」翻译成 `ovs-vswitchd` 内核数据面真正认得的整数和位掩码。在这个翻译过程里，有五套最关键的底层机制必须摸透：
 
 1. 逻辑网段与端口名被压成整数 `tunnel_key`：`Datapath_Binding.tunnel_key` 会被塞进 OpenFlow 的 `metadata` 寄存器（区分不同子网和路由器），而 `inport` 与 `outport` 各自的 `Port_Binding.tunnel_key` 会分别塞进 `reg14`（`MFF_LOG_INPORT`）和 `reg15`（`MFF_LOG_OUTPORT`）。这就解释了我们在第一节里看到的 `metadata=0x1,reg15=0x2` 到底是在说谁。
 2. `Address_Set` 与 `Port_Group` 会展开成多条或 `conjunction()` 物理流，因此 `Logical_Flow` 和 `br-int` 物理流之间是典型的一对多（甚至多对多）关系，绝对不能靠比较两边行数是否相等来判断同步是否完整。举个例子，如果一条 ACL 同时匹配 `100` 个源 IP 和 `50` 个目的端口，朴素笛卡尔积展开需要 `5,000` 条物理流；OVN 巧妙利用 OpenFlow 的 `conjunction(id, 1/2)` 与 `conjunction(id, 2/2)` 把它拆成两个维度共 `150` 条流，只有当数据包同时命中两个维度时才会触发关联动作 `conj_id=id`——而顺便带来的排查副作用就是，当你肉眼读 `br-int` 时会看到同一个 `id` 散落在三行里，必须把它们拼起来才能还原原本那一条 ACL。
@@ -334,13 +278,9 @@ $ ovs-ofctl dump-flows br-int cookie=0xa7c3e910/-1
  cookie=0xa7c3e910, duration=482.11s, table=35, n_packets=14, n_bytes=1372, priority=50,metadata=0x1,dl_dst=fa:16:3e:00:00:0c actions=load:0x2->NXM_NX_REG15[],resubmit(,40)
 ```
 
-读懂这最后一行，你在 `br-int` 里看 OVN 流表就再也没有任何「黑魔法」了：`cookie=0xa7c3e910` 精准咬合上面那条 `Logical_Flow` 的 UUID 前缀；`metadata=0x1` 就是 `ls-app` 的 `tunnel_key=1`；动作 `load:0x2->NXM_NX_REG15[]` 把逻辑出口设为 `vm-c-port` 的 `tunnel_key=2`；而后面的 `resubmit(,40)` 则把接力棒交给了物理转换表，发现 `reg15=0x2` 位于远端 `compute-02`，于是装上 Geneve 封装头发往隧道口。
+读懂这最后一行，你在 `br-int` 里看 OVN 流表就再也没有任何「黑魔法」了：`cookie=0xa7c3e910` 精准咬合上面那条 `Logical_Flow` 的 UUID 前缀；`metadata=0x1` 就是 `ls-app` 的 `tunnel_key=1`；动作 `load:0x2->NXM_NX_REG15[]` 把逻辑出口设为 `vm-c-port` 的 `tunnel_key=2`；而后面的 `resubmit(,40)` 则把接力棒交给了物理转换表，发现 `reg15=0x2` 位于远端 `compute-02`，于是装上 Geneve 封装头发往隧道口。反向操作同样顺手：如果你在抓包或 `ofproto/trace` 里撞上了一条陌生流表的 `cookie=0xb2104f88`，直接执行 `ovn-sbctl lflow-list | grep b2104f88`，一秒就能揪出它来自哪张逻辑表甚至 `northd.c` 的哪一行源码。在读 `br-int` 物理表尾端时，还有最后两张与物理硬件直接打交道的固定表值得认脸：`table=64` 负责阻止报文原路弹回 `inport`（除非显式置位了 `flags.loopback` 允许发卡弯转发），而 `table=65` 则是整套逻辑管道的终点出口——它把 `reg15` 里的逻辑目的端口最终翻译成 `ovs-ofctl show br-int` 里的真实 OpenFlow 端口号（例如 `output:3` 投递给本地 `tap-a`，或者送给 `genev_sys_6081` 经隧道发往远端宿主机）。
 
-反向操作同样顺手：如果你在抓包或 `ofproto/trace` 里撞上了一条陌生流表的 `cookie=0xb2104f88`，直接执行 `ovn-sbctl lflow-list | grep b2104f88`，一秒就能揪出它来自哪张逻辑表甚至 `northd.c` 的哪一行源码。在读 `br-int` 物理表尾端时，还有最后两张与物理硬件直接打交道的固定表值得认脸：`table=64` 负责阻止报文原路弹回 `inport`（除非显式置位了 `flags.loopback` 允许发卡弯转发），而 `table=65` 则是整套逻辑管道的终点出口——它把 `reg15` 里的逻辑目的端口最终翻译成 `ovs-ofctl show br-int` 里的真实 OpenFlow 端口号（例如 `output:3` 投递给本地 `tap-a`，或者送给 `genev_sys_6081` 经隧道发往远端宿主机）。
-
-另外在配置跨机隧道选项时，别忘了留意 `csum="true"`（开启外层 UDP 校验和）与 `external_ids:ovn-encap-tos`（透传外层 QoS DSCP 标记）这两个开关：现代网卡大多支持外层 UDP 校验和硬件卸载，打开 `csum="true"` 能提前拦住物理链路上的静默位翻转，但如果遇到某些老旧物理网卡驱动不支持 Geneve 外层校验和卸载，反而会导致单机吞吐暴跌或软中断飙升，排查跨机性能退化时记得拿 `ethtool -k` 核对一下。平时执行 `ovs-ofctl dump-flows br-int` 如果看到满屏 `in_port=3` 搞不清对应哪台虚机网卡，最快的办法就是先敲 `ovs-ofctl show br-int | grep "(3)"`（或者带上 `--names` 参数直接按端口名显示），立刻能把数字还原成 `tap-a`。
-
-为了把这条「逻辑名词 → 整型寄存器 → Geneve TLV → 远端端口」的完整编译过程钉在你的脑海里，我画了下面这张结构图。
+另外在配置跨机隧道选项时，别忘了留意 `csum="true"`（开启外层 UDP 校验和）与 `external_ids:ovn-encap-tos`（透传外层 QoS DSCP 标记）这两个开关：现代网卡大多支持外层 UDP 校验和硬件卸载，打开 `csum="true"` 能提前拦住物理链路上的静默位翻转，但如果遇到某些老旧物理网卡驱动不支持 Geneve 外层校验和卸载，反而会导致单机吞吐暴跌或软中断飙升，排查跨机性能退化时记得拿 `ethtool -k` 核对一下。平时执行 `ovs-ofctl dump-flows br-int` 如果看到满屏 `in_port=3` 搞不清对应哪台虚机网卡，最快的办法就是先敲 `ovs-ofctl show br-int | grep "(3)"`（或者带上 `--names` 参数直接按端口名显示），立刻能把数字还原成 `tap-a`。为了把这条「逻辑名词 → 整型寄存器 → Geneve TLV → 远端端口」的完整编译过程钉在你的脑海里，我画了下面这张结构图。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -372,15 +312,7 @@ flowchart LR
     class OF,TUN p
 ```
 
-图 3 OVN Logical_Flow 经 tunnel_key 绑定与 cookie 映射编译为 OpenFlow 物理流及 Geneve 头的过程
-
-如上图所示，顺着 `cookie` 正向或反向穿透逻辑与物理层之后，顺带还要认识近年来 OVN 性能工程里最核心的内部引擎：**增量处理引擎（Incremental Processing Engine，简称 I-P）**。
-
-早期 `ovn-controller` 和 `ovn-northd` 只要收到一点风吹草动（哪怕只是某台无关机器新起了一个容器）就会把整张流表推倒重算一遍，CPU 瞬间拉满、流表下发滞后几十秒。
-
-现代 OVN 在两个进程里都引入了依赖图驱动的 I-P 引擎，只有真正受影响的局部节点才会触发增量更新；不过，一旦遇到某些尚未完全增量化的变更（比如大面积改动复杂 `Address_Set`、极端高频刷新 `Load_Balancer` 或某些跨表约束变化），引擎依然会退化到全量重算（`recompute`）。
-
-当你怀疑某台宿主机 `ovn-controller` 或中心 `ovn-northd` 变慢时，只需要敲下下面两条命令查看统计，就能看清它是不是一直在反复触发全量重算。
+图 3 OVN Logical_Flow 经 tunnel_key 绑定与 cookie 映射编译为 OpenFlow 物理流及 Geneve 头的过程如上图所示，顺着 `cookie` 正向或反向穿透逻辑与物理层之后，顺带还要认识近年来 OVN 性能工程里最核心的内部引擎：**增量处理引擎（Incremental Processing Engine，简称 I-P）**。早期 `ovn-controller` 和 `ovn-northd` 只要收到一点风吹草动（哪怕只是某台无关机器新起了一个容器）就会把整张流表推倒重算一遍，CPU 瞬间拉满、流表下发滞后几十秒。现代 OVN 在两个进程里都引入了依赖图驱动的 I-P 引擎，只有真正受影响的局部节点才会触发增量更新；不过，一旦遇到某些尚未完全增量化的变更（比如大面积改动复杂 `Address_Set`、极端高频刷新 `Load_Balancer` 或某些跨表约束变化），引擎依然会退化到全量重算（`recompute`）。当你怀疑某台宿主机 `ovn-controller` 或中心 `ovn-northd` 变慢时，只需要敲下下面两条命令查看统计，就能看清它是不是一直在反复触发全量重算。
 
 ```bash
 $ ovn-appctl -t ovn-controller inc-engine/show-stats | grep -E "Node:|recompute|compute" | head -n 9
@@ -408,15 +340,9 @@ Memory usage: 4128 KB
 
 ## 排障利器 ovn-trace 与 ofproto/trace：四层贯通定位断裂点
 
-理解了编译管线，我们终于可以把整套知识转化为一线排障时最锋利的武器：`ovn-trace`。
+理解了编译管线，我们终于可以把整套知识转化为一线排障时最锋利的武器：`ovn-trace`。过去在传统 OVS 下，想搞明白一个包会在交换机里撞上哪条规则，我们直接用 `ovs-appctl ofproto/trace`。但在 OVN 世界里，如果一开始就对着几十张 OpenFlow 物理表发呆，效率低得令人发指。
 
-过去在传统 OVS 下，想搞明白一个包会在交换机里撞上哪条规则，我们直接用 `ovs-appctl ofproto/trace`。
-
-但在 OVN 世界里，如果一开始就对着几十张 OpenFlow 物理表发呆，效率低得令人发指。
-
-为此，OVN 专门在控制面提供了一个与物理流脱钩的逻辑仿真器 `ovn-trace`——你只需要告诉它「逻辑交换机是谁、模拟报文从哪个逻辑端口进来、源目的 MAC/IP/端口是什么」，它就会直接读取 SB DB 里的 `Logical_Flow`、`Port_Binding`、`Datapath_Binding` 和 `MAC_Binding`，替你从 `ingress` 第一阶段一直模拟跑到目标逻辑出口（甚至跨逻辑路由器完成三层选路），逐跳印出命中了哪条逻辑流、执行了什么动作。
-
-下面我们演示一条针对 `vm-a-port` 访问 `vm-c-port`（ICMP Ping）的排查命令，假设业务方刚刚投诉这两个地址之间彻底不通。
+为此，OVN 专门在控制面提供了一个与物理流脱钩的逻辑仿真器 `ovn-trace`——你只需要告诉它「逻辑交换机是谁、模拟报文从哪个逻辑端口进来、源目的 MAC/IP/端口是什么」，它就会直接读取 SB DB 里的 `Logical_Flow`、`Port_Binding`、`Datapath_Binding` 和 `MAC_Binding`，替你从 `ingress` 第一阶段一直模拟跑到目标逻辑出口（甚至跨逻辑路由器完成三层选路），逐跳印出命中了哪条逻辑流、执行了什么动作。下面我们演示一条针对 `vm-a-port` 访问 `vm-c-port`（ICMP Ping）的排查命令，假设业务方刚刚投诉这两个地址之间彻底不通。
 
 ```bash
 $ ovn-trace --detailed ls-app 'inport == "vm-a-port" && eth.src == fa:16:3e:00:00:0a && eth.dst == fa:16:3e:00:00:0c && ip4.src == 10.10.0.11 && ip4.dst == 10.10.0.21 && ip.ttl == 64 && icmp4.type == 8'
@@ -439,9 +365,7 @@ egress(dp="ls-app", inport="vm-a-port", outport="vm-c-port")
     /* drop */
 ```
 
-看清最后那三行输出没有？甚至连 `northd.c` 的源码行号和命中的端口组 `@pg_restrict` 都给你明明白白贴了出来：去程报文一路绿灯穿过 `ls_in_check_port_sec`、`ls_in_acl_eval` 和 `ls_in_l2_lkup`（选中了 `"vm-c-port"`），结果一踏进 `egress` 流水线的 `ls_out_acl_eval`，就因为 `vm-c-port` 被错挂进了 `@pg_restrict` 端口组而被置上丢弃标志 `reg8[17] = 1`，最终在 `ls_out_acl_action` 被干净利落地 `drop` 掉了。
-
-如果排查的是有状态连接的回程报文，或者想验证新建连接在跨子网逻辑路由上的行为，还可以给 `ovn-trace` 加上 `--ct=new` 或 `--ct=est` 参数分别模拟首包与已建立连接状态；在大型集群里查只读追踪时，记得顺手加上 `--no-leader-only` 以免请求全部打在 SB Raft Leader 身上。
+看清最后那三行输出没有？甚至连 `northd.c` 的源码行号和命中的端口组 `@pg_restrict` 都给你明明白白贴了出来：去程报文一路绿灯穿过 `ls_in_check_port_sec`、`ls_in_acl_eval` 和 `ls_in_l2_lkup`（选中了 `"vm-c-port"`），结果一踏进 `egress` 流水线的 `ls_out_acl_eval`，就因为 `vm-c-port` 被错挂进了 `@pg_restrict` 端口组而被置上丢弃标志 `reg8[17] = 1`，最终在 `ls_out_acl_action` 被干净利落地 `drop` 掉了。如果排查的是有状态连接的回程报文，或者想验证新建连接在跨子网逻辑路由上的行为，还可以给 `ovn-trace` 加上 `--ct=new` 或 `--ct=est` 参数分别模拟首包与已建立连接状态；在大型集群里查只读追踪时，记得顺手加上 `--no-leader-only` 以免请求全部打在 SB Raft Leader 身上。
 
 ```bash
 # 跨子网三层追踪示例：查看 lr-core 上的路由与 MAC_Binding 查找
@@ -456,13 +380,9 @@ ct_next(ct_state=new|trk) {
 };
 ```
 
-你可以重点看跨子网追踪里的 `eth.src` 与 `eth.dst` 改写以及 `ip.ttl--`：如果某个外部网关或跨网段目标突然不通，而在 `ovn-trace` 里卡在了 `get_arp(outport, reg0)` 且没有改写出 `eth.dst`，那下一步就应该立刻运行 `ovn-sbctl list MAC_Binding` 检查动态 ARP 学习表项是否缺失或陈旧（现代 OVN 已支持给路由器配置 `mac_binding_age_threshold` 自动淘汰过期项，避免网关切机后流量长期黑洞）。
+你可以重点看跨子网追踪里的 `eth.src` 与 `eth.dst` 改写以及 `ip.ttl--`：如果某个外部网关或跨网段目标突然不通，而在 `ovn-trace` 里卡在了 `get_arp(outport, reg0)` 且没有改写出 `eth.dst`，那下一步就应该立刻运行 `ovn-sbctl list MAC_Binding` 检查动态 ARP 学习表项是否缺失或陈旧（现代 OVN 已支持给路由器配置 `mac_binding_age_threshold` 自动淘汰过期项，避免网关切机后流量长期黑洞）。在实战敲 `ovn-trace` 时还有三个新手必踩的语法细节：第一，表达式里必须填全正确的 `inport`、`eth.src` 与 `eth.dst`——如果源 MAC 和端口配置不符，报文会在第 0 阶段就被 `ls_in_check_port_sec` 无声丢掉；如果跨子网却忘了把 `eth.dst` 写成逻辑路由器接口 MAC，它压根不会进入 `lr_in_*` 三层流水线。第二，当多张网络里出现同名对象导致报错时，改用 UUID 或加上 `--friendly-names=false` 更稳妥。第三，如果想要直接验证逻辑流在某台宿主机上的 OpenFlow 翻译线索，在较新版本的 OVN 里还可以给 `ovn-trace` 附带 `--ovs` 选项一并打印出对应的 OpenFlow 动作线索；同时记住，有状态回包路径要显式传 `--ct=est`（或 `--ct=inv` 复现非对称丢包），否则默认停在 `ct_next` 边界不会继续往下推演。
 
-在实战敲 `ovn-trace` 时还有三个新手必踩的语法细节：第一，表达式里必须填全正确的 `inport`、`eth.src` 与 `eth.dst`——如果源 MAC 和端口配置不符，报文会在第 0 阶段就被 `ls_in_check_port_sec` 无声丢掉；如果跨子网却忘了把 `eth.dst` 写成逻辑路由器接口 MAC，它压根不会进入 `lr_in_*` 三层流水线。第二，当多张网络里出现同名对象导致报错时，改用 UUID 或加上 `--friendly-names=false` 更稳妥。第三，如果想要直接验证逻辑流在某台宿主机上的 OpenFlow 翻译线索，在较新版本的 OVN 里还可以给 `ovn-trace` 附带 `--ovs` 选项一并打印出对应的 OpenFlow 动作线索；同时记住，有状态回包路径要显式传 `--ct=est`（或 `--ct=inv` 复现非对称丢包），否则默认停在 `ct_next` 边界不会继续往下推演。
-
-不过，说到这里我必须把 `ovn-trace` 的硬边界钉死在心头：**`ovn-trace` 只在控制面模拟 SB DB 里的 `Logical_Flow`（逻辑/编译层），它完全不知道目标宿主机上的 `ovn-controller` 是否断连、物理 OpenFlow 是否真的装进了 `br-int`、本地内核 `conntrack` 表有没有被打爆，也看不到物理网卡和交换机有没有丢包。**
-
-举三个典型的线上翻车案例，你马上就能体会到把「逻辑仿真」与「物理实证」串联起来的必要性。
+不过，说到这里我必须把 `ovn-trace` 的硬边界钉死在心头：**`ovn-trace` 只在控制面模拟 SB DB 里的 `Logical_Flow`（逻辑/编译层），它完全不知道目标宿主机上的 `ovn-controller` 是否断连、物理 OpenFlow 是否真的装进了 `br-int`、本地内核 `conntrack` 表有没有被打爆，也看不到物理网卡和交换机有没有丢包。**举三个典型的线上翻车案例，你马上就能体会到把「逻辑仿真」与「物理实证」串联起来的必要性。
 
 先看案例 A（单宿主机局部断裂）：业务报障 `vm-a` 访问 `vm-c` 不通，你跑了一遍 `ovn-trace`，屏幕最后漂亮地印出了 `output("vm-c-port")`——一切看起来无比完美，可业务就是超时。按四层排查法立刻往下走第三层：查 `ovn-nbctl get NB_Global . nb_cfg sb_cfg hv_cfg` 和 `Chassis_Private`，发现 `compute-02` 的 `nb_cfg` 落后了一大截；再登录 `compute-02` 核查 `ovs-vsctl get open_vswitch . external_ids:ovn-remote external_ids:ovn-encap-ip external_ids:ovn-encap-type` 与 `ovn-appctl -t ovn-controller connection-status`，屏幕吐出 `connecting`（与 SB DB 或 Relay 失联）——于是真相大白：不是规则写错了，而是 `compute-02` 本地施工队断网失联了，手里捧着的还是旧流表。此时如果再去 NB DB 里把 ACL 删了重加十遍，不仅毫无用处，反而白白增加控制面负担。
 
@@ -479,9 +399,7 @@ $ ovs-appctl ofproto/trace br-int in_port=tap-a,dl_src=fa:16:3e:00:00:0a,dl_dst=
 Datapath actions: ct(zone=1,nat),recirc(0x4a)
 ```
 
-如果 `ofproto/trace` 最终同样给出了指向 `genev_sys_6081` 的 `set(tunnel(...))` 转发动作（若要追完 `recirc` 后续动作，还可以顺手对照 `dpctl/dump-flows` 里对应 `recirc_id` 的真实缓存行，确认最终没有变成 `drop`），可业务大包依然死得悄无声息——这时就完美接回第 06 篇的双端同步 `tcpdump` 了：挂在 `eth0` 抓取 `udp port 6081`，十有八九会抓出物理防火墙误封了 UDP `6081` 端口，或者 Geneve `58` 字节开销把某台 MTU `1500` 的虚机推进了第 06 篇实验二演示过的黑洞。
-
-我把这套在 OVN 里永不迷路的四层排查流程画成了下面这张决策图。
+如果 `ofproto/trace` 最终同样给出了指向 `genev_sys_6081` 的 `set(tunnel(...))` 转发动作（若要追完 `recirc` 后续动作，还可以顺手对照 `dpctl/dump-flows` 里对应 `recirc_id` 的真实缓存行，确认最终没有变成 `drop`），可业务大包依然死得悄无声息——这时就完美接回第 06 篇的双端同步 `tcpdump` 了：挂在 `eth0` 抓取 `udp port 6081`，十有八九会抓出物理防火墙误封了 UDP `6081` 端口，或者 Geneve `58` 字节开销把某台 MTU `1500` 的虚机推进了第 06 篇实验二演示过的黑洞。我把这套在 OVN 里永不迷路的四层排查流程画成了下面这张决策图。
 
 ```mermaid
 %%{init: {'theme': 'dracula'}}%%
@@ -505,35 +423,17 @@ flowchart TD
     class FIX1,FIX2,FIX3 fix
 ```
 
-图 4 融合影响面判据与 ovn-trace / ofproto/trace 的 OVN 四层排查决策流程
-
-从上图中不难看出，第 06 篇里用双端抓包定位「单向不通」「MTU 黑洞」和「跨机隧道中断」的功夫在 OVN 下非但没有作废，反而成了第 4 层最权威的终局铁证；变化的只是我们不再一上来就扎进 `br-int` 的物理流表里硬啃 `reg14`/`reg15`，而是先站在语义最清晰的逻辑层把前三环筛得干干净净。
-
-为了让你在凌晨值班面对 OVN 告警时能闭着眼睛按顺序排下去，我把整套动作浓缩成五步纯只读速查清单：第一步用 `ovn-nbctl get NB_Global . nb_cfg sb_cfg hv_cfg` 判定是共享控制面堆积还是单机落后；第二步用 `ovn-sbctl --columns=name,nb_cfg list Chassis_Private` 圈出掉队节点并核查 `ovn-controller connection-status`；第三步用 `ovn-trace --detailed --no-leader-only` 验证逻辑层到底放行还是 `drop`；第四步在异常节点跑 `ovs-appctl ofproto/trace br-int` 与 `ovn-appctl -t ovn-controller coverage/show`（外加 `ovs-appctl upcall/show` 与 `dpctl/show -s` 确认内核 datapath 没发生丢包或 cache miss 暴涨）；第五步才是在锁定的 `tap` 与 `eth0` 上挂起带 BPF 过滤器的双端同步 `tcpdump`，抓 `udp port 6081` 解开 Geneve 封装的最后一层底牌。顺便提醒一句：即使 `ovn-trace` 全通，它也绝对看不见本地内核 `conntrack` 满表、物理交换机 ACL 或 NIC CRC 错包——永远要让第 4 步和第 5 步给终局结论盖章。
+图 4 融合影响面判据与 ovn-trace / ofproto/trace 的 OVN 四层排查决策流程从上图中不难看出，第 06 篇里用双端抓包定位「单向不通」「MTU 黑洞」和「跨机隧道中断」的功夫在 OVN 下非但没有作废，反而成了第 4 层最权威的终局铁证；变化的只是我们不再一上来就扎进 `br-int` 的物理流表里硬啃 `reg14`/`reg15`，而是先站在语义最清晰的逻辑层把前三环筛得干干净净。为了让你在凌晨值班面对 OVN 告警时能闭着眼睛按顺序排下去，我把整套动作浓缩成五步纯只读速查清单：第一步用 `ovn-nbctl get NB_Global . nb_cfg sb_cfg hv_cfg` 判定是共享控制面堆积还是单机落后；第二步用 `ovn-sbctl --columns=name,nb_cfg list Chassis_Private` 圈出掉队节点并核查 `ovn-controller connection-status`；第三步用 `ovn-trace --detailed --no-leader-only` 验证逻辑层到底放行还是 `drop`；第四步在异常节点跑 `ovs-appctl ofproto/trace br-int` 与 `ovn-appctl -t ovn-controller coverage/show`（外加 `ovs-appctl upcall/show` 与 `dpctl/show -s` 确认内核 datapath 没发生丢包或 cache miss 暴涨）；第五步才是在锁定的 `tap` 与 `eth0` 上挂起带 BPF 过滤器的双端同步 `tcpdump`，抓 `udp port 6081` 解开 Geneve 封装的最后一层底牌。顺便提醒一句：即使 `ovn-trace` 全通，它也绝对看不见本地内核 `conntrack` 满表、物理交换机 ACL 或 NIC CRC 错包——永远要让第 4 步和第 5 步给终局结论盖章。
 
 ## OVN 下的实验禁忌、收敛观测与架构迁移边界
 
-在收束本专栏最后一篇正文之前，我们把视角拉回工程实践与架构演进，交代清楚 OVN 环境里必须避开的三个大坑，以及团队从传统 ML2/OVS 迁向 OVN 时的能力交接账单。
+在收束本专栏最后一篇正文之前，我们把视角拉回工程实践与架构演进，交代清楚 OVN 环境里必须避开的三个大坑，以及团队从传统 ML2/OVS 迁向 OVN 时的能力交接账单。第一个大坑是**绝对不要在宿主机上直接修改 `br-int` OpenFlow 流表来做故障实验或临时热修**。传统 OVS 时代不少工程师习惯临时敲一条 `ovs-ofctl add-flow` 把某段流量挡住测试一下效果，或者改个动作应急止血；但在 OVN 里，`ovn-controller` 会持续对照 SB DB 进行状态对齐——一旦触发重算、`ovs-vswitchd` 重连或者邻居端口变更，你手工插进去的临时规则就会被无声无息地擦除覆盖，轻则让实验结果莫名其妙中途消失，重则制造出「改的时候通了、半小时后半夜又断了」的幽灵故障。
 
-第一个大坑是**绝对不要在宿主机上直接修改 `br-int` OpenFlow 流表来做故障实验或临时热修**。
+一切受控实验与临时阻断，都必须回到 `OVN_Northbound` 声明层去执行（例如新增一条高优先级的临时 `ACL` 并加好命名备注与回滚单，同时用 `--wait=hv` 观察收敛耗时，实验结束后立即删除并再次核对 `hv_cfg` 追平）。同时还要留心一项共享资源副作用：在 OVN 下做高频变更实验不像单机改一条静态流表那样零成本，每一次写入都会进入 NB Raft 日志、触发 `ovn-northd` 编译再向全集群广播。因此涉及规则变更的实验务必选择业务低峰期，并严格控制单次变更规模。
 
-传统 OVS 时代不少工程师习惯临时敲一条 `ovs-ofctl add-flow` 把某段流量挡住测试一下效果，或者改个动作应急止血；但在 OVN 里，`ovn-controller` 会持续对照 SB DB 进行状态对齐——一旦触发重算、`ovs-vswitchd` 重连或者邻居端口变更，你手工插进去的临时规则就会被无声无息地擦除覆盖，轻则让实验结果莫名其妙中途消失，重则制造出「改的时候通了、半小时后半夜又断了」的幽灵故障。
+第二个大坑是**把「还没生效」误判为「不会生效」，然后疯狂重试下发规则**。正如我们在第 2 章拆解的那样，声明式异步架构里，一次变更从写入 NB DB 到全量宿主机生效存在天然的收敛窗口（`T_compile + T_dist + T_install`），且这个窗口会随着集群节点数、规则总量和并发变更压力而拉长。如果 CMS 或运维脚本在变更后零等待就去拨测，或者看见没通就一股脑地「重新全量同步所有规则」，只会往已经排起长队的 `ovn-northd` 与 OVSDB Raft 日志里再倒一桶油。
 
-一切受控实验与临时阻断，都必须回到 `OVN_Northbound` 声明层去执行（例如新增一条高优先级的临时 `ACL` 并加好命名备注与回滚单，同时用 `--wait=hv` 观察收敛耗时，实验结束后立即删除并再次核对 `hv_cfg` 追平）。
-
-同时还要留心一项共享资源副作用：在 OVN 下做高频变更实验不像单机改一条静态流表那样零成本，每一次写入都会进入 NB Raft 日志、触发 `ovn-northd` 编译再向全集群广播。因此涉及规则变更的实验务必选择业务低峰期，并严格控制单次变更规模。
-
-第二个大坑是**把「还没生效」误判为「不会生效」，然后疯狂重试下发规则**。
-
-正如我们在第 2 章拆解的那样，声明式异步架构里，一次变更从写入 NB DB 到全量宿主机生效存在天然的收敛窗口（`T_compile + T_dist + T_install`），且这个窗口会随着集群节点数、规则总量和并发变更压力而拉长。
-
-如果 CMS 或运维脚本在变更后零等待就去拨测，或者看见没通就一股脑地「重新全量同步所有规则」，只会往已经排起长队的 `ovn-northd` 与 OVSDB Raft 日志里再倒一桶油。
-
-正确的判断动作是先看 `nb_cfg / sb_cfg / hv_cfg` 是否在稳步推进：正在推进就耐心等待收敛，彻底停滞就顺着卡住的那一层修组件。
-
-第三个大坑则是**忽略 OVN 分布式特性与 Geneve 封装引入的新边界**。
-
-在 OVN 里，不仅东西向二三层路由和 SNAT/DNAT 可以分布式就近处理，连我们在第 05 篇聊过的 DHCP 应答也可以彻底绕开传统的独立 `qdhcp` 命名空间，由每台宿主机上的 `ovn-controller` 通过 `put_dhcp_opts` OpenFlow 动作在本地直接截获发往 UDP `67` 的 DHCP Discover/Request 报文，经慢路径 `packet-in` 读取 `DHCP_Options` 拼装 OFFER/ACK 后原地 `packet-out` 注回虚机网卡（IPv6 场景则对应 `put_dhcpv6_opts` 或内置 RA 通告）。你可以用下面这两条只读命令检查逻辑交换机端口挂的到底是不是正确的 DHCP 选项集：
+正确的判断动作是先看 `nb_cfg / sb_cfg / hv_cfg` 是否在稳步推进：正在推进就耐心等待收敛，彻底停滞就顺着卡住的那一层修组件。第三个大坑则是**忽略 OVN 分布式特性与 Geneve 封装引入的新边界**。在 OVN 里，不仅东西向二三层路由和 SNAT/DNAT 可以分布式就近处理，连我们在第 05 篇聊过的 DHCP 应答也可以彻底绕开传统的独立 `qdhcp` 命名空间，由每台宿主机上的 `ovn-controller` 通过 `put_dhcp_opts` OpenFlow 动作在本地直接截获发往 UDP `67` 的 DHCP Discover/Request 报文，经慢路径 `packet-in` 读取 `DHCP_Options` 拼装 OFFER/ACK 后原地 `packet-out` 注回虚机网卡（IPv6 场景则对应 `put_dhcpv6_opts` 或内置 RA 通告）。你可以用下面这两条只读命令检查逻辑交换机端口挂的到底是不是正确的 DHCP 选项集：
 
 ```bash
 $ ovn-nbctl list DHCP_Options
@@ -549,9 +449,7 @@ $ ovn-nbctl get Logical_Switch_Port vm-a-port dhcpv4_options
 
 另外在日常做只读诊断时还有一项保护 Raft Leader 的好习惯：无论是脚本巡检还是人工跑 `ovn-sbctl list Logical_Flow`、`ovn-trace` 这类高开销读操作，只要不需要强一致性写入，尽量加上 `--no-leader-only` 参数把查询分散到 Follower 节点或 Relay 节点上执行；只有在真正确认集群主备失同步或怀疑某节点陈旧时，才临时回查 Leader。这确实消灭了传统集中式网络节点单点故障域，但也意味着排障时不能再盲目去翻找旧的 `qrouter` 或集中式 `qdhcp` 节点，而要回到 `DHCP_Options` 逻辑表、`localport` 和本地 `ovn-metadata-agent` 状态去确认；此外在部分渐进迁移的混合环境里，可能同时存在老子网走 OVS/VXLAN（安全内层 MTU `1450`）、新子网走 OVN/Geneve（带 TLV 时常见安全内层 MTU `1442`），排查第一秒一定要先核实当前虚机归属的到底是哪一套网络后端与哪一份 MTU 口径。
 
-最后补充一条生产容灾里常被拍脑袋搞错的边界：两座数据库的备份与重建权重截然不同。**`OVN_Northbound` 是整个虚拟网络唯一权威的意图源头（Source of Truth），务必借助 `ovsdb-client backup` 做好定期快照与异地留存**；而 `OVN_Southbound` 里的 `Logical_Flow` 绝大部分都只是 `ovn-northd` 根据 NB DB 编译出来的派生状态，万一 SB DB 损坏需要重建，真正丢失的主要是 `MAC_Binding`、`FDB` 等运行期动态学习的临时条目（随流量重新学习即可恢复），以及需要各计算节点 `ovn-controller` 重连重新注册上报的 `Chassis` 与 `Port_Binding`——认清「谁是源头、谁是派生」，灾难恢复时才不会手忙脚乱。另外，上层云管在往 NB DB 写对象时通常会把业务 ID 塞进每张表的 `external_ids` 字段（例如 OpenStack 会记录 `neutron:network_name`、`neutron:security_group_rule_id`，而 OVN-Kubernetes 会记录命名空间与 Pod 名称）；当你用 `ovn-sbctl` 或 `ovn-trace` 顺藤摸瓜查出某条奇怪规则的 UUID 后，别忘了顺手看一下它的 `external_ids`，它往往才是把网络故障瞬间对应回上层哪张工单、哪个租户或哪一条业务策略的最后一块拼图。
-
-为了方便你在团队技术评审或迁移演练时快速对齐认知，我把传统 ML2/OVS 与 OVN 在关键运维维度上的差异整理成了下面这张对照表，并在最后附上一张排障工具链迁移图。
+最后补充一条生产容灾里常被拍脑袋搞错的边界：两座数据库的备份与重建权重截然不同。**`OVN_Northbound` 是整个虚拟网络唯一权威的意图源头（Source of Truth），务必借助 `ovsdb-client backup` 做好定期快照与异地留存**；而 `OVN_Southbound` 里的 `Logical_Flow` 绝大部分都只是 `ovn-northd` 根据 NB DB 编译出来的派生状态，万一 SB DB 损坏需要重建，真正丢失的主要是 `MAC_Binding`、`FDB` 等运行期动态学习的临时条目（随流量重新学习即可恢复），以及需要各计算节点 `ovn-controller` 重连重新注册上报的 `Chassis` 与 `Port_Binding`——认清「谁是源头、谁是派生」，灾难恢复时才不会手忙脚乱。另外，上层云管在往 NB DB 写对象时通常会把业务 ID 塞进每张表的 `external_ids` 字段（例如 OpenStack 会记录 `neutron:network_name`、`neutron:security_group_rule_id`，而 OVN-Kubernetes 会记录命名空间与 Pod 名称）；当你用 `ovn-sbctl` 或 `ovn-trace` 顺藤摸瓜查出某条奇怪规则的 UUID 后，别忘了顺手看一下它的 `external_ids`，它往往才是把网络故障瞬间对应回上层哪张工单、哪个租户或哪一条业务策略的最后一块拼图。为了方便你在团队技术评审或迁移演练时快速对齐认知，我把传统 ML2/OVS 与 OVN 在关键运维维度上的差异整理成了下面这张对照表，并在最后附上一张排障工具链迁移图。
 
 | 对比维度 | 传统 ML2/OVS 方案 | OVN 声明式方案 | 迁移时的排查动作调整 |
 | :--- | :--- | :--- | :--- |
@@ -582,11 +480,7 @@ flowchart LR
     class N1,N2,N3,N4 new
 ```
 
-图 5 从传统 ML2/OVS 到 OVN 声明式后端的排障入口与工具链迁移对照
-
-从上图中不难看出，从传统方案迁到 OVN 时，团队最容易犯的错就是「只教怎么创建资源、不明确哪些旧经验已经失效」。
-
-因此，任何一次正式切换前，至少应该完成五项准备核验：确认 `ovn-nbctl`、`ovn-sbctl` 与 `ovn-trace` 只读查询权限可用；将 `nb_cfg`–`hv_cfg` 差值、Raft `Term` 变更和 `recompute` 速率纳入监控告警基线；核对新旧混跑边界与 Geneve `6081` / MTU `58B` 口径；明确哪些旧技能原样保留（`tcpdump`、MTU 算账、`conntrack`、分段排除）以及哪些入口必须切换；并在上线前至少跑通一次覆盖「逻辑层 `drop` + 单宿主失联 + 物理封装阻断」三类故障的演练。
+图 5 从传统 ML2/OVS 到 OVN 声明式后端的排障入口与工具链迁移对照从上图中不难看出，从传统方案迁到 OVN 时，团队最容易犯的错就是「只教怎么创建资源、不明确哪些旧经验已经失效」。因此，任何一次正式切换前，至少应该完成五项准备核验：确认 `ovn-nbctl`、`ovn-sbctl` 与 `ovn-trace` 只读查询权限可用；将 `nb_cfg`–`hv_cfg` 差值、Raft `Term` 变更和 `recompute` 速率纳入监控告警基线；核对新旧混跑边界与 Geneve `6081` / MTU `58B` 口径；明确哪些旧技能原样保留（`tcpdump`、MTU 算账、`conntrack`、分段排除）以及哪些入口必须切换；并在上线前至少跑通一次覆盖「逻辑层 `drop` + 单宿主失联 + 物理封装阻断」三类故障的演练。
 
 关于 OpenStack Neutron 中 ML2/OVN 的控制面集成、分布式路由器（DVR 与 OVN 对比）以及安全组架构演进，你可以结合 [[云原生/OpenStack/07 Neutron 进阶——VXLAN、DVR 与安全组|Neutron 进阶]] 与 [[云原生/OpenStack/06 Neutron 架构——ML2、OVS 与网络命名空间|Neutron 架构]] 一起对照阅读。而如果将来你在 Kubernetes 集群里遇到基于 OVN 的容器网络（OVN-Kubernetes），今天学到的整套 `NB`/`SB`、`Logical_Flow`、`cookie` 与 `ovn-trace` 心智模型几乎可以原封不动直接复用；同时，在真实线上巡检里记得周期性把 `ovn-nbctl list Address_Set` 里膨胀过快的巨大集合（比如误把成千上万个零散 Pod IP 塞进单条 ACL 而不是按网段聚合）和长期未清理的陈旧 `MAC_Binding` 纳入治理，因为声明式网络虽然替你屏蔽了逐台下发流表的机械劳动，却依然要求平台工程师敬畏每一条策略编译成底层的空间与重算成本；平时登录堡垒机或控制节点执行巡检命令时，别忘了先确认 `OVN_NB_DB` 与 `OVN_SB_DB` 环境变量指向的集群地址和 TLS 证书路径完全一致，避免在多套并存环境里查错集群却浑然不觉。
 

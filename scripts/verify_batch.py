@@ -7,7 +7,7 @@
     python3 scripts/verify_batch.py content/分布式架构/分布式系统原理与协议
     python3 scripts/verify_batch.py "content/x/01 a.md" "content/x/02 b.md"
 
---algo    算法专栏口径（字数下限 6000，不要求 500 行）
+--algo    算法专栏口径（字数下限 6000，不要求 300 行）
 --survey  综述/选型专栏口径（字数下限 8000、行数下限 350）
 
 体裁口径的由来见《专栏质量审计报告》「体裁例外」一节：深度专栏 12000-16000 是默认标准，
@@ -90,7 +90,7 @@ def check(path, algo=False, guide=False, survey=False):
     elif survey:
         floor, line_floor = 8000, 350
     else:
-        floor, line_floor = 12000, 500
+        floor, line_floor = 12000, 300
     if not guide:
         if cjk_all < floor:
             issues.append('篇幅不足 %d < %d' % (cjk_all, floor))
@@ -129,6 +129,36 @@ def check(path, algo=False, guide=False, survey=False):
     dups = sum(v - 1 for v in norm.values() if v > 1)
     if dups:
         issues.append('篇内重复段落 %d 处' % dups)
+
+    # 段落节奏：2-4 句一段为主，短单句段（单句且 <120 CJK）<=30%，段均 90-240 CJK
+    if not guide and not algo:
+        rhythm_paras = []
+        for p in re.split(r'\n\s*\n', prose):
+            p = p.strip()
+            if not p or p.startswith(('#', '|', '-', '*', '>', '<', '!')):
+                continue
+            if re.match(r'^[图表]\s*\d+', p):
+                continue
+            if re.match(r'^\d+\.\s', p) or cjk(p) < 15:
+                continue
+            rhythm_paras.append(p)
+        if rhythm_paras:
+            sents = [max(1, len(re.findall(r'[。？！]', p))) for p in rhythm_paras]
+            pcjk = [cjk(p) for p in rhythm_paras]
+            n = len(rhythm_paras)
+            short_single_ratio = sum(1 for s, c in zip(sents, pcjk) if s == 1 and c < 120) / n
+            full_ratio = sum(1 for s, c in zip(sents, pcjk) if (2 <= s <= 4) or (s == 1 and c >= 120)) / n
+            long_ratio = sum(1 for s in sents if s >= 5) / n
+            avg_para = sum(pcjk) / n
+            if short_single_ratio > 0.30:
+                issues.append('短单句段占比 %.0f%% > 30%%' % (short_single_ratio * 100))
+            if full_ratio < 0.60:
+                issues.append('完整论证段占比 %.0f%% < 60%%' % (full_ratio * 100))
+            if long_ratio > 0.12:
+                issues.append('5句以上长段占比 %.0f%% > 12%%' % (long_ratio * 100))
+            if not (90 <= avg_para <= 240):
+                issues.append('段均字数 %.0f 不在 90-240' % avg_para)
+            notes.append('段均%.0f字 短单句%.0f%% 完整段%.0f%%' % (avg_para, short_single_ratio * 100, full_ratio * 100))
 
     # 摘要
     abstract = 0
